@@ -6,16 +6,43 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | :--- | :--- | :--- | :---: | :--- |
 | **Fase 0** | Inicialización limpia del workspace, higiene Open Source y CI local | `Cargo.toml`, `.github/workflows/ci.yml` | ✅ Completada | `cargo fmt`, `clippy -D warnings`, `cargo test` |
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
-| **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `sqlite-vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer` | ⏳ Pendiente | Consultas semánticas offline en `< 50 ms` |
+| **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` por consulta híbrida RRF + suite HTML/OCR) |
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ⏳ Pendiente | Tests de contrato de `OnDeviceAssistant` |
 | **Fase 4** | Cifrado E2EE (`XChaCha20-Poly1305`), backups `.tar.zst` + WebDAV/S3, bindings WebAssembly y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ⏳ Pendiente | Test E2EE con clave en `#fragment` + Wasm |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ⏳ Pendiente | Compilación local `< 2 s` de libro de 20 recetas con sangrado y lomo exactos |
 
-## Detalle de Entregables Verificados
+---
 
-### Fase 0 & Fase 1 (Completadas)
-- **`crates/domain`**: Esquema `RecipeDocV1`, validación estricta de invariantes, UUIDv7, normalización sin diacríticos y motor de escalado no lineal (`Linear`, `SublinearSpice`, `Leavening`, `FixedFrying`).
-- **`crates/db`**: Persistencia local `rusqlite` (`bundled`), migraciones completas de `SPEC.md`, operaciones CRUD transaccionales, soft-delete y búsqueda léxica FTS5 insensible a acentos (`unicode61 remove_diacritics 2`) con ranking BM25.
-- **`crates/seed-builder` & `assets/nutrition_seed.sqlite`**: Semilla reproducible de 164 KB con **163 ingredientes esenciales** de la cocina española y mediterránea (densidades reales g/ml, pesos unitarios, macros por 100 g, alérgenos UE, rol culinario y perfil de sabor), **30 reglas de sustitución verificadas** (`lower_fat`, `gluten_free`, `vegan`, `boost_umami`, `reduce_sugar`) e importador CSV para ampliaciones con BEDCA / USDA.
-- **`crates/nutrition`**: Conversión determinista de medidas caseras españolas (`cucharada`, `cucharadita`, `vaso`, `taza`, `pizca`, `diente`, `unidades`, `g`, `kg`, `ml`, `l`, etc.) a gramos, cálculo exacto de macros/alérgenos por ración, `confidence_coverage` y motor de sugerencias con atribución porcentual de nutrientes.
-- **`crates/heuristic-nlp`**: Estructuración determinista en Rust (0 LLMs) de texto OCR sucio o manuscrito en español hacia `RecipeDocV1`, extrayendo tiempos (`timer_seconds`), temperaturas (`temperature_celsius`, incl. *"horno fuerte/medio/suave"*), categoría e inferencia de `FlavorProfile`.
+## Checklist Detallado por Fase
+
+### Fase 0 — Inicialización & Higiene Open Source
+- [x] Workspace raíz de Cargo con `[workspace.dependencies]` centralizadas.
+- [x] `.gitignore` reforzado contra secretos, DBs temporales y modelos pesados (`*.safetensors`, `*.onnx`).
+- [x] Doble licencia `MIT OR Apache-2.0`, `README.md`, `CONTRIBUTING.md` y CI en runner local Ubuntu.
+
+### Fase 1 — Dominio, Catálogo Nutricional y Parser Heurístico
+- [x] `crates/domain`: `RecipeDocV1`, validación estricta de invariantes, UUIDv7 y motor de escalado no lineal (`Linear`, `SublinearSpice`, `Leavening`, `FixedFrying`).
+- [x] `crates/db`: Esquema SQLite completo con `rusqlite` (`bundled`), escritura/lectura transaccional, soft-delete y búsqueda léxica FTS5 sin acentos (`unicode61 remove_diacritics 2`).
+- [x] `crates/seed-builder` y `assets/nutrition_seed.sqlite`: Semilla reproducible con 163 alimentos mediterráneos/españoles, 30 reglas en `culinary_substitutions` e importador CSV para BEDCA/USDA.
+- [x] `crates/nutrition`: Conversión determinista de medidas caseras españolas a gramos, suma exacta de macros/alérgenos por ración, `confidence_coverage` y sugerencias culinarias con atribución porcentual.
+- [x] `crates/heuristic-nlp`: Parser determinista de texto OCR/manuscritos en español (sin LLM) validado con suite E2E de 20 recetas reales.
+
+### Fase 2 — Búsqueda Semántica Local e Importador Web
+- [x] `crates/local-embed`: Motor de embeddings locales en Rust (`candle`) con salida normalizada `FLOAT[256]`, modo ligero/fixture determinista offline para tests rápidos y script reproducible de descarga de modelo con verificación SHA-256 en `assets/models/`.
+- [x] `crates/db`: Indexación vectorial (`FLOAT[256]`), extractor determinista de filtros explícitos en lenguaje natural (tiempo máximo, sabor/picante, categoría, exclusiones dietéticas) y fusión híbrida RRF (`Reciprocal Rank Fusion`) con `recipes_fts` en `< 50 ms`.
+- [x] `crates/importer`: Extractor HTML de `application/ld+json` (`schema.org/Recipe`, incluyendo `@graph`, arrays, duraciones ISO-8601 `PT...` y entidades HTML) hacia `RecipeDocV1` sin IA + limpiador de salida OCR.
+- [x] Suite de tests de integración para importación HTML (varios formatos reales de blogs) y búsqueda semántica/híbrida RRF offline.
+
+### Fase 3 — Plugins Móviles de IA Nativa y Seguridad
+- [ ] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` / `ML Kit Text`).
+- [ ] `tauri-plugin-local-ai`: Puente `FoundationModels` / `Gemini Nano` con fallback automático a `heuristic-nlp` y tests del trait `OnDeviceAssistant`.
+- [ ] `tauri-plugin-mobile-security`: Keychain/Keystore biométrico y WakeLock.
+
+### Fase 4 — Cifrado E2EE, Backups, WebAssembly y Relay Ciego
+- [ ] `crates/crypto`: Cifrado `XChaCha20-Poly1305`, hashing y firmas `Ed25519`.
+- [ ] `crates/sync-backup`: Snapshots `.tar.zst`, WebDAV, S3 y buzón familiar colaborativo.
+- [ ] `crates/wasm-web` y `crates/relay-server`: Bindings Wasm para PWA y servidor Axum ciego sobre R2.
+
+### Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst
+- [ ] `crates/book-engine`: Curador local, plantillas `typst`, auditoría de DPI, cálculo dinámico de lomo y compilación de `interior.pdf` y `cover.pdf`.
+- [ ] `apps/ui-shared`, `apps/tauri-app` y `apps/web-pwa`: 4 vistas minimalistas y Modo Cocina.

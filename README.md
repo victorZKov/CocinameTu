@@ -32,17 +32,22 @@ CocinameTu/
 ├── SPEC.md                     # Especificación arquitectónica completa
 ├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
 ├── progress.md                 # Estado actualizado del roadmap por fases
+├── scripts/
+│   └── download-embedding-model.sh # Descarga reproducible de modelos con verificación SHA-256
 ├── assets/
-│   └── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones)
+│   ├── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones)
+│   └── models/manifest.json    # Perfiles y sumas SHA-256 de modelos BERT/MiniLM/E5 (los .safetensors no se suben)
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
-    ├── db/                     # SQLite (rusqlite bundled), migraciones y búsqueda FTS5 sin acentos
+    ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF
+    ├── local-embed/            # Motor Candle en Rust: embeddings normalizados FLOAT[256] + modo ligero offline
     ├── nutrition/              # Conversión de medidas caseras a gramos, macros, alérgenos y mejoras
     ├── heuristic-nlp/          # Parser determinista de texto OCR/manuscritos en español (sin LLM)
+    ├── importer/               # Extractor HTML schema.org/Recipe (JSON-LD/@graph) + limpiador espacial OCR
     └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite + importador CSV BEDCA/USDA
 ```
 
-*(Los crates de fases posteriores — `local-embed`, `importer`, `crypto`, `sync-backup`, `book-engine`, `wasm-web`, `relay-server` y apps Svelte 5 / Tauri v2 — se incorporan incrementalmente según [`progress.md`](./progress.md)).*
+*(Los crates de fases posteriores — `crypto`, `sync-backup`, `book-engine`, `wasm-web`, `relay-server` y apps Svelte 5 / Tauri v2 — se incorporan incrementalmente según [`progress.md`](./progress.md)).*
 
 ---
 
@@ -57,10 +62,14 @@ CocinameTu/
 # 1. Regenerar (opcional) el catálogo nutricional SQLite desde crates/seed-builder
 cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite
 
-# 2. Ampliar (opcional) la semilla importando un CSV compatible con BEDCA / USDA
+# 2. Descargar (opcional) el modelo local de embeddings con verificación SHA-256 (~34 MB)
+#    Nota: cargo test funciona 100 % offline sin este paso gracias al modo determinista ligero.
+# ./scripts/download-embedding-model.sh bge-micro-v2
+
+# 3. Ampliar (opcional) la semilla importando un CSV compatible con BEDCA / USDA
 # cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite --import-foods-csv ruta/bedca.csv
 
-# 3. Verificar formato, linter estricto y batería completa de tests
+# 4. Verificar formato, linter estricto y batería completa de tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -74,7 +83,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 
 - [x] **Fase 0:** Inicialización limpia del workspace, higiene Open Source y CI en runner local.
 - [x] **Fase 1:** Dominio (`RecipeDocV1`), escalado no lineal, SQLite + FTS5 sin tildes, catálogo nutricional español/mediterráneo, motor nutricional determinista y parser OCR `heuristic-nlp` validado contra 20 recetas caseras reales.
-- [ ] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `sqlite-vec` + fusión RRF) e importador Web `schema.org/Recipe`.
+- [x] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `recipes_vec` + fusión RRF) e importador Web `schema.org/Recipe` + limpiador OCR.
 - [ ] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO y seguridad biométrica.
 - [ ] **Fase 4:** Cifrado E2EE (`XChaCha20-Poly1305`), snapshots `.tar.zst` / WebDAV, `wasm-web` y `relay-server` ciego.
 - [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).

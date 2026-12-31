@@ -3,21 +3,32 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod hybrid_search;
+
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use recetario_domain::{
-    new_uuid_v7, CulinaryRole, CulinarySubstitution, Difficulty, DishCategory, DomainError,
-    ExtractionEngine, FlavorProfile, FlavorWeights, FoodCatalogEntry, IngredientItem, RecipeDocV1,
-    ScalingMode, SourceType, StepItem, SubstitutionGoal, RECIPE_SCHEMA_VERSION_V1,
+pub use hybrid_search::{
+    blob_cosine_similarity, decode_f32_vec_le, encode_f32_vec_le, extract_explicit_filters,
+    recipe_matches_filters, ExtractedQuery, HybridSearchHit, SearchFilters, VectorSearchHit,
+    DEFAULT_RRF_K, VECTOR_BLOB_BYTES, VECTOR_DIMS,
 };
+use recetario_domain::{
+    new_uuid_v7, normalize_search_text, CulinaryRole, CulinarySubstitution, Difficulty,
+    DishCategory, DomainError, ExtractionEngine, FlavorProfile, FlavorWeights, FoodCatalogEntry,
+    IngredientItem, RecipeDocV1, ScalingMode, SourceType, StepItem, SubstitutionGoal,
+    RECIPE_SCHEMA_VERSION_V1,
+};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const MIGRATION_V2_SQL: &str = include_str!("migrations_v2.sql");
+const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 const FTS_STOPWORDS_ES: &[&str] = &[
     "a", "al", "con", "de", "del", "el", "en", "la", "las", "lo", "los", "o", "para", "por", "sin",
@@ -42,6 +53,9 @@ pub enum DbError {
 
     #[error("valor inválido para family_rating ({0}): debe estar entre 1 y 5")]
     InvalidRating(u8),
+
+    #[error("dimensión de vector inválida: se esperaban {expected} bytes, recibidos {actual}")]
+    InvalidVectorBlob { expected: usize, actual: usize },
 }
 
 impl From<rusqlite::Error> for DbError {
@@ -133,6 +147,7 @@ impl Database {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        register_vector_functions(&conn)?;
         Ok(Self { conn })
     }
 
@@ -150,6 +165,8 @@ impl Database {
     }
 
     fn configure_and_migrate(&mut self) -> Result<(), DbError> {
+        register_vector_functions(&self.conn)?;
+
         self.conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
@@ -166,9 +183,19 @@ impl Database {
             |row| row.get(0),
         )?;
 
-        if current_version < CURRENT_SCHEMA_VERSION {
+        if current_version < 1 {
             let tx = self.conn.transaction()?;
             tx.execute_batch(MIGRATION_V1_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![1_i32, current_unix_timestamp()],
+            )?;
+            tx.commit()?;
+        }
+
+        if current_version < CURRENT_SCHEMA_VERSION {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V2_SQL)?;
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![CURRENT_SCHEMA_VERSION, current_unix_timestamp()],
@@ -672,7 +699,7 @@ impl Database {
         Ok(recipes)
     }
 
-    /// Marca una receta como eliminada (`deleted_at`) y la retira del índice léxico FTS5.
+    /// Marca una receta como eliminada (`deleted_at`) y la retira de los índices FTS5 y vectorial.
     pub fn soft_delete_recipe(
         &mut self,
         recipe_id: &str,
@@ -688,8 +715,346 @@ impl Database {
             "DELETE FROM recipes_fts WHERE recipe_id = ?1",
             params![recipe_id],
         )?;
+        tx.execute(
+            "DELETE FROM recipes_vec WHERE recipe_id = ?1",
+            params![recipe_id],
+        )?;
         tx.commit()?;
         Ok(affected > 0)
+    }
+
+    /// Guarda una receta y su embedding `FLOAT[256]` de manera coordinada.
+    pub fn save_recipe_with_embedding(
+        &mut self,
+        input: &SaveRecipeInput,
+        embedding: &[f32; VECTOR_DIMS],
+    ) -> Result<StoredRecipe, DbError> {
+        let stored = self.save_recipe(input)?;
+        self.upsert_recipe_embedding(&stored.doc.id, embedding)?;
+        Ok(stored)
+    }
+
+    /// Inserta o actualiza el vector `FLOAT[256]` de una receta en `recipes_vec`.
+    pub fn upsert_recipe_embedding(
+        &mut self,
+        recipe_id: &str,
+        embedding: &[f32; VECTOR_DIMS],
+    ) -> Result<(), DbError> {
+        let blob = encode_f32_vec_le(embedding);
+        self.conn.execute(
+            "INSERT INTO recipes_vec (recipe_id, embedding)
+             VALUES (?1, ?2)
+             ON CONFLICT(recipe_id) DO UPDATE SET embedding = excluded.embedding",
+            params![recipe_id, blob],
+        )?;
+        Ok(())
+    }
+
+    /// Recupera el vector `FLOAT[256]` almacenado para una receta si existe.
+    pub fn get_recipe_embedding(
+        &self,
+        recipe_id: &str,
+    ) -> Result<Option<[f32; VECTOR_DIMS]>, DbError> {
+        let blob_opt: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT embedding FROM recipes_vec WHERE recipe_id = ?1",
+                params![recipe_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match blob_opt {
+            Some(blob) => {
+                let decoded = decode_f32_vec_le(&blob).ok_or(DbError::InvalidVectorBlob {
+                    expected: VECTOR_BLOB_BYTES,
+                    actual: blob.len(),
+                })?;
+                Ok(Some(decoded))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Búsqueda vectorial pura sobre `recipes_vec` usando la función escalar SQLite `vec_distance_cosine`
+    /// y aplicando filtros explícitos de tiempo, sabor, categoría y dieta.
+    pub fn search_recipes_vector(
+        &self,
+        query_embedding: &[f32; VECTOR_DIMS],
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<VectorSearchHit>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let query_blob = encode_f32_vec_le(query_embedding);
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.title, r.dish_category, r.total_minutes,
+                    r.flavor_profile_json, r.dietary_flags_json,
+                    COALESCE(f.ingredients_text, ''),
+                    vec_cosine_similarity(v.embedding, ?1) AS sim,
+                    vec_distance_cosine(v.embedding, ?1) AS dist
+             FROM recipes_vec v
+             INNER JOIN recipes r ON r.id = v.recipe_id
+             LEFT JOIN recipes_fts f ON f.recipe_id = r.id
+             WHERE r.deleted_at IS NULL
+             ORDER BY dist ASC",
+        )?;
+
+        let mut rows = stmt.query(params![query_blob])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let recipe_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let cat_str: String = row.get(2)?;
+            let total_i64: i64 = row.get(3)?;
+            let flavor_json: String = row.get(4)?;
+            let dietary_json: String = row.get(5)?;
+            let ing_text: String = row.get(6)?;
+            let sim: f64 = row.get(7)?;
+            let dist: f64 = row.get(8)?;
+
+            let category = DishCategory::from_str(&cat_str)?;
+            let total_minutes =
+                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
+                    column: "total_minutes".to_string(),
+                    detail: e.to_string(),
+                })?;
+            let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
+            let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
+            let ing_norm = normalize_search_text(&format!("{title} {ing_text}"));
+
+            if !recipe_matches_filters(
+                category,
+                total_minutes,
+                &flavors,
+                &dietary_flags,
+                &ing_norm,
+                filters,
+            ) {
+                continue;
+            }
+
+            hits.push(VectorSearchHit {
+                recipe_id,
+                title,
+                dish_category: category,
+                total_minutes,
+                cosine_similarity: sim,
+                cosine_distance: dist,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(hits)
+    }
+
+    /// Motor de búsqueda híbrida en lenguaje natural (`SPEC.md` §6.3):
+    /// 1. Extrae filtros explícitos (`total_minutes`, `spicy`, `category`, exclusiones dietéticas/alérgenos).
+    /// 2. Ejecuta búsqueda léxica FTS5 filtrada (`BM25`).
+    /// 3. Ejecuta búsqueda semántica vectorial filtrada (`FLOAT[256]` distancia coseno).
+    /// 4. Fusiona ambos rankings mediante `Reciprocal Rank Fusion` (`RRF`, `k = 60`).
+    pub fn search_recipes_hybrid_rrf(
+        &self,
+        raw_query: &str,
+        query_embedding: Option<&[f32; VECTOR_DIMS]>,
+        limit: usize,
+    ) -> Result<(ExtractedQuery, Vec<HybridSearchHit>), DbError> {
+        let extracted = extract_explicit_filters(raw_query);
+        if limit == 0 {
+            return Ok((extracted, Vec::new()));
+        }
+
+        let candidate_depth = limit.saturating_mul(4).max(30);
+        let fts_candidates = self.fts_filtered_candidates(
+            &extracted.lexical_query,
+            &extracted.filters,
+            candidate_depth,
+        )?;
+        let vec_candidates = match query_embedding {
+            Some(emb) => self.search_recipes_vector(emb, &extracted.filters, candidate_depth)?,
+            None => Vec::new(),
+        };
+
+        #[derive(Clone)]
+        struct AccEntry {
+            title: String,
+            category: DishCategory,
+            total_minutes: u16,
+            fts_rank: Option<usize>,
+            vec_rank: Option<usize>,
+            cosine_similarity: Option<f64>,
+            rrf_score: f64,
+        }
+
+        let mut merged: HashMap<String, AccEntry> = HashMap::new();
+
+        for (idx, fts_hit) in fts_candidates.iter().enumerate() {
+            let rank = idx + 1;
+            let rrf = 1.0 / (DEFAULT_RRF_K + rank as f64);
+            merged.insert(
+                fts_hit.recipe_id.clone(),
+                AccEntry {
+                    title: fts_hit.title.clone(),
+                    category: fts_hit.dish_category,
+                    total_minutes: fts_hit.total_minutes,
+                    fts_rank: Some(rank),
+                    vec_rank: None,
+                    cosine_similarity: None,
+                    rrf_score: rrf,
+                },
+            );
+        }
+
+        for (idx, vec_hit) in vec_candidates.iter().enumerate() {
+            let rank = idx + 1;
+            let rrf = (1.0 / (DEFAULT_RRF_K + rank as f64)) + (vec_hit.cosine_similarity * 1e-5);
+            merged
+                .entry(vec_hit.recipe_id.clone())
+                .and_modify(|entry| {
+                    entry.vec_rank = Some(rank);
+                    entry.cosine_similarity = Some(vec_hit.cosine_similarity);
+                    entry.rrf_score += rrf;
+                })
+                .or_insert_with(|| AccEntry {
+                    title: vec_hit.title.clone(),
+                    category: vec_hit.dish_category,
+                    total_minutes: vec_hit.total_minutes,
+                    fts_rank: None,
+                    vec_rank: Some(rank),
+                    cosine_similarity: Some(vec_hit.cosine_similarity),
+                    rrf_score: rrf,
+                });
+        }
+
+        if merged.is_empty() && query_embedding.is_none() {
+            for stored in self.list_active_recipes()? {
+                let ing_text = stored
+                    .doc
+                    .ingredients
+                    .iter()
+                    .map(|i| i.display_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ing_norm = normalize_search_text(&format!("{} {ing_text}", stored.doc.title));
+                if recipe_matches_filters(
+                    stored.doc.category,
+                    stored.total_minutes,
+                    &stored.doc.flavors,
+                    &stored.dietary_flags,
+                    &ing_norm,
+                    &extracted.filters,
+                ) {
+                    let rank = merged.len() + 1;
+                    merged.insert(
+                        stored.doc.id.clone(),
+                        AccEntry {
+                            title: stored.doc.title,
+                            category: stored.doc.category,
+                            total_minutes: stored.total_minutes,
+                            fts_rank: None,
+                            vec_rank: None,
+                            cosine_similarity: None,
+                            rrf_score: 1.0 / (DEFAULT_RRF_K + rank as f64),
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut results: Vec<HybridSearchHit> = merged
+            .into_iter()
+            .map(|(recipe_id, acc)| HybridSearchHit {
+                recipe_id,
+                title: acc.title,
+                dish_category: acc.category,
+                total_minutes: acc.total_minutes,
+                rrf_score: acc.rrf_score,
+                fts_rank: acc.fts_rank,
+                vec_rank: acc.vec_rank,
+                cosine_similarity: acc.cosine_similarity,
+            })
+            .collect();
+
+        results.sort_by(|a, b| {
+            b.rrf_score
+                .partial_cmp(&a.rrf_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.recipe_id.cmp(&b.recipe_id))
+        });
+        results.truncate(limit);
+
+        Ok((extracted, results))
+    }
+
+    fn fts_filtered_candidates(
+        &self,
+        lexical_query: &str,
+        filters: &SearchFilters,
+        limit: usize,
+    ) -> Result<Vec<FtsSearchHit>, DbError> {
+        let Some(or_expr) = build_fts5_or_match_expression(lexical_query) else {
+            return Ok(Vec::new());
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.title, r.dish_category, r.total_minutes,
+                    r.flavor_profile_json, r.dietary_flags_json,
+                    recipes_fts.ingredients_text,
+                    bm25(recipes_fts, 0.0, 5.0, 2.5, 1.5, 1.0) AS score
+             FROM recipes_fts
+             INNER JOIN recipes r ON r.id = recipes_fts.recipe_id
+             WHERE recipes_fts MATCH ?1 AND r.deleted_at IS NULL
+             ORDER BY score ASC",
+        )?;
+
+        let mut rows = stmt.query(params![or_expr])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let recipe_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let cat_str: String = row.get(2)?;
+            let total_i64: i64 = row.get(3)?;
+            let flavor_json: String = row.get(4)?;
+            let dietary_json: String = row.get(5)?;
+            let ing_text: String = row.get(6)?;
+            let bm25_score: f64 = row.get(7)?;
+
+            let category = DishCategory::from_str(&cat_str)?;
+            let total_minutes =
+                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
+                    column: "total_minutes".to_string(),
+                    detail: e.to_string(),
+                })?;
+            let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
+            let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
+            let ing_norm = normalize_search_text(&format!("{title} {ing_text}"));
+
+            if !recipe_matches_filters(
+                category,
+                total_minutes,
+                &flavors,
+                &dietary_flags,
+                &ing_norm,
+                filters,
+            ) {
+                continue;
+            }
+
+            out.push(FtsSearchHit {
+                recipe_id,
+                title,
+                dish_category: category,
+                total_minutes,
+                bm25_score,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Búsqueda léxica FTS5 insensible a mayúsculas, acentos y diacríticos (`remove_diacritics 2`).
@@ -896,6 +1261,52 @@ pub fn build_fts5_match_expression(raw_query: &str) -> Option<String> {
         .join(" AND ");
 
     Some(expr)
+}
+
+/// Construye una expresión `MATCH` de FTS5 con operador `OR` para alimentar la rama léxica BM25 de RRF
+/// en consultas largas en lenguaje natural (ej. *"cena ligera con pescado o verdura"*).
+pub fn build_fts5_or_match_expression(raw_query: &str) -> Option<String> {
+    let raw_tokens: Vec<String> = raw_query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.len() >= 3)
+        .map(str::to_lowercase)
+        .collect();
+
+    let meaningful: Vec<&String> = raw_tokens
+        .iter()
+        .filter(|tok| !FTS_STOPWORDS_ES.contains(&tok.as_str()))
+        .collect();
+
+    if meaningful.is_empty() {
+        return None;
+    }
+
+    Some(
+        meaningful
+            .into_iter()
+            .map(|tok| format!("{tok}*"))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
+fn register_vector_functions(conn: &Connection) -> Result<(), DbError> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+
+    conn.create_scalar_function("vec_cosine_similarity", 2, flags, |ctx| {
+        let a = ctx.get_raw(0).as_blob().unwrap_or(&[]);
+        let b = ctx.get_raw(1).as_blob().unwrap_or(&[]);
+        Ok(blob_cosine_similarity(a, b).unwrap_or(0.0))
+    })?;
+
+    conn.create_scalar_function("vec_distance_cosine", 2, flags, |ctx| {
+        let a = ctx.get_raw(0).as_blob().unwrap_or(&[]);
+        let b = ctx.get_raw(1).as_blob().unwrap_or(&[]);
+        let sim = blob_cosine_similarity(a, b).unwrap_or(0.0);
+        Ok(1.0 - sim)
+    })?;
+
+    Ok(())
 }
 
 fn current_unix_timestamp() -> i64 {

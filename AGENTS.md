@@ -1,7 +1,7 @@
 # AGENTS.md — Reglas Operativas del Repositorio
 
 ## Fuente de Verdad
-Lee `SPEC.md` antes de escribir código. Toda decisión arquitectónica debe respetar el diseño **Local-First & Zero-Cloud-AI**.
+Lee `SPEC.md` y `progress.md` antes de escribir código. Toda decisión arquitectónica debe respetar el diseño **Local-First & Zero-Cloud-AI**, actualizando las casillas `[x]` en `progress.md` únicamente cuando la fase correspondiente esté verificada en verde.
 
 ## Guardarraíles Estrictos
 1. **Cero llamadas a IA en la nube:** No añadas SDKs ni llamadas HTTP a OpenAI, Anthropic, Gemini Cloud, Cohere ni similares.

@@ -1418,6 +1418,9 @@ fn infer_dish_category(
     }
 
     // 4. Sopas, cremas y cuchara fría/caliente líquida
+    if norm_title.starts_with("crema ") && !norm_title.contains("crema catalana") {
+        return DishCategory::Soup;
+    }
     for kw in [
         "sopa",
         "crema de",
@@ -1501,8 +1504,8 @@ fn estimate_prep_and_cook_minutes(
         0
     };
 
-    let base_prep = (ingredients.len() * 2 + steps.len() * 2).clamp(5, 45);
-    let prep_minutes = u16::try_from(base_prep).unwrap_or(15);
+    let base_prep = (ingredients.len() + steps.len()).clamp(5, 35);
+    let prep_minutes = u16::try_from(base_prep).unwrap_or(10);
     (prep_minutes, cook_minutes)
 }
 
@@ -1567,6 +1570,57 @@ fn synthesize_fallback_title(ingredients: &[IngredientItem], catalog: &FoodCatal
         }
     }
     "Receta familiar".to_string()
+}
+
+/// Parsea determinísticamente una línea individual de ingrediente en español (reutilizable por `crates/importer`).
+pub fn parse_ingredient_line(
+    raw_line: &str,
+    catalog: &FoodCatalogIndex,
+) -> Result<Vec<IngredientItem>, HeuristicNlpError> {
+    let pat = patterns()?;
+    Ok(parse_ingredient_entry(raw_line, catalog, pat))
+}
+
+/// Construye un `StepItem` extrayendo `timer_seconds` y `temperature_celsius` de una instrucción en español.
+pub fn parse_step_instruction(
+    step_number: u16,
+    instruction: &str,
+) -> Result<StepItem, HeuristicNlpError> {
+    let pat = patterns()?;
+    let trimmed = instruction.trim();
+    Ok(StepItem {
+        step_number,
+        instruction: trimmed.to_string(),
+        timer_seconds: extract_timer_seconds(trimmed, pat),
+        temperature_celsius: extract_temperature_celsius(trimmed, pat),
+    })
+}
+
+/// Infiere determinísticamente el `FlavorProfile` a partir de la lista de ingredientes resueltos.
+pub fn infer_flavors_from_ingredients(
+    ingredients: &[IngredientItem],
+    catalog: &FoodCatalogIndex,
+) -> FlavorProfile {
+    infer_flavor_profile(ingredients, catalog)
+}
+
+/// Infiere determinísticamente la categoría gastronómica del plato a partir del título, ingredientes y pasos.
+pub fn infer_category_from_recipe(
+    title: &str,
+    ingredients: &[IngredientItem],
+    steps: &[StepItem],
+    catalog: &FoodCatalogIndex,
+) -> DishCategory {
+    infer_dish_category(title, ingredients, steps, catalog)
+}
+
+/// Infiere determinísticamente la dificultad a partir de la cantidad de ingredientes, pasos y minutos totales.
+pub fn infer_difficulty_from_recipe(
+    ingredients: &[IngredientItem],
+    steps: &[StepItem],
+    total_minutes: u16,
+) -> Difficulty {
+    infer_difficulty(ingredients, steps, total_minutes)
 }
 
 #[cfg(test)]
