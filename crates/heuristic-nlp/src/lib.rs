@@ -3,6 +3,10 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+mod written;
+
+pub use written::{build_written_recipe, WrittenRecipe};
+
 use std::sync::OnceLock;
 
 use recetario_domain::{
@@ -582,7 +586,25 @@ fn is_servings_only_line(line: &str, pat: &CompiledPatterns) -> bool {
     if stripped.split_whitespace().count() > 5 {
         return false;
     }
-    extract_servings(stripped, pat).is_some()
+    // "Natillas (4 personas)" es el nombre del plato, no una línea de comensales.
+    let first_word = stripped
+        .split_whitespace()
+        .next()
+        .map(normalize_search_text)
+        .unwrap_or_default();
+    let starts_with_servings = first_word.starts_with(|c: char| c.is_ascii_digit())
+        || [
+            "para",
+            "racion",
+            "raciones",
+            "comensales",
+            "personas",
+            "rinde",
+            "salen",
+            "unas",
+        ]
+        .contains(&first_word.as_str());
+    starts_with_servings && extract_servings(stripped, pat).is_some()
 }
 
 fn clean_recipe_title(line: &str, pat: &CompiledPatterns) -> String {
@@ -1627,6 +1649,25 @@ pub fn infer_difficulty_from_recipe(
 mod tests {
     use super::*;
     use seed_builder::default_food_catalog;
+
+    #[test]
+    fn short_titles_with_servings_are_not_lost() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        for (first_line, title) in [
+            (
+                "Lentejas Estofadas Caseras (4 personas)",
+                "Lentejas Estofadas Caseras",
+            ),
+            ("Natillas (6 personas)", "Natillas"),
+            ("Natillas\nPara 6 personas", "Natillas"),
+        ] {
+            let text = format!(
+                "{first_line}\nIngredientes:\n- 500 ml de leche\nPreparación:\n1. Calentar 5 minutos."
+            );
+            let doc = parse_ocr_recipe(&text, &catalog).expect("parse");
+            assert_eq!(doc.title, title);
+        }
+    }
 
     #[test]
     fn parses_dirty_handwritten_spanish_ocr_recipe() {

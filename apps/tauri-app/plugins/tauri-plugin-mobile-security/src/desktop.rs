@@ -201,6 +201,15 @@ impl<R: Runtime> MobileSecurity<R> {
         self.engine.set_wake_lock(enabled)
     }
 
+    /// El menú de enviar solo existe en el móvil.
+    pub fn share_text(&self, _text: &str) -> Result<(), MobileSecurityError> {
+        Err(MobileSecurityError::NotAvailable)
+    }
+
+    pub fn share_file(&self, _path: &str, _mime_type: &str) -> Result<(), MobileSecurityError> {
+        Err(MobileSecurityError::NotAvailable)
+    }
+
     pub fn wake_lock_state(&self) -> Result<WakeLockState, MobileSecurityError> {
         self.engine.wake_lock_state()
     }

@@ -47,6 +47,9 @@ RUN apt-get update \
 COPY --from=builder --chown=cocinametu:cocinametu /build/target/release/recetario-relay-server /usr/local/bin/recetario-relay-server
 COPY --from=builder --chown=cocinametu:cocinametu /build/apps/web-pwa/dist /srv/www
 
+# Aquí se monta la carpeta con la aplicación de Android (`docker-compose.yml`).
+RUN mkdir -p /srv/www/descargas
+
 USER cocinametu
 WORKDIR /var/lib/cocinametu
 

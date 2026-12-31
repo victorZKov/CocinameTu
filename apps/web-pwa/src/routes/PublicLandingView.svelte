@@ -1,592 +1,193 @@
 <script lang="ts">
-  import type { WebPersistenceMode } from '../deviceVault.js';
-  import type { QrVisualSession, WasmPwaBackend } from '../wasmBackend.js';
+  import InstallApp from '../components/InstallApp.svelte';
+  import PhoneCodeDialog from '../components/PhoneCodeDialog.svelte';
+  import SiteHeader from '../components/SiteHeader.svelte';
+  import type { WasmPwaBackend } from '../wasmBackend.js';
+  import shotCook from '../assets/pantalla-cocinar.webp';
+  import shotHome from '../assets/pantalla-inicio.webp';
+  import shotPhoto from '../assets/pantalla-foto.webp';
+  import shotRecipe from '../assets/pantalla-receta.webp';
+  import shotSend from '../assets/pantalla-enviar.webp';
 
   interface Props {
     backend: WasmPwaBackend;
-    onEnterPrivateApp: () => void;
-    onOpenSampleMailbox: () => void;
+    onGo: (path: string) => void;
   }
 
-  let { backend, onEnterPrivateApp, onOpenSampleMailbox }: Props = $props();
+  let { backend, onGo }: Props = $props();
+  let connecting = $state(false);
 
-  let qrSession = $state<QrVisualSession | null>(null);
-  let secondsLeft = $state(120);
-  let persistenceMode = $state<WebPersistenceMode>('ephemeral_ram');
-  let qrModalOpen = $state(false);
-  let dialogEl: HTMLDialogElement | undefined = $state();
-  let stopActiveStream: (() => void) | null = null;
-  let rotationCounter = $state(0);
-
-  async function refreshQrSession(): Promise<void> {
-    stopActiveStream?.();
-    stopActiveStream = null;
-    const started = await backend.startQrWebSession(
-      () => {
-        onEnterPrivateApp();
-      },
-      () => {
-        rotationCounter += 1;
-      },
-    );
-    qrSession = started.session;
-    secondsLeft = started.session.ttlSeconds;
-    stopActiveStream = started.stopStream;
-  }
-
-  $effect(() => {
-    persistenceMode = backend.getPersistenceMode();
-    void rotationCounter;
-    void refreshQrSession();
-    return () => {
-      stopActiveStream?.();
-    };
-  });
-
-  // Cuenta atrás de renovación automática cada 120s (TTL estricto en memoria)
-  $effect(() => {
-    const id = setInterval(() => {
-      if (secondsLeft <= 1) {
-        rotationCounter += 1;
-      } else {
-        secondsLeft -= 1;
-      }
-    }, 1000);
-    return () => clearInterval(id);
-  });
-
-  $effect(() => {
-    if (!dialogEl) return;
-    if (qrModalOpen && !dialogEl.open) dialogEl.showModal();
-    else if (!qrModalOpen && dialogEl.open) dialogEl.close();
-  });
-
-  async function selectPersistence(mode: WebPersistenceMode): Promise<void> {
-    persistenceMode = mode;
-    await backend.setPersistenceMode(mode);
-  }
+  const features = [
+    {
+      title: 'Haz una foto a la libreta',
+      text: 'La aplicación lee la receta en papel y la guarda con sus ingredientes y sus pasos.',
+      image: shotPhoto,
+      alt: 'Pantalla para añadir una receta con una foto',
+    },
+    {
+      title: 'Cocina paso a paso',
+      text: 'Un paso en cada pantalla, con letra grande. El reloj te avisa cuando pasa el tiempo.',
+      image: shotCook,
+      alt: 'Pantalla de un paso de la receta con letra grande',
+    },
+    {
+      title: '¿Hoy sois más en casa?',
+      text: 'Di cuántas personas coméis y las cantidades cambian solas.',
+      image: shotRecipe,
+      alt: 'Pantalla de una receta con el número de personas',
+    },
+    {
+      title: 'Envíasela a tus hijos',
+      text: 'Por WhatsApp o por correo. La abren sin instalar nada.',
+      image: shotSend,
+      alt: 'Pantalla para enviar una receta',
+    },
+  ];
 </script>
 
-<div class="landing-page">
-  <header class="site-topbar">
-    <div class="brand-lockup">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <div>
-        <strong>cocinametu.es</strong>
-        <span>Recetario Familiar · Zero-Cloud-AI</span>
+<div class="site">
+  <SiteHeader {onGo} onPhoneCode={() => (connecting = true)} />
+
+  <main>
+    <section class="hero">
+      <div class="hero-text">
+        <h1>Las recetas de tu familia, siempre a mano</h1>
+        <p class="big">Guárdalas en el móvil con una foto y cocínalas paso a paso.</p>
+        <InstallApp onTry={() => onGo('/app')} />
+        <p class="promise">Gratis, sin publicidad y sin registrarse.</p>
       </div>
-    </div>
-
-    <nav class="top-actions" aria-label="Acciones rápidas">
-      <a
-        href="https://github.com/victorZKov/CocinameTu"
-        target="_blank"
-        rel="noopener noreferrer"
-        class="btn-pill btn-neutral"
-      >
-        Código Open Source (Rust)
-      </a>
-      <button
-        type="button"
-        class="btn-pill btn-neutral"
-        onclick={() => {
-          qrModalOpen = true;
-        }}
-      >
-        Acceso Familiar QR
-      </button>
-      <button
-        type="button"
-        class="btn-pill btn-primary-tangerine"
-        onclick={onEnterPrivateApp}
-      >
-        Abrir Área Familiar →
-      </button>
-    </nav>
-  </header>
-
-  <main class="landing-main" id="landing-content">
-    <section class="hero-split" aria-labelledby="hero-main-heading">
-      <div class="bento-card hero-copy">
-        <div class="pill-cluster">
-          <span class="badge-pill badge-tangerine">100 % Local-First</span>
-          <span class="badge-pill badge-mint">Cero tokens ni nubes de IA</span>
-          <span class="badge-pill badge-berry">Cifrado Post-Cuántico X-Wing</span>
-        </div>
-
-        <h1 id="hero-main-heading">
-          Los cuadernos de cocina de tu familia, digitalizados en casa y maquetados para imprenta
-        </h1>
-
-        <p class="hero-lead">
-          Escanea manuscritos con manchas de aceite, calcula anillos nutricionales reales sin alucinaciones, comparte enlaces cifrados de extremo a extremo y genera el libro físico con sangrado y lomo exactos usando Rust y Typst.
-        </p>
-
-        <div class="cta-cluster">
-          <button
-            type="button"
-            class="btn-pill btn-primary-tangerine"
-            onclick={onEnterPrivateApp}
-          >
-            Entrar al Workspace Desktop Bento
-          </button>
-          <button
-            type="button"
-            class="btn-pill btn-soft-mint"
-            onclick={onOpenSampleMailbox}
-          >
-            Probar Buzón Colaborativo Familiar
-          </button>
-        </div>
-
-        <div class="download-strip">
-          <span>Disponible para:</span>
-          <strong>iOS · Android · macOS · Linux · Windows · WebAssembly</strong>
-        </div>
-      </div>
-
-      <!-- Tarjeta Directa de Acceso Familiar QR Post-Cuántico -->
-      <aside class="bento-card bento-saffron qr-access-card" aria-labelledby="qr-card-title">
-        <div class="qr-card-head">
-          <span class="badge-pill badge-tangerine">X-Wing (X25519 + ML-KEM-768)</span>
-          <span class="countdown-chip" aria-live="polite">
-            ↻ {secondsLeft}s
-          </span>
-        </div>
-
-        <h2 id="qr-card-title">Acceso Familiar QR</h2>
-        <p class="qr-sub">
-          Abre <strong>CocinameTu</strong> en tu móvil → <em>Ajustes → Vincular Web</em> y escanea este código de baja densidad. Sin cuentas ni contraseñas en servidor.
-        </p>
-
-        <div class="qr-frame">
-          {#if qrSession}
-            <svg
-              viewBox="0 0 {qrSession.viewBoxSize} {qrSession.viewBoxSize}"
-              shape-rendering="crispEdges"
-              role="img"
-              aria-label="Código QR de acceso familiar post-cuántico"
-              class="qr-svg"
-            >
-              <rect width="100%" height="100%" fill="#FFFFFF" rx="2" />
-              <path d={qrSession.pathD} fill="#1E1916" />
-            </svg>
-          {:else}
-            <div class="qr-loading">Generando clave efímera X-Wing...</div>
-          {/if}
-        </div>
-
-        <div class="ttl-bar" aria-hidden="true">
-          <div
-            class="ttl-fill"
-            style="transform: scaleX({Math.max(0, Math.min(1, secondsLeft / 120))});"
-          ></div>
-        </div>
-
-        <div class="persistence-toggle" role="group" aria-label="Modo de almacenamiento en este navegador">
-          <button
-            type="button"
-            class="mode-btn"
-            aria-pressed={persistenceMode === 'ephemeral_ram'}
-            onclick={() => void selectPersistence('ephemeral_ram')}
-          >
-            <strong>Sesión efímera en RAM</strong>
-            <span>Se destruye con `zeroize` al cerrar</span>
-          </button>
-          <button
-            type="button"
-            class="mode-btn"
-            aria-pressed={persistenceMode === 'remember_encrypted'}
-            onclick={() => void selectPersistence('remember_encrypted')}
-          >
-            <strong>Recordar en este equipo</strong>
-            <span>Persistencia cifrada en OPFS / IndexedDB</span>
-          </button>
-        </div>
-
-        {#if qrSession}
-          <code class="uri-preview">{qrSession.qrUri}</code>
-        {/if}
-      </aside>
+      <img class="phone" src={shotHome} alt="La aplicación con una receta para hoy" width="390" height="780" />
     </section>
 
-    <!-- Escaparate Bento 2x2 de los 4 Pilares -->
-    <section class="pillars-section" aria-labelledby="pillars-heading">
-      <h2 id="pillars-heading">Cuatro pilares para proteger la memoria gastronómica</h2>
+    {#each features as feature (feature.title)}
+      <section class="feature">
+        <div>
+          <h2>{feature.title}</h2>
+          <p class="big">{feature.text}</p>
+        </div>
+        <img
+          class="phone"
+          src={feature.image}
+          alt={feature.alt}
+          width="390"
+          height="780"
+          loading="lazy"
+        />
+      </section>
+    {/each}
 
-      <div class="pillars-grid">
-        <article class="bento-card bento-tangerine pillar-card">
-          <span class="badge-pill badge-tangerine">Pilar 1 · Zero-Cloud-AI</span>
-          <h3>Escaneo IA 100 % Local</h3>
-          <p>
-            Combina OCR nativo (`VisionKit` / `ML Kit`), modelos integrados del sistema operativo y el parser determinista en Rust `heuristic-nlp` capaz de entender <em>«2 cdas de AOVE»</em> o <em>«1/2 vaso de leche»</em> sin conexión.
-          </p>
-        </article>
+    <section class="book">
+      <h2>Y un libro con todas</h2>
+      <p class="big">
+        Junta tus recetas en un libro con tapas y dedicatoria, listo para llevar a una imprenta.
+      </p>
+    </section>
 
-        <article class="bento-card bento-berry pillar-card">
-          <span class="badge-pill badge-berry">Pilar 2 · Blind Relay</span>
-          <h3>Seguridad Híbrida Post-Cuántica</h3>
-          <p>
-            Enlaces directos con `XChaCha20-Poly1305` (`#key`), buzones y login QR con `X-Wing` (`ML-KEM-768` FIPS 203) protegidos contra MITM mediante `#blake3_256(pubkey)` y firmas duales `Ed25519 + ML-DSA-65` (FIPS 204).
-          </p>
-        </article>
-
-        <article class="bento-card bento-saffron pillar-card">
-          <span class="badge-pill badge-saffron">Pilar 3 · Imprenta</span>
-          <h3>Libro Físico con Typst</h3>
-          <p>
-            Audita que cada foto supere los `220 DPI` reales en papel y compila en menos de 1 segundo `interior.pdf` (sangrado 3 mm, *gutter* dinámico e índice por ingrediente) y `cover.pdf` con el grosor exacto del lomo.
-          </p>
-        </article>
-
-        <article class="bento-card bento-mint pillar-card">
-          <span class="badge-pill badge-mint">Pilar 4 · Soberanía</span>
-          <h3>Copias Soberanas para 20 Años</h3>
-          <p>
-            Tu recetario es un archivo SQLite abierto respaldado en snapshots `.tar.zst` deduplicados y cifrados con `Argon2id`, exportables a tu propio NAS WebDAV/Nextcloud, iCloud Drive o disco local.
-          </p>
-        </article>
-      </div>
+    <section class="last">
+      <h2>Empieza por la receta que más te piden</h2>
+      <InstallApp onTry={() => onGo('/app')} />
+      <p>Tus recetas se guardan en tu móvil. Solo las ve la persona a la que se las envíes.</p>
     </section>
   </main>
-
-  <dialog
-    bind:this={dialogEl}
-    class="bento-dialog qr-modal"
-    aria-labelledby="modal-qr-heading"
-    onclose={() => {
-      qrModalOpen = false;
-    }}
-  >
-    <div class="modal-stack">
-      <div class="modal-head">
-        <h1 id="modal-qr-heading">Vincular con tu móvil por QR Post-Cuántico</h1>
-        <button
-          type="button"
-          class="btn-pill btn-neutral"
-          onclick={() => {
-            qrModalOpen = false;
-          }}
-        >
-          Cerrar
-        </button>
-      </div>
-      {#if qrSession}
-        <div class="qr-frame modal-qr-frame">
-          <svg
-            viewBox="0 0 {qrSession.viewBoxSize} {qrSession.viewBoxSize}"
-            shape-rendering="crispEdges"
-            role="img"
-            aria-label="Código QR ampliado de acceso familiar"
-            class="qr-svg"
-          >
-            <rect width="100%" height="100%" fill="#FFFFFF" rx="2" />
-            <path d={qrSession.pathD} fill="#1E1916" />
-          </svg>
-        </div>
-        <p class="qr-sub">
-          Caduca y rota automáticamente en <strong>{secondsLeft} segundos</strong>.
-        </p>
-      {/if}
-      <div class="modal-actions">
-        <button type="button" class="btn-pill btn-neutral" onclick={() => void refreshQrSession()}>
-          Renovar QR ahora
-        </button>
-        <button
-          type="button"
-          class="btn-pill btn-primary-tangerine"
-          onclick={() => {
-            qrModalOpen = false;
-            onEnterPrivateApp();
-          }}
-        >
-          Continuar en modo local →
-        </button>
-      </div>
-    </div>
-  </dialog>
 </div>
 
+<PhoneCodeDialog
+  {backend}
+  open={connecting}
+  onClose={() => (connecting = false)}
+  onConnected={() => onGo('/app')}
+/>
+
 <style>
-  .landing-page {
-    max-inline-size: 1280px;
+  .site {
+    max-inline-size: 1080px;
     margin-inline: auto;
-    padding: clamp(1rem, 2.5vw, 2rem);
+    padding-inline: 1.1rem;
+    padding-block-end: 3rem;
+  }
+
+  main {
     display: flex;
     flex-direction: column;
-    gap: 1.75rem;
-  }
-
-  .site-topbar {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 1rem;
-  }
-
-  .brand-lockup {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-  }
-
-  .brand-mark {
-    inline-size: 18px;
-    block-size: 18px;
-    border-radius: var(--radius-pill);
-    background: var(--color-tangerine);
-    box-shadow: 0 0 0 6px var(--color-tangerine-soft);
-  }
-
-  .brand-lockup strong {
-    display: block;
-    font-family: var(--font-display);
-    font-size: 1.3rem;
-  }
-
-  .brand-lockup span {
-    display: block;
-    font-size: 0.8rem;
-    color: var(--text-secondary);
-  }
-
-  .top-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.6rem;
-  }
-
-  .landing-main {
-    display: flex;
-    flex-direction: column;
-    gap: 2rem;
-  }
-
-  .hero-split {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 1.25rem;
-    align-items: stretch;
-  }
-
-  @media (min-width: 960px) {
-    .hero-split {
-      grid-template-columns: 1.22fr 0.88fr;
-    }
-  }
-
-  .hero-copy {
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 1.25rem;
-    padding: clamp(1.5rem, 3vw, 2.35rem);
-  }
-
-  .pill-cluster,
-  .cta-cluster {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.55rem;
+    gap: clamp(2.5rem, 7vw, 5rem);
   }
 
   h1 {
-    font-size: clamp(1.85rem, 3.6vw, 2.75rem);
-    line-height: 1.12;
+    font-size: clamp(2.1rem, 6vw, 3.4rem);
   }
 
-  .hero-lead {
-    font-size: 1.04rem;
-    color: var(--text-secondary);
-    max-inline-size: 58ch;
+  h2 {
+    font-size: clamp(1.6rem, 4vw, 2.3rem);
   }
 
-  .download-strip {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-    font-size: 0.86rem;
-    color: var(--text-secondary);
-    border-block-start: 1px solid var(--border-subtle);
-    padding-block-start: 0.9rem;
-  }
-
-  .qr-access-card {
-    display: flex;
-    flex-direction: column;
-    gap: 0.8rem;
-    padding: 1.4rem;
-  }
-
-  .qr-card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.5rem;
-  }
-
-  .countdown-chip {
-    font-family: var(--font-mono);
-    font-size: 0.84rem;
-    font-weight: 700;
-    background: var(--bg-card);
-    border-radius: var(--radius-pill);
-    padding: 0.22rem 0.65rem;
-  }
-
-  .qr-sub {
-    font-size: 0.86rem;
-    color: var(--text-secondary);
-  }
-
-  .qr-frame {
-    align-self: center;
-    inline-size: min(230px, 100%);
-    aspect-ratio: 1 / 1;
-    background: #FFFFFF;
-    border-radius: var(--radius-md);
-    padding: 0.75rem;
-    box-shadow: var(--shadow-bento);
-    display: grid;
-    place-items: center;
-  }
-
-  .modal-qr-frame {
-    inline-size: min(280px, 100%);
-  }
-
-  .qr-svg {
-    inline-size: 100%;
-    block-size: 100%;
-  }
-
-  .qr-loading {
-    font-size: 0.85rem;
-    color: var(--text-secondary);
-    text-align: center;
-  }
-
-  .ttl-bar {
-    block-size: 6px;
-    border-radius: var(--radius-pill);
-    background: rgba(30, 25, 22, 0.10);
-    overflow: hidden;
-  }
-
-  .ttl-fill {
-    block-size: 100%;
-    inline-size: 100%;
-    background: var(--color-tangerine);
-    transform-origin: left center;
-    transition: transform 300ms linear;
-  }
-
-  .persistence-toggle {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.5rem;
-  }
-
-  @media (max-width: 480px) {
-    .persistence-toggle {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  .mode-btn {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.15rem;
-    text-align: left;
-    padding: 0.55rem 0.7rem;
-    border-radius: var(--radius-sm);
-    border: 1.5px solid var(--border-subtle);
-    background: var(--bg-card);
-    cursor: pointer;
-    font-size: 0.8rem;
-  }
-
-  .mode-btn span {
-    font-size: 0.72rem;
-    color: var(--text-secondary);
-  }
-
-  .mode-btn[aria-pressed='true'] {
-    border-color: var(--color-tangerine);
-    background: var(--color-tangerine-soft);
-  }
-
-  .uri-preview {
-    font-size: 0.72rem;
-    color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.7);
-    padding: 0.35rem 0.6rem;
-    border-radius: var(--radius-sm);
-  }
-
-  .pillars-section {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-  }
-
-  .pillars-section h2 {
-    font-size: clamp(1.35rem, 2.4vw, 1.7rem);
-  }
-
-  .pillars-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 1rem;
-  }
-
-  @media (min-width: 720px) {
-    .pillars-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  .pillar-card {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.6rem;
-    padding: 1.45rem;
-  }
-
-  .pillar-card h3 {
-    font-size: 1.22rem;
-  }
-
-  .pillar-card p {
-    font-size: 0.92rem;
-    color: var(--text-secondary);
-  }
-
-  dialog.qr-modal[open] .modal-stack {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 1rem;
-  }
-
-  .modal-head {
-    inline-size: 100%;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.75rem;
-  }
-
-  .modal-head h1 {
+  .big {
     font-size: 1.2rem;
   }
 
-  .modal-actions {
+  .hero,
+  .feature {
+    display: grid;
+    gap: 1.6rem;
+    align-items: center;
+  }
+
+  .hero-text,
+  .feature > div,
+  .book,
+  .last {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.6rem;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .hero {
+    padding-block-start: 0.6rem;
+  }
+
+  .promise {
+    font-weight: 700;
+    color: var(--color-mint-ink);
+  }
+
+  .phone {
+    justify-self: center;
+    inline-size: min(76%, 18rem);
+    block-size: auto;
+    border: 8px solid var(--text-primary);
+    border-radius: 2.4rem;
+    box-shadow: 0 18px 40px rgba(30, 25, 22, 0.18);
+  }
+
+  .book,
+  .last {
+    padding: clamp(1.4rem, 5vw, 3rem);
+    border-radius: var(--radius-bento);
+  }
+
+  .book {
+    background: var(--color-berry-ink);
+    color: #fff;
+  }
+
+  .book h2 {
+    color: #fff;
+  }
+
+  .last {
+    background: var(--color-tangerine-soft);
+  }
+
+  @media (min-width: 768px) {
+    .hero {
+      grid-template-columns: 1.2fr 0.8fr;
+    }
+
+    .feature {
+      grid-template-columns: 1fr 1fr;
+    }
+
+    .feature:nth-of-type(even) .phone {
+      order: -1;
+    }
   }
 </style>

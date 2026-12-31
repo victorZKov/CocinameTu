@@ -1,0 +1,270 @@
+<script lang="ts">
+  import BackHeader from '../components/BackHeader.svelte';
+  import Icon, { type IconName } from '../components/Icon.svelte';
+  import PeopleStepper from '../components/PeopleStepper.svelte';
+  import { photoToJpeg } from '../photo.js';
+  import type { AddWay, RecetarioBackend, RecipeCardItem, WrittenRecipe } from '../types.js';
+  import { userMessage } from '../userMessage.js';
+
+  interface Props {
+    backend: RecetarioBackend;
+    ways: AddWay[];
+    way: AddWay | undefined;
+    step: number;
+    onGo: (way: AddWay, step: number) => void;
+    onReceive: () => void;
+    onBack: () => void;
+    onSaved: (item: RecipeCardItem) => void;
+  }
+
+  let { backend, ways, way, step, onGo, onReceive, onBack, onSaved }: Props = $props();
+
+  const wayRow: Record<AddWay, { title: string; hint: string; icon: IconName }> = {
+    photo: {
+      title: 'Con una foto',
+      hint: 'De una libreta, un libro o un recorte',
+      icon: 'camera',
+    },
+    write: { title: 'Escribirla', hint: 'Te preguntamos poco a poco', icon: 'write' },
+    web: { title: 'De internet', hint: 'De una página de recetas', icon: 'web' },
+    paste: { title: 'Pegar texto', hint: 'Si la tienes copiada de otro sitio', icon: 'paste' },
+  };
+  const NOT_UNDERSTOOD =
+    'No distinguimos los ingredientes o los pasos. Revisa el texto y prueba otra vez.';
+  const WRITE_STEPS = 5;
+
+  let text = $state('');
+  let address = $state('');
+  let written = $state<WrittenRecipe>({
+    title: '',
+    servings: 4,
+    ingredients: '',
+    steps: '',
+    note: '',
+  });
+  let busy = $state(false);
+  let error = $state('');
+
+  $effect(() => {
+    void way;
+    void step;
+    error = '';
+    window.scrollTo(0, 0);
+  });
+
+  let canContinue = $derived(
+    way !== 'write' ||
+      [
+        written.title.trim() !== '',
+        true,
+        written.ingredients.trim() !== '',
+        written.steps.trim() !== '',
+        true,
+      ][step] === true,
+  );
+
+  async function save(fallback: string, action: () => Promise<RecipeCardItem>): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      onSaved(await action());
+    } catch (err) {
+      error = userMessage(err, fallback);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function readPhoto(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !backend.recognizePhoto) return;
+    busy = true;
+    error = '';
+    try {
+      const jpeg = await photoToJpeg(file, 2400);
+      const read = await backend.recognizePhoto(jpeg.split(',')[1] ?? '');
+      text = text.trim() ? `${text.trim()}\n${read}` : read;
+      if (step === 0) onGo('photo', 1);
+    } catch (err) {
+      error = userMessage(err, 'No se ha podido leer la foto. Prueba otra vez.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  function submit(event: SubmitEvent): void {
+    event.preventDefault();
+    if (busy || !canContinue) return;
+    if (way === 'write') {
+      if (step < WRITE_STEPS - 1) onGo('write', step + 1);
+      else void save(NOT_UNDERSTOOD, () => backend.saveWrittenRecipe(written, null));
+    } else if (way === 'web') {
+      void save('No hemos encontrado una receta en esa página.', () =>
+        backend.importFromHtmlOrUrl(address.trim()),
+      );
+    } else {
+      void save(NOT_UNDERSTOOD, () => backend.captureFromOcrText(text.trim()));
+    }
+  }
+</script>
+
+<div class="page">
+  <BackHeader {onBack} />
+
+  {#if way === undefined}
+    <h1>¿Cómo quieres añadirla?</h1>
+    <ul class="rows">
+      {#each ways as option (option)}
+        <li>
+          <button type="button" class="row" onclick={() => onGo(option, 0)}>
+            <span class="row-icon"><Icon name={wayRow[option].icon} size={30} /></span>
+            <span class="row-text">
+              <strong>{wayRow[option].title}</strong>
+              <small>{wayRow[option].hint}</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
+        </li>
+      {/each}
+      <li>
+        <button type="button" class="row" onclick={onReceive}>
+          <span class="row-icon"><Icon name="inbox" size={30} /></span>
+          <span class="row-text">
+            <strong>Me la han enviado</strong>
+            <small>Por WhatsApp, por correo o en un archivo</small>
+          </span>
+          <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+        </button>
+      </li>
+    </ul>
+  {:else if way === 'photo' && step === 0}
+    <h1>Haz una foto a la receta</h1>
+    <p class="lead">Con buena luz y que se vea la hoja entera. Nosotros copiamos el texto.</p>
+    {#if busy}
+      <p class="reading" role="status">Leyendo la receta…</p>
+    {:else}
+      <label class="btn-pill btn-primary-tangerine main-action photo-button">
+        <Icon name="camera" />
+        Hacer la foto
+        <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
+      </label>
+      <label class="btn-pill btn-plain wide photo-button">
+        Usar una foto que ya tengo
+        <input type="file" accept="image/*" onchange={readPhoto} />
+      </label>
+    {/if}
+    {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+  {:else}
+    <form class="page" onsubmit={submit}>
+      {#if way === 'write'}
+        <p class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
+        {#if step === 0}
+          <div class="field">
+            <h1><label for="w-title">¿Cómo se llama el plato?</label></h1>
+            <input id="w-title" type="text" maxlength="140" bind:value={written.title} />
+            <small class="lead">Por ejemplo: Lentejas de mamá</small>
+          </div>
+        {:else if step === 1}
+          <h1>¿Para cuántas personas es?</h1>
+          <PeopleStepper value={written.servings} onChange={(n) => (written.servings = n)} />
+        {:else if step === 2}
+          <div class="field">
+            <h1><label for="w-ing">¿Qué ingredientes lleva?</label></h1>
+            <p class="lead">Escribe uno en cada línea.</p>
+            <textarea
+              id="w-ing"
+              rows="8"
+              placeholder={'300 g de lentejas\n2 zanahorias\n1 cebolla'}
+              bind:value={written.ingredients}
+            ></textarea>
+          </div>
+        {:else if step === 3}
+          <div class="field">
+            <h1><label for="w-steps">¿Cómo se hace?</label></h1>
+            <p class="lead">Escribe un paso en cada línea.</p>
+            <textarea
+              id="w-steps"
+              rows="8"
+              placeholder={'Picar la cebolla\nCocer todo 40 minutos'}
+              bind:value={written.steps}
+            ></textarea>
+          </div>
+        {:else}
+          <div class="field">
+            <h1><label for="w-note">¿Tiene algún truco?</label></h1>
+            <p class="lead">Si no tiene, guárdala sin más.</p>
+            <textarea id="w-note" rows="3" bind:value={written.note}></textarea>
+          </div>
+        {/if}
+      {:else if way === 'web'}
+        <div class="field">
+          <h1><label for="w-web">Pega aquí la dirección de la página</label></h1>
+          <p class="lead">Es lo que sale arriba del todo en el navegador.</p>
+          <input
+            id="w-web"
+            type="text"
+            inputmode="url"
+            autocapitalize="off"
+            autocomplete="off"
+            bind:value={address}
+          />
+        </div>
+      {:else}
+        <div class="field">
+          <h1>
+            <label for="w-text">
+              {way === 'photo' ? '¿Está bien copiada?' : 'Pega aquí la receta'}
+            </label>
+          </h1>
+          <p class="lead">
+            {way === 'photo'
+              ? 'Si hay algo mal, tócalo y corrígelo.'
+              : 'Con sus ingredientes y sus pasos.'}
+          </p>
+          <textarea id="w-text" rows="12" bind:value={text}></textarea>
+        </div>
+      {/if}
+
+      {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+
+      <button
+        type="submit"
+        class="btn-pill btn-primary-tangerine main-action"
+        disabled={busy ||
+          !canContinue ||
+          (way === 'web' && !address.trim()) ||
+          ((way === 'photo' || way === 'paste') && !text.trim())}
+      >
+        {#if busy}
+          Un momento…
+        {:else if way === 'write' && step < WRITE_STEPS - 1}
+          Siguiente
+        {:else if way === 'web'}
+          Copiar la receta
+        {:else}
+          Guardar la receta
+        {/if}
+      </button>
+
+      {#if way === 'photo' && !busy}
+        <label class="btn-pill btn-plain wide photo-button">
+          Falta un trozo: hacer otra foto
+          <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
+        </label>
+      {/if}
+    </form>
+  {/if}
+</div>
+
+<style>
+  .reading {
+    padding: 1.4rem;
+    border-radius: var(--radius-md);
+    background: var(--color-tangerine-soft);
+    font-size: 1.15rem;
+    font-weight: 700;
+    text-align: center;
+  }
+</style>

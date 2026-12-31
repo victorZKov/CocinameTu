@@ -1,0 +1,39 @@
+<script lang="ts" module>
+  const paths = {
+    home: 'M4 11.5 12 4.5l8 7M6 10v9.5h12V10M10 19.5v-5h4v5',
+    recipes: 'M5 6h14M5 12h14M5 18h14',
+    book: 'M12 6.5C10 5 7 4.5 4 5v13.5c3-.5 6 0 8 1.5 2-1.500 5-2 8-1.500V5c-3-.5-6 0-8 1.500ZM12 6.500V20',
+    settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5',
+    camera: 'M4 8h3.500L9 5.500h6L16.500 8H20v11H4ZM12 16.500a3.300 3.300 0 1 0 0-6.600 3.300 3.300 0 0 0 0 6.600Z',
+    write: 'M5 19l1-4L16.500 4.500l3 3L9 18ZM14.500 6.500l3 3',
+    web: 'M12 20.500a8.500 8.500 0 1 0 0-17 8.500 8.500 0 0 0 0 17ZM3.500 12h17M12 3.500c5 5 5 12 0 17M12 3.500c-5 5-5 12 0 17',
+    paste: 'M9 5H6v15h12V5h-3M9 3.500h6V7H9ZM9 12h6M9 16h4',
+    inbox: 'M12 4v10M8 10.500l4 4 4-4M4 15v5h16v-5',
+    send: 'M20 4 3.500 11l6.500 3 3 6.500ZM10 14l4.500-4.500',
+    trash: 'M5 7h14M9.500 7V4.500h5V7M7 7l1 13h8l1-13M10.500 11v5M13.500 11v5',
+    search: 'M11 17.500a6.500 6.500 0 1 0 0-13 6.500 6.500 0 0 0 0 13ZM16 16l4.500 4.500',
+    arrow: 'M9.500 5.500 16 12l-6.500 6.500',
+    back: 'M14.500 5.500 8 12l6.500 6.500',
+    copy: 'M4 7.500V19h16V7.500ZM3.500 4.500h17v3h-17ZM10 11.500h4',
+    computer: 'M4 5h16v11H4ZM9 20h6M12 16v4',
+    plus: 'M12 5v14M5 12h14',
+    minus: 'M5 12h14',
+    code: 'M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h2v2h-2ZM18 18h2v2h-2ZM18 14h2M14 20v-2',
+    check: 'M5 12.500 10 17.500 19.500 7',
+  } as const;
+  export type IconName = keyof typeof paths;
+</script>
+
+<script lang="ts">
+  let { name, size = 26 }: { name: IconName; size?: number } = $props();
+</script>
+
+<svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+  <path
+    d={paths[name]}
+    stroke="currentColor"
+    stroke-width="2.1"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

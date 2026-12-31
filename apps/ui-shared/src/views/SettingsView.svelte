@@ -1,0 +1,313 @@
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { deliverFile } from '../browserFiles.js';
+  import BackHeader from '../components/BackHeader.svelte';
+  import Icon from '../components/Icon.svelte';
+  import { photoToLuma } from '../photo.js';
+  import { prepareCoverForSharing } from '../sharePhoto.js';
+  import { applyLargeText, readLargeText } from '../textSize.js';
+  import type {
+    AppView,
+    LinkedBrowserView,
+    RecetarioBackend,
+    RecipeCardItem,
+    SetupState,
+  } from '../types.js';
+  import { unlockWith } from '../unlockWay.js';
+  import { userMessage } from '../userMessage.js';
+
+  type Panel = Extract<AppView, { name: 'settings' }>['panel'];
+
+  interface Props {
+    backend: RecetarioBackend;
+    recipes: RecipeCardItem[];
+    panel: Panel;
+    setup: SetupState;
+    onLockChanged: () => void;
+    onGo: (panel: Panel) => void;
+    onBack: () => void;
+    onNotify: (message: string) => void;
+    /** Ajustes propios de la web. */
+    extra?: Snippet;
+  }
+
+  let { backend, recipes, panel, setup, onLockChanged, onGo, onBack, onNotify, extra }: Props = $props();
+
+  let large = $state(readLargeText());
+  let password = $state('');
+  let busy = $state(false);
+  let error = $state('');
+  let saved = $state(false);
+  let computers = $state<LinkedBrowserView[]>([]);
+  let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
+
+  $effect(() => {
+    void panel;
+    error = '';
+    saved = false;
+    password = '';
+    if (panel === 'computer') void loadComputers();
+  });
+
+  async function loadComputers(): Promise<void> {
+    computers = ((await backend.listLinkedBrowsers?.()) ?? []).filter((entry) => !entry.revoked);
+  }
+
+  function setLarge(next: boolean): void {
+    large = next;
+    applyLargeText(next);
+  }
+
+  async function setLock(enabled: boolean): Promise<void> {
+    if (busy || enabled === setup.lock) return;
+    busy = true;
+    error = '';
+    try {
+      await backend.setLock?.(enabled);
+      onLockChanged();
+    } catch (err) {
+      error = userMessage(err, 'No te hemos reconocido. Prueba otra vez.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveCopy(): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      const covers: Record<string, string> = {};
+      for (const recipe of recipes) {
+        if (!recipe.cover_data_url) continue;
+        const reduced = await prepareCoverForSharing(recipe.cover_data_url);
+        if (reduced) covers[recipe.doc.id] = reduced;
+      }
+      const file = await backend.exportCocinaFile(
+        {
+          recipe_ids: recipes.map((recipe) => recipe.doc.id),
+          bundle_title: 'Copia de mis recetas',
+          shared_by: null,
+          covers,
+        },
+        password.trim() ? password : null,
+      );
+      if (file.bytes_b64) {
+        await deliverFile(
+          backend,
+          file.filename,
+          file.bytes_b64,
+          'application/vnd.cocinametu.bundle',
+        );
+      }
+      saved = true;
+    } catch (err) {
+      error = userMessage(err, 'No se ha podido guardar la copia.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function connect(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !backend.readQrPhoto || !backend.pairWebQrSession) return;
+    busy = true;
+    error = '';
+    try {
+      const { width, height, lumaB64 } = await photoToLuma(file);
+      const code = await backend.readQrPhoto(width, height, lumaB64);
+      await backend.pairWebQrSession('https://cocinametu.es', code, 'Ordenador');
+      await loadComputers();
+      onNotify('Listo. Mira la pantalla del ordenador.');
+    } catch (err) {
+      error = userMessage(
+        err,
+        'No se ha podido conectar. El código cambia cada dos minutos: haz otra foto.',
+      );
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function disconnect(channelId: string): Promise<void> {
+    error = '';
+    try {
+      await backend.revokeLinkedBrowser?.(channelId);
+      await loadComputers();
+      onNotify('Ordenador desconectado');
+    } catch (err) {
+      error = userMessage(err, 'No se ha podido desconectar. Comprueba la conexión a internet.');
+    }
+  }
+</script>
+
+<div class="page">
+  {#if panel === 'copy'}
+    <BackHeader {onBack} />
+    {#if saved}
+      <h1>Copia hecha</h1>
+      <p>
+        Guárdala en un sitio seguro. Para recuperar tus recetas, entra en «Añadir una receta», elige
+        «Me la han enviado» y abre ese archivo.
+      </p>
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
+        Listo
+      </button>
+    {:else}
+      <h1>Guardar una copia</h1>
+      <p>
+        Se crea un archivo con {recipes.length === 1 ? 'tu receta' : `tus ${recipes.length} recetas`}.
+        Te sirve si cambias de teléfono o lo pierdes.
+      </p>
+      <button
+        type="button"
+        class="btn-pill btn-primary-tangerine main-action"
+        disabled={busy || recipes.length === 0}
+        onclick={() => void saveCopy()}
+      >
+        {busy ? 'Guardando…' : 'Guardar la copia'}
+      </button>
+      <details>
+        <summary>Ponerle una contraseña</summary>
+        <div class="field">
+          <label for="copy-pass">Contraseña</label>
+          <input id="copy-pass" type="text" autocomplete="off" bind:value={password} />
+          <small class="lead">Apúntala en un papel. Sin ella no se puede abrir la copia.</small>
+        </div>
+      </details>
+    {/if}
+  {:else if panel === 'computer'}
+    <BackHeader {onBack} />
+    <h1>Ver las recetas en el ordenador</h1>
+    <ol class="how">
+      <li>En el ordenador, entra en <strong>cocinametu.es</strong></li>
+      <li>Pulsa <strong>«Ver las recetas de mi móvil»</strong></li>
+      <li>Haz una foto al dibujo de cuadritos que sale</li>
+    </ol>
+    <label class="btn-pill btn-primary-tangerine main-action photo-button">
+      <Icon name="camera" />
+      {busy ? 'Conectando…' : 'Hacer la foto'}
+      <input type="file" accept="image/*" capture="environment" disabled={busy} onchange={connect} />
+    </label>
+    {#if computers.length > 0}
+      <h2>Ordenadores conectados</h2>
+      <ul class="rows">
+        {#each computers as computer (computer.channel_id)}
+          <li class="row">
+            <span class="row-text"><strong>{computer.device_label}</strong></span>
+            <button
+              type="button"
+              class="btn-pill btn-neutral"
+              onclick={() => void disconnect(computer.channel_id)}
+            >
+              Desconectar
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {:else}
+    <h1>Ajustes</h1>
+
+    <section class="letter" aria-labelledby="letter-title">
+      <h2 id="letter-title">Tamaño de la letra</h2>
+      <div>
+        <button type="button" aria-pressed={!large} onclick={() => setLarge(false)}>Normal</button>
+        <button type="button" class="big" aria-pressed={large} onclick={() => setLarge(true)}>
+          Grande
+        </button>
+      </div>
+    </section>
+
+    {#if setup.way && backend.setLock}
+      <section class="letter" aria-labelledby="lock-title">
+        <h2 id="lock-title">Abrir la aplicación con {unlockWith[setup.way]}</h2>
+        <div>
+          <button type="button" aria-pressed={setup.lock} onclick={() => void setLock(true)}>
+            Sí
+          </button>
+          <button type="button" aria-pressed={!setup.lock} onclick={() => void setLock(false)}>
+            No
+          </button>
+        </div>
+      </section>
+    {/if}
+
+    <ul class="rows">
+      <li>
+        <button type="button" class="row" onclick={() => onGo('copy')}>
+          <span class="row-icon"><Icon name="copy" /></span>
+          <span class="row-text">
+            <strong>Guardar una copia</strong>
+            <small>Por si cambias de teléfono</small>
+          </span>
+          <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+        </button>
+      </li>
+      {#if canConnect}
+        <li>
+          <button type="button" class="row" onclick={() => onGo('computer')}>
+            <span class="row-icon"><Icon name="computer" /></span>
+            <span class="row-text">
+              <strong>Ver las recetas en el ordenador</strong>
+              <small>Con una foto a la pantalla</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
+        </li>
+      {/if}
+    </ul>
+
+    {@render extra?.()}
+  {/if}
+
+  {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+</div>
+
+<style>
+  .letter {
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+  }
+
+  .letter > div {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.6rem;
+  }
+
+  .letter button {
+    min-block-size: 3.8rem;
+    border: 2px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .letter .big {
+    font-size: 1.4rem;
+  }
+
+  .letter button[aria-pressed='true'] {
+    border-color: var(--color-action);
+    background: var(--color-tangerine-soft);
+  }
+
+  .how {
+    margin: 0;
+    padding-inline-start: 1.4rem;
+    display: grid;
+    gap: 0.7rem;
+    font-size: 1.1rem;
+  }
+
+  summary {
+    min-block-size: 3rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+</style>

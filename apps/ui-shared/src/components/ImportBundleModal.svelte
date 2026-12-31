@@ -348,7 +348,7 @@
         {:else if step === 'passphrase'}
           Este archivo tiene contraseña
         {:else}
-          Importar recetas
+          Una receta que te han enviado
         {/if}
       </h1>
       <button type="button" class="close-btn" aria-label="Cerrar" onclick={onClose}>✕</button>
@@ -356,27 +356,26 @@
 
     {#if step === 'source'}
       {#if scanning}
-        <p class="lead">Apunta la cámara al código QR de la otra pantalla.</p>
+        <p class="lead">Apunta con la cámara al código de la otra pantalla.</p>
         <!-- svelte-ignore a11y_media_has_caption -->
         <video bind:this={videoEl} class="camera-view" playsinline muted></video>
         <button type="button" class="btn-pill btn-neutral" onclick={stopScanning}>
-          Dejar de escanear
+          Apagar la cámara
         </button>
       {:else if busy}
         <p class="lead" role="status">Abriendo…</p>
       {:else}
         <p class="lead">
-          Abre lo que te han enviado. Verás las recetas antes de guardarlas.
+          Mantén el dedo sobre el enlace del mensaje, elige «Copiar» y pégalo aquí.
         </p>
 
         <form class="paste-form" onsubmit={submitPastedText}>
           <div class="field">
-            <label for="import-pasted-link">Si te han enviado un enlace, pégalo aquí</label>
+            <label for="import-pasted-link">Pega aquí el enlace que te han enviado</label>
             <input
               id="import-pasted-link"
               type="text"
               bind:value={pastedText}
-              placeholder="https://cocinametu.es/s/…"
               autocomplete="off"
               autocapitalize="off"
               spellcheck="false"
@@ -387,7 +386,7 @@
             class="btn-pill btn-primary-tangerine"
             disabled={pastedText.trim().length === 0}
           >
-            Abrir enlace
+            Ver la receta
           </button>
         </form>
 
@@ -397,11 +396,11 @@
             class="btn-pill btn-neutral"
             onclick={() => fileInputEl?.click()}
           >
-            📄 Abrir un archivo
+            Abrir un archivo
           </button>
           {#if canScanCodes}
             <button type="button" class="btn-pill btn-neutral" onclick={() => void startScanning()}>
-              📱 Escanear un código
+              Leer un código
             </button>
           {/if}
         </div>
@@ -479,7 +478,7 @@
             </div>
 
             {#if entry.conflict.kind === 'identical'}
-              <p class="status-note badge-pill badge-mint">Ya tienes esta receta al día</p>
+              <p class="status-note badge-pill badge-mint">Ya tienes esta receta</p>
             {:else if entry.conflict.kind === 'changed'}
               <fieldset class="conflict-options">
                 <legend>
@@ -494,7 +493,7 @@
                     onchange={() => setChoice(entry.index, 'save_as_family_variant')}
                   />
                   <span>
-                    <strong>Guardar como variante familiar</strong>
+                    <strong>Guardar las dos</strong>
                     <small>Conservas tu receta y añades esta al lado.</small>
                   </span>
                 </label>
@@ -506,8 +505,8 @@
                     onchange={() => setChoice(entry.index, 'update_existing')}
                   />
                   <span>
-                    <strong>Actualizar mi receta</strong>
-                    <small>Esta versión sustituye a la tuya. La anterior queda guardada.</small>
+                    <strong>Cambiar la mía por esta</strong>
+                    <small>Esta receta sustituye a la tuya.</small>
                   </span>
                 </label>
                 <label>
@@ -518,7 +517,7 @@
                     onchange={() => setChoice(entry.index, 'skip')}
                   />
                   <span>
-                    <strong>No importarla</strong>
+                    <strong>No guardarla</strong>
                     <small>Tu receta se queda como está.</small>
                   </span>
                 </label>

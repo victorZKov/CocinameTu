@@ -52,7 +52,7 @@ CocinameTu/
 │   │       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
 │   │       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
 │   │       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
-│   └── web-pwa/                # Web pública y Área Privada cocinametu.es (/, /s/#key, /m/#pk_hash, /app)
+│   └── web-pwa/                # Web cocinametu.es (/ portada, /s/#key receta recibida, /app recetario, /tecnico)
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
     ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF
@@ -133,6 +133,7 @@ El binario `recetario-relay-server` puede servir tanto la API ciega post-cuánti
 pnpm --filter @recetario/web-pwa build
 RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run -p recetario-relay-server
 
+# La portada descarga la aplicación de Android de ./descargas/cocinametu.apk
 # O despliegue contenedorizado endurecido (read-only rootfs, usuario no-root)
 docker compose up --build -d
 ```

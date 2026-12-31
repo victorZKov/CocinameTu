@@ -12,7 +12,7 @@ html {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 16px;
+  font-size: 18px;
   line-height: 1.5;
   -webkit-text-size-adjust: 100%;
   scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
@@ -113,7 +113,7 @@ dialog.bento-dialog::backdrop {
 .app-main {
   container: bento-stage / inline-size;
   inline-size: 100%;
-  max-inline-size: 1240px;
+  max-inline-size: 760px;
   margin-inline: auto;
   padding-block-start: max(1rem, env(safe-area-inset-top, 0px));
   padding-block-end: calc(96px + env(safe-area-inset-bottom, 0px));
@@ -123,7 +123,7 @@ dialog.bento-dialog::backdrop {
 
 @media (min-width: 768px) {
   .app-shell {
-    grid-template-columns: 236px minmax(0, 1fr);
+    grid-template-columns: 250px minmax(0, 1fr);
   }
 
   .app-main {
@@ -213,7 +213,7 @@ dialog.bento-dialog::backdrop {
 }
 
 .btn-primary-tangerine {
-  background: var(--color-tangerine);
+  background: var(--color-action);
   color: var(--text-on-accent);
   min-block-size: var(--cta-height);
   box-shadow: var(--shadow-cta);
@@ -268,6 +268,185 @@ dialog.bento-dialog::backdrop {
 .badge-saffron {
   background: var(--color-saffron-soft);
   color: var(--color-saffron-ink);
+}
+
+/* Piezas de todas las pantallas: una tarjeta principal, acciones redondas y listas */
+html[data-letra='grande'] {
+  font-size: 22px;
+}
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: 1.4rem;
+}
+
+.page h1 {
+  font-size: 1.75rem;
+}
+
+.page h2 {
+  font-size: 1.2rem;
+}
+
+.lead {
+  color: var(--text-secondary);
+}
+
+.wide {
+  inline-size: 100%;
+}
+
+.main-action {
+  inline-size: 100%;
+  min-block-size: 60px;
+  font-size: 1.1rem;
+}
+
+.btn-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-plain {
+  background: transparent;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.btn-danger {
+  background: var(--color-berry-ink);
+  color: var(--text-on-accent);
+}
+
+.rounds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(4.6rem, 1fr));
+  gap: 0.5rem;
+}
+
+.round {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+  border: 0;
+  background: none;
+  padding: 0.25rem 0;
+  color: var(--text-primary);
+  font-weight: 700;
+  font-size: 0.92rem;
+  line-height: 1.2;
+  text-align: center;
+  cursor: pointer;
+}
+
+.round > span:first-child {
+  display: grid;
+  place-items: center;
+  inline-size: 3.6rem;
+  block-size: 3.6rem;
+  border-radius: 50%;
+  background: var(--color-tangerine-soft);
+  color: var(--color-action);
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.rows > li + li {
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
+  inline-size: 100%;
+  min-block-size: 4.2rem;
+  padding: 0.7rem 1rem;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+}
+
+.row-text {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.row-text small {
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+}
+
+.row-icon {
+  flex: none;
+  color: var(--color-action);
+}
+
+.row-arrow {
+  flex: none;
+  color: var(--text-secondary);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.field label {
+  font-weight: 700;
+}
+
+.field :is(input, textarea) {
+  inline-size: 100%;
+  border: 2px solid #8a7f74;
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 0.9rem;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.error-text {
+  padding: 0.8rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--color-berry-soft);
+  color: var(--color-berry-ink);
+  font-weight: 700;
+}
+
+.photo-button {
+  position: relative;
+}
+
+.photo-button input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  cursor: pointer;
+}
+
+.photo-button:focus-within {
+  outline: 3px solid var(--color-tangerine);
+  outline-offset: 3px;
 }
 
 @media (prefers-reduced-motion: reduce) {

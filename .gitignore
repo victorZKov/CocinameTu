@@ -68,3 +68,6 @@ Thumbs.db
 apps/tauri-app/plugins/*/android/build/
 apps/tauri-app/plugins/*/ios/.build/
 apps/tauri-app/src-tauri/gen/schemas/
+
+# Aplicación de Android que sirve la portada (se copia en el servidor)
+/descargas/

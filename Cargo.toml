@@ -43,6 +43,7 @@ getrandom_02 = { package = "getrandom", version = "0.2.15" }
 getrandom_04 = { package = "getrandom", version = "0.4.2" }
 ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 qrcodegen = "1.8.0"
+rqrr = { version = "0.12.0", default-features = false }
 regex = "1.11.1"
 reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions"] }
@@ -88,6 +89,12 @@ tauri-plugin-mobile-security = { path = "apps/tauri-app/plugins/tauri-plugin-mob
 wasm-web = { path = "crates/wasm-web" }
 
 # Acelera Argon2id en tests de desarrollo (de segundos a milisegundos)
+# La aplicación de Android se descarga desde la portada: que pese lo menos posible.
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+
 [profile.dev.package.argon2]
 opt-level = 3
 

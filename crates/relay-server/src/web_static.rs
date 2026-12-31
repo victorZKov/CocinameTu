@@ -9,11 +9,10 @@ use crate::{current_unix_seconds, is_safe_identifier, json_error, run_storage, R
 
 /// Título OpenGraph genérico de un enlace compartido (`SHARING_SPEC.md` §3 Canal A). Es el que ven
 /// WhatsApp o Telegram salvo que el emisor haya activado `public_hint_title`.
-pub const GENERIC_SHARE_OG_TITLE: &str =
-    "Te han compartido una receta familiar privada en CocinameTu.es";
+pub const GENERIC_SHARE_OG_TITLE: &str = "Te han enviado una receta";
 /// Descripción OpenGraph genérica; nunca contiene datos de la receta.
 pub const GENERIC_SHARE_OG_DESCRIPTION: &str =
-    "El contenido viaja cifrado de extremo a extremo: solo quien tiene el enlace completo puede leerlo.";
+    "Ábrela para verla y cocinarla paso a paso. Solo puede leerla quien tiene este enlace.";
 /// Valor de `og:site_name`.
 pub const SHARE_OG_SITE_NAME: &str = "CocinameTu";
 
@@ -183,8 +182,7 @@ fn minimal_share_landing_html(tags: &str) -> String {
             "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<title>CocinameTu</title>{tags}</head>",
-            "<body><p>Abre este enlace completo en CocinameTu para ver la receta. ",
-            "El servidor solo guarda datos cifrados y no puede leerla.</p></body></html>",
+            "<body><p>Abre este enlace completo en CocinameTu para ver la receta.</p></body></html>",
         ),
         tags = tags
     )
@@ -219,6 +217,15 @@ pub async fn handle_static_or_spa_fallback(
                 return serve_file_response(&candidate).await;
             }
         }
+    }
+
+    // Una descarga que falta debe fallar: con la portada, el móvil guardaría HTML con nombre de aplicación.
+    if req_path.starts_with("/descargas/") {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "download_not_found",
+            "descarga no disponible",
+        );
     }
 
     // Fallback SPA hacia index.html para rutas de cliente (/, /app, /s/{id}, /m/{box_id})
@@ -299,6 +306,7 @@ fn guess_mime_type(path: &Path) -> &'static str {
         "png" => "image/png",
         "webp" => "image/webp",
         "ico" => "image/x-icon",
+        "apk" => "application/vnd.android.package-archive",
         _ => "application/octet-stream",
     }
 }

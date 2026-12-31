@@ -46,6 +46,7 @@
   --color-mint-ink: #0E6945;
 
   --color-tangerine: #FF6B35;     /* Acción principal, escáner OCR, cocinar, calor/grasas */
+  --color-action: #C2410C;        /* Botón principal: texto blanco con contraste 5:1 */
   --color-tangerine-soft: #FFF2EB;
   --color-tangerine-light: #FFF2EB;
   --color-tangerine-ink: #9E340D;
@@ -78,6 +79,6 @@
 
   /* Elevación */
   --shadow-bento: 0 4px 14px rgba(30, 25, 22, 0.05), 0 1px 3px rgba(30, 25, 22, 0.03);
-  --shadow-cta: 0 6px 16px rgba(255, 107, 53, 0.25);
+  --shadow-cta: 0 6px 16px rgba(194, 65, 12, 0.22);
   --shadow-nav: 0 -4px 20px rgba(30, 25, 22, 0.06);
 }

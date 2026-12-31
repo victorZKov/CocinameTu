@@ -15,7 +15,7 @@
   "app": {
     "windows": [
       {
-        "title": "CocinameTu — Recetario Familiar Local-First",
+        "title": "CocinameTu",
         "width": 1180,
         "height": 820,
         "minWidth": 360,

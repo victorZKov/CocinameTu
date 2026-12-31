@@ -1,12 +1,16 @@
 # UI_SPEC.md — Sistema de Diseño "Mercado Fresco Pop" (Svelte 5 + Tauri v2 + Web PWA)
 
-## 1. Filosofía Visual y Principios UX
-Este documento define de forma obligatoria la interfaz de usuario para `apps/ui-shared`, `apps/tauri-app` y `apps/web-pwa`. Sustituye cualquier referencia previa a estéticas sobrias o monocromáticas en `SPEC.md`.
+## 1. Para quién es y reglas de uso
+La aplicación la usa gente sin ninguna experiencia. Se comprueba cada pantalla imaginando que la abre por primera vez una persona de 70 años. Este documento es obligatorio para `apps/ui-shared`, `apps/tauri-app` y `apps/web-pwa`.
 
-1. **Estilo "Mercado Fresco Pop" (Bento Grid Familiar):** Modular, colorido, cálido, extremadamente intuitivo e intergeneracional (usable sin esfuerzo tanto por niños como por personas mayores).
-2. **Dignificación de recetas sin foto:** Las recetas recién escaneadas de manuscritos que aún no tengan foto propia utilizan tarjetas Bento con fondos pastel (`mint-light`, `tangerine-light`, `berry-light`, `saffron-light`) e iconografía gastronómica limpia en SVG; prohibido mostrar rectángulos grises vacíos.
-3. **Ergonomía de Cocina Real ("Manos Sucias"):** Áreas táctiles mínimas de `48x48px` (botones primarios de `56px` de altura), alto contraste tipográfico y cero menús ocultos de más de un nivel.
-4. **Cero Lógica de Negocio en UI:** Svelte 5 (Runes: `$state`, `$derived`, `$effect`) únicamente gestiona estado visual y despacha comandos tipados hacia el núcleo en Rust (Tauri IPC en app nativa / `wasm-web` en navegador).
+1. **Una pantalla, una pregunta y un solo botón naranja.** El resto de acciones son botones redondos con icono y texto, o filas de una lista.
+2. **Palabras de la calle.** Nunca «escalar», «OCR», «importar», «exportar», «cifrado», «sincronizar», «raciones» ni «AOVE» en pantalla. Se dice «para cuántas personas», «con una foto», «me la han enviado», «guardar una copia».
+3. **No se enseña un control que no hace nada**, ni una función que no termina de funcionar.
+4. **«Atrás» funciona siempre.** Cada pantalla es una entrada del historial. Al salir de un formulario guardado no se vuelve a él.
+5. **Lo que no se puede deshacer se pregunta**, con el botón de no hacerlo primero.
+6. **Letra base de 18px**, y 22px con «Letra grande» en Ajustes. Áreas táctiles de 48px como mínimo; botón principal de 60px. Texto blanco solo sobre `--color-action` (contraste 5:1), no sobre `--color-tangerine`.
+7. **Una receta sin foto** lleva un dibujo según el tipo de plato, nunca un hueco gris.
+8. **Sin lógica de negocio en la interfaz.** Svelte pinta el estado y llama a Rust (IPC en la aplicación, `wasm-web` en el navegador).
 
 ---
 
@@ -32,6 +36,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
   --color-mint-soft: #EBF9F3;
 
   --color-tangerine: #FF6B35;     /* Acción principal, escáner OCR, cocinar, calor/grasas */
+  --color-action: #C2410C;        /* Botón principal con texto blanco */
   --color-tangerine-soft: #FFF2EB;
 
   --color-berry: #E83F6F;         /* Libros impresos, favoritos familiares, proteínas, postres */
@@ -62,82 +67,26 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
 ---
 
-## 3. Arquitectura de Navegación y Layout Global
+## 3. Navegación
 
-* **En Móvil (iOS / Android / Web estrecha `< 768px`):**
-  * Contenedor principal con `padding-bottom: calc(84px + env(safe-area-inset-bottom))` y respeto estricto de `env(safe-area-inset-top)` para Dynamic Island / notch.
-  * **Bottom Navigation Bar** fija con 5 posiciones:
-    1. `Inicio` (Icono casa/bento)
-    2. `Recetas` (Icono libro abierto/buscador)
-    3. **Botón Central Flotante (`FAB`) en `--color-tangerine` (`60x60px`):** Icono de Cámara/Escáner para capturar receta en 1 toque desde cualquier lugar.
-    4. `Libros` (Estudio editorial e imprenta)
-    5. `Ajustes` (Copias de seguridad, biometría y buzón familiar)
-* **En Tablet / Escritorio / Web ancha (`>= 768px`):**
-  * La barra inferior se transforma automáticamente en un **Sidebar izquierdo compacto** y la rejilla Bento pasa de 2 a 3–4 columnas fluidas (`grid-template-columns: repeat(auto-fill, minmax(280px, 1fr))`).
+* **Pestañas:** `Inicio`, `Recetas`, `Libro` (solo si el dispositivo puede crear los PDF) y `Ajustes`. Abajo en el móvil; a la izquierda desde 768px.
+* Al entrar en una receta, en un formulario o en una opción, las pestañas desaparecen y arriba queda «Volver».
+* `AppShell.svelte` guarda la pantalla en `history.state` como `AppView` (`types.ts`).
 
 ---
 
-## 4. Especificación de las 4 Vistas Principales
+## 4. Pantallas
 
-### 4.1. Vista 1: Inicio y Descubrimiento (`HomeBentoView.svelte`)
-1. **Cabecera Familiar:** Saludo cercano (`¡Hola, Familia!`) + píldora interactiva con el nombre del recetario activo y estado local (`100 % en tu dispositivo`).
-2. **Buscador Directo (`NaturalSearchBar.svelte`):**
-   * Input redondeado (`--radius-pill`) de altura `52px` con placeholder rotativo o claro: *"Buscar por sabor, tiempo, ingrediente... (ej. cuchara en < 25 min)"*.
-   * Muestra instantáneamente chips de los filtros detectados por el motor híbrido RRF de Rust (ej. badge `[<= 25 min]` + `[Sin lactosa]`).
-3. **Tarjeta Bento Hero — Escáner IA Local (`OcrHeroCard.svelte`):**
-   * Ocupa ancho completo (`col-span-2`), fondo `--color-tangerine-soft`, borde suave y botón/etiqueta vibrante `--color-tangerine` (`Escaneo Offline Gratis`).
-   * Ofrece 4 acciones directas al pulsar o desplegar: **Cámara / Manuscrito**, **Dictar receta**, **Pegar URL de Web/Red Social**, **Escribir a mano**.
-4. **Doble Bento Destacado (2 columnas `1fr 1fr`):**
-   * Columna izquierda (`--color-mint-soft`): *"Último cocinado"* o *"Rápida para hoy"*.
-   * Columna derecha (`--color-berry-soft`): *"Con truco familiar"* (recetas que tienen `author_note` relleno).
-5. **Carrusel Horizontal de Chips Táctiles:**
-   * Píldoras con icono + texto: `De cuchara`, `< 20 min`, `Postres de casa`, `Toque picante`, `Sin gluten`.
-
-### 4.2. Vista 2: Ficha de Receta y Nutrición (`RecipeDetailView.svelte`)
-1. **Cabecera Visual:**
-   * Si hay foto: imagen `16:10` con esquinas inferiores redondeadas y píldora flotante (`Favorito de casa • 35 min • Fácil`).
-   * Si no hay foto: cabecera ilustrada sobre color pastel según `DishCategory` con botón discreto *"Añadir nuestra primera foto"*.
-2. **Bloque Editorial + Nota Familiar:**
-   * Título grande (`24px–28px`, peso 700).
-   * Si existe `author_note`, se renderiza en una tarjeta `--color-saffron-soft` con icono de chispa/corazón: *"El truco de casa: ..."*.
-3. **Bento de Escalado Inteligente (`ServingsStepper.svelte`):**
-   * Botones `-` y `+` de `44x44px`, texto central `4 Comensales` y subtítulo `Escalado inteligente de ingredientes`.
-   * Al cambiar el número, invoca al motor `ScalingMode` de Rust; si algún ingrediente usa `SublinearSpice` o `FixedFrying`, muestra una micro-etiqueta informativa junto al ingrediente (ej. *"Picante ajustado suavemente"*).
-4. **Bento de Análisis Nutricional Local (`NutritionRingsCard.svelte`):**
-   * **3 Anillos SVG circulares** en fila horizontal:
-     * **Proteína:** trazo `--color-berry`, valor central en gramos (`12g`).
-     * **Carbohidratos:** trazo `--color-mint`, valor central en gramos (`22g`).
-     * **Grasas:** trazo `--color-tangerine`, valor central en gramos (`14g`).
-   * Pie de tarjeta con píldora resumen: `{kcal} kcal / ración` + etiquetas automáticas de alérgenos/dieta (`100% Sin lactosa`, `Sin gluten`, etc.) + indicador discreto de cobertura del catálogo.
-5. **Tarjeta de Sugerencia de Variante (`VariantSuggestionDrawer.svelte`):**
-   * Chips de mejora bajo demanda: `Hacer más ligera`, `Versión sin gluten`, `Versión vegana`, `Potenciar umami`.
-   * Muestra las sustituciones calculadas localmente con botón **"Guardar como Variante"** (nunca sobrescribe la receta original).
-6. **CTA Fijo / Destacado Inferior:**
-   * Botón ancho completo en `--color-tangerine` con sombra `--shadow-cta`: **`¡Empezar a Cocinar! (Modo Manos Sucias)`**.
-
-### 4.3. Vista 3: Modo Cocina Activa (`ActiveCookingView.svelte`)
-Al entrar en esta vista se activa automáticamente el plugin `WakeLock` (pantalla siempre encendida):
-1. **Cabecera de Progreso:** Barra horizontal animada (`Paso X de N`) + botón `Salir` bien separado para evitar toques accidentales.
-2. **Instrucción de Alta Visibilidad:** Texto del paso actual en `24px–28px`, interlineado `1.35`, máximo contraste `--text-primary` sobre `--bg-canvas`, legible a más de 1 metro de distancia en la encimera.
-3. **Temporizador Circular Gigante (`GiantTimerRing.svelte`):**
-   * Si el paso tiene `timer_seconds`, aparece un anillo SVG interactivo de `200x200px` en `--color-tangerine` / `--color-saffron` con dígitos monoespaciados grandes (`25:00`), pulsación central para Pausar/Reanudar y píldoras rápidas **`+1 min`** y **`+5 min`**.
-   * Si el paso tiene `temperature_celsius`, muestra badge térmico debajo: `Fuego / Horno: 180 °C`.
-   * Permite tener temporizadores de pasos anteriores corriendo en segundo plano en una mini-píldora flotante superior.
-4. **Botonera Inferior Asimétrica Anti-Errores:**
-   * Izquierda (`35%` ancho): `← Anterior` (fondo neutro).
-   * Derecha (`65%` ancho, altura `60px`): `¡Siguiente Paso! →` en `--color-tangerine`.
-
-### 4.4. Vista 4: Estudio del Libro y Copias (`BookStudioView.svelte` & `BackupPanel.svelte`)
-1. **Tarjeta Bento Maqueta del Libro:**
-   * Representación visual del libro (mostrando anillas si se elige `Espiral` o lomo cosido si se elige `Tapa Dura`) con título editable, subtítulo y contador de recetas/páginas.
-   * Selector táctil de encuadernación: `Tapa Dura`, `Tapa Blanda`, `Espiral de Cocina`.
-2. **Lista Bento de Capítulos (Drag & Drop o Reordenación Táctil Simple):**
-   * Muestra capítulos propuestos localmente (`1. Entrantes y Tapas`, `2. Platos de Cuchara`, `3. Los Dulces de Casa`) + estado de la auditoría fotográfica de Rust (`Fotos auditadas: 300 DPI` en verde menta, o aviso ámbar si alguna foto baja de `220 DPI` con opción de cambiar plantilla en 1 toque).
-3. **Doble Acción Editorial:**
-   * Botón `--color-mint-soft` (texto verde oscuro): **`Previsualizar / Descargar PDF de Imprenta`** (generado 100 % en local por Typst).
-   * Botón `--color-berry`: **`Enviar a Imprimir y Encuadernar`** (flujo opcional de cotización y pedido Print-on-Demand).
-4. **Tarjeta Bento de Soberanía de Datos (`BackupStatusCard.svelte`):**
-   * Estado claro del respaldo local (`iCloud • Google Drive • WebDAV • Archivo .zip`), botón de *Exportar copia ahora*, desbloqueo biométrico y acceso al *Buzón Familiar Colaborativo* (compartir enlace cifrado `#key` o QR).
+0. **Asistente de inicio (`WelcomeView`)**, la primera vez: nombre, tamaño de la letra y, en el móvil, abrir la aplicación con la huella, la cara o el código del móvil. Todo se puede dejar para después. No crea ninguna cuenta. La aplicación empieza sin recetas.
+   Con el cierre activado, `LockView` pide identificarse al abrir y al volver tras 3 minutos fuera. Rust no entrega ninguna receta mientras está cerrada (`src-tauri/src/setup.rs`). El cierre no cifra el archivo de recetas.
+1. **Inicio (`HomeView`)**: «¿Qué cocinamos hoy?» con una receta distinta cada día y el botón «Ver la receta». Debajo, «Añadir una receta» con botones redondos (Con una foto, Escribirla, De internet o Pegar texto, Me la han enviado) y las últimas recetas. Sin recetas, solo invita a guardar la primera.
+2. **Recetas (`RecipesView`)**: buscador y lista.
+3. **Añadir (`AddRecipeView`)**: una pregunta por pantalla: nombre, personas, ingredientes, pasos y truco. Con foto o desde internet se revisa el resultado antes de guardar. El dictado de la Fase 8 se añade como otra forma más (`AddWay`).
+4. **Receta (`RecipeDetailView`)**: foto, nombre y tiempo; Enviar, Poner foto, Corregir y Borrar; truco; ingredientes con «N personas», que cambia las cantidades en la frase y en los pasos (`crates/domain/src/amounts.rs`: huevos enteros, medias cebollas, «1 diente» → «2 dientes»); pasos. Versiones sin gluten o con menos grasa y calorías, plegadas. Botón fijo «Empezar a cocinar».
+5. **Cocinar (`ActiveCookingView`)**: «Ten a mano» con los ingredientes, y después un paso por pantalla con letra grande. El reloj suena y vibra hasta que se para, y sigue en marcha al cambiar de paso. La pantalla no se apaga.
+6. **Libro (`BookView`)**: dibujo de la tapa y botón «Hacer el libro». Título, tipo de tapa y orden de las partes en pantallas propias. No se muestra precio de imprenta mientras no haya un proveedor real.
+7. **Ajustes (`SettingsView`)**: tamaño de la letra, guardar una copia (archivo `.cocina`) y ver las recetas en el ordenador.
+8. **Enviar (`ShareSheetBento`)**: botón «Enviar por WhatsApp o correo», que abre el menú del móvil. Debajo, pasarla con un código y guardarla en un archivo.
 
 ---
 
@@ -149,17 +98,18 @@ Al entrar en esta vista se activa automáticamente el plugin `WakeLock` (pantall
 
 ---
 
-## 6. Layouts Responsivos Desktop Bento para `cocinametu.es` (Fase 6)
+## 6. Web `cocinametu.es`
 
-1. **Web Pública (`/` · `/s/{id}#key` · `/m/{box_id}#pk_hash`):**
-   * **Landing `/`:** Cabecera editorial sobre `--bg-canvas` (`#FAF8F5`), tarjeta Hero dividida en 2 columnas (`1.2fr 0.8fr` en escritorio): propuesta de valor familiar + enlaces Open Source/descarga a la izquierda y tarjeta interactiva **"Acceso Familiar QR"** (SVG QR compacto `cocinametu://pair?s=...&h=...` + barra de cuenta atrás de 120 s con renovación automática) a la derecha; debajo, rejilla Bento 2×2 de los **4 pilares** (*Escaneo IA 100 % Local*, *Seguridad Post-Cuántica X-Wing*, *Libro Impreso con Typst*, *Copias Soberanas .tar.zst*).
-   * **Visor `/s/{id}#key`:** Ficha editorial directa descifrada en cliente con `ServingsStepper`, `NutritionRingsCard`, botón de Modo Cocina con `WakeLock` y botón de exportación local.
-   * **Buzón `/m/{box_id}#pk_hash`:** Formulario festivo Bento para que cualquier familiar aporte su receta, foto y dedicatoria al libro verificando `#pk_hash` y sellando con `X-Wing` en su navegador.
-2. **Área Privada `cocinametu.es/app` (Workspace Panorámico de 3 Columnas en Escritorio `>= 1100px`):**
-   * **Columna 1 (`236px`):** Barra lateral familiar con estado del canal E2EE vinculado, modo de persistencia (*Sesión efímera en RAM `zeroize`* vs *Recordar cifrado en OPFS/IndexedDB*) y botón explícito **"Cerrar sesión y borrar datos locales"**.
-   * **Columna 2 (`minmax(0, 1.35fr)`):** Panel maestro-detalle del recetario (búsqueda local en `wasm-web`, lista Bento, ficha con anillos de macros y lanzamiento de Modo Manos Sucias a pantalla completa).
-   * **Columna 3 (`minmax(320px, 0.9fr)`):** Panel lateral vivo con Estudio del Libro, Buzón Familiar Colaborativo y estado de sincronización diferencial cifrada (`/v1/sync/{channel_id}`).
-   * En tablet y móvil (`< 1100px`), el layout colapsa limpiamente a navegación por pestañas Bento manteniendo áreas táctiles `>= 48x48px`.
+1. **Portada `/`. Tiene un único objetivo: que se instale la aplicación.** Una frase, el botón de instalar y capturas reales con lo que se consigue. El botón depende de quien entra (`InstallApp.svelte`):
+   * Android: Google Play o, mientras no esté, el APK (`/descargas/cocinametu.apk`) con los pasos de instalación.
+   * iPhone: App Store. Mientras no esté, «Usarla sin instalar».
+   * Ordenador: un código QR para abrir la web en el móvil.
+
+   Las direcciones de las tiendas están en `apps/web-pwa/src/appLinks.ts`. No se enseña el botón de una tienda sin ficha publicada.
+2. **Lo técnico va solo en `/tecnico`**, al final del menú. La portada no habla de cifrado, código abierto ni arquitectura.
+3. **Receta recibida `/s/{id}#clave`**: quién la envía, la receta, «Cocinar paso a paso» y «Guardar la receta». Al final, invitación a conocer la aplicación.
+4. **`/m/{box_id}`**: avisa de que esa función no está disponible, hasta que alguien pueda recibir esas recetas.
+5. **`/app`**: la misma `AppShell` de la aplicación, sin foto ni libro. Las recetas se guardan en el navegador salvo que se elija «Borrarlas de aquí» en Ajustes.
 
 ---
 

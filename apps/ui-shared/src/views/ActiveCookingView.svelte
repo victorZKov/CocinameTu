@@ -1,340 +1,290 @@
 <script lang="ts">
-  import GiantTimerRing from '../components/GiantTimerRing.svelte';
+  import { prepareAlarm, startAlarm, stopAlarm } from '../alarm.js';
+  import Icon from '../components/Icon.svelte';
   import type { RecipeDocV1 } from '../types.js';
 
   interface Props {
     recipe: RecipeDocV1;
+    /** Ingredientes con las cantidades ya ajustadas a las personas elegidas. */
+    ingredients?: string[];
     onSetWakeLock: (enabled: boolean) => Promise<boolean>;
     onExit: () => void;
   }
 
-  interface StepTimerState {
-    stepNumber: number;
-    totalSeconds: number;
-    remainingSeconds: number;
-    running: boolean;
+  interface Clock {
+    total: number;
+    /** Momento en que termina, en milisegundos; `null` si está parado. */
+    endsAt: number | null;
+    left: number;
   }
 
-  let { recipe, onSetWakeLock, onExit }: Props = $props();
+  let { recipe, ingredients, onSetWakeLock, onExit }: Props = $props();
 
-  let currentIndex = $state(0);
-  let wakeLockActive = $state(false);
-  let timers = $state<Record<number, StepTimerState>>({});
+  // -1: lo que hace falta tener a mano. Después, los pasos. Al final, la despedida.
+  let index = $state(-1);
+  let clocks = $state<Record<number, Clock>>({});
+  let ringing = $state<number | null>(null);
 
-  // Inicializar estados de temporizador por paso que tenga timer_seconds
+  let lines = $derived(ingredients ?? recipe.ingredients.map((entry) => entry.display_text));
+  let step = $derived(recipe.steps[index] ?? null);
+  let finished = $derived(index >= recipe.steps.length);
+  let clock = $derived(step ? (clocks[step.step_number] ?? null) : null);
+  let others = $derived(
+    Object.entries(clocks)
+      .map(([number, value]) => ({ number: Number(number), ...value }))
+      .filter((entry) => entry.endsAt !== null && entry.number !== step?.step_number),
+  );
+
   $effect(() => {
-    const initial: Record<number, StepTimerState> = {};
-    for (const st of recipe.steps) {
-      if (st.timer_seconds && st.timer_seconds > 0) {
-        initial[st.step_number] = {
-          stepNumber: st.step_number,
-          totalSeconds: st.timer_seconds,
-          remainingSeconds: st.timer_seconds,
-          running: false,
+    const initial: Record<number, Clock> = {};
+    for (const entry of recipe.steps) {
+      if (entry.timer_seconds && entry.timer_seconds > 0) {
+        initial[entry.step_number] = {
+          total: entry.timer_seconds,
+          endsAt: null,
+          left: entry.timer_seconds,
         };
       }
     }
-    timers = initial;
-    currentIndex = 0;
+    clocks = initial;
+    index = -1;
   });
 
-  // Activar WakeLock automáticamente al entrar y liberarlo al salir
   $effect(() => {
-    let active = true;
-    void onSetWakeLock(true).then((ok) => {
-      if (active) wakeLockActive = ok;
-    });
+    void onSetWakeLock(true);
     return () => {
-      active = false;
+      stopAlarm();
       void onSetWakeLock(false);
     };
   });
 
-  // Reloj de 1 segundo para todos los temporizadores activos (incluidos los de pasos anteriores en segundo plano)
+  // Se calcula con la hora de fin y no restando segundos: así no se atrasa si el móvil se duerme.
   $effect(() => {
     const id = setInterval(() => {
-      let mutated = false;
-      const next: Record<number, StepTimerState> = {};
-      for (const [k, t] of Object.entries(timers)) {
-        const keyNum = Number(k);
-        if (t.running && t.remainingSeconds > 0) {
-          mutated = true;
-          const rem = Math.max(0, t.remainingSeconds - 1);
-          next[keyNum] = {
-            ...t,
-            remainingSeconds: rem,
-            running: rem > 0,
-          };
-        } else {
-          next[keyNum] = t;
+      const now = Date.now();
+      for (const [key, value] of Object.entries(clocks)) {
+        if (value.endsAt === null) continue;
+        const left = Math.max(0, Math.ceil((value.endsAt - now) / 1000));
+        if (left !== value.left) value.left = left;
+        if (left === 0) {
+          value.endsAt = null;
+          ringing = Number(key);
+          startAlarm(() => (ringing = null));
         }
       }
-      if (mutated) {
-        timers = next;
-      }
-    }, 1000);
+    }, 250);
     return () => clearInterval(id);
   });
 
-  let totalSteps = $derived(recipe.steps.length);
-  let currentStep = $derived(recipe.steps[currentIndex] ?? recipe.steps[0]);
-  let progressPct = $derived(
-    totalSteps > 0 ? Math.round(((currentIndex + 1) / totalSteps) * 100) : 100,
-  );
-  let activeTimer = $derived(
-    currentStep ? (timers[currentStep.step_number] ?? null) : null,
-  );
-  let backgroundRunningTimers = $derived(
-    Object.values(timers).filter(
-      (t) => t.running && currentStep && t.stepNumber !== currentStep.step_number,
-    ),
-  );
-
-  function toggleCurrentTimer(): void {
-    if (!currentStep) return;
-    const existing = timers[currentStep.step_number];
-    if (!existing) return;
-    const resetIfDone =
-      existing.remainingSeconds <= 0 ? existing.totalSeconds : existing.remainingSeconds;
-    timers = {
-      ...timers,
-      [currentStep.step_number]: {
-        ...existing,
-        remainingSeconds: resetIfDone,
-        running: !existing.running,
-      },
-    };
+  function toggleClock(): void {
+    if (!clock) return;
+    if (clock.endsAt !== null) {
+      clock.endsAt = null;
+      return;
+    }
+    prepareAlarm();
+    if (clock.left <= 0) clock.left = clock.total;
+    clock.endsAt = Date.now() + clock.left * 1000;
   }
 
-  function addSecondsToCurrentTimer(delta: number): void {
-    if (!currentStep) return;
-    const existing = timers[currentStep.step_number];
-    if (!existing) return;
-    timers = {
-      ...timers,
-      [currentStep.step_number]: {
-        ...existing,
-        totalSeconds: existing.totalSeconds + delta,
-        remainingSeconds: existing.remainingSeconds + delta,
-      },
-    };
+  function addMinute(): void {
+    if (!clock) return;
+    prepareAlarm();
+    clock.left += 60;
+    clock.endsAt = (clock.endsAt ?? Date.now() + (clock.left - 60) * 1000) + 60_000;
   }
 
-  function formatMini(sec: number): string {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${String(s).padStart(2, '0')}`;
+  function silence(): void {
+    stopAlarm();
+    ringing = null;
+  }
+
+  function show(seconds: number): string {
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const rest = String(seconds % 60).padStart(2, '0');
+    return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
+  }
+
+  function move(delta: number): void {
+    index += delta;
+    window.scrollTo(0, 0);
   }
 </script>
 
-<section class="cooking-stage" aria-label="Modo Cocina Manos Sucias">
-  <header class="cook-header">
-    <div class="progress-meta">
-      <div class="step-counter">
-        <strong>Paso {currentIndex + 1} de {totalSteps}</strong>
-        <span class="badge-pill badge-mint">
-          {wakeLockActive ? '☀ Pantalla activa (WakeLock)' : 'Modo Cocina'}
-        </span>
-      </div>
-      <div
-        class="progress-track"
-        role="progressbar"
-        aria-label="Progreso de la receta"
-        aria-valuemin={1}
-        aria-valuemax={totalSteps}
-        aria-valuenow={currentIndex + 1}
-      >
-        <div class="progress-fill" style="transform: scaleX({progressPct / 100});"></div>
-      </div>
-    </div>
-
-    <button type="button" class="btn-pill btn-neutral exit-btn" onclick={onExit}>
-      Salir
-    </button>
+<section class="cook" aria-label="Cocinar paso a paso">
+  <header>
+    <strong>
+      {#if step}Paso {index + 1} de {recipe.steps.length}{:else}{recipe.title}{/if}
+    </strong>
+    <button type="button" class="btn-pill btn-neutral" onclick={onExit}>Salir</button>
   </header>
 
-  {#if backgroundRunningTimers.length > 0}
-    <div class="bg-timers-bar" aria-live="polite">
-      {#each backgroundRunningTimers as bg (bg.stepNumber)}
-        <button
-          type="button"
-          class="badge-pill badge-saffron bg-timer-pill"
-          onclick={() => {
-            const idx = recipe.steps.findIndex((s) => s.step_number === bg.stepNumber);
-            if (idx >= 0) currentIndex = idx;
-          }}
-        >
-          ⏱ Paso {bg.stepNumber}: {formatMini(bg.remainingSeconds)}
-        </button>
-      {/each}
+  {#if ringing !== null}
+    <div class="ringing" role="alert">
+      <strong>¡Ya ha pasado el tiempo del paso {ringing}!</strong>
+      <button type="button" class="btn-pill btn-neutral main-action" onclick={silence}>
+        Parar el sonido
+      </button>
     </div>
   {/if}
 
-  {#if currentStep}
-    <div class="instruction-card bento-card">
-      <span class="recipe-mini-title">{recipe.title}</span>
-      <p class="high-vis-instruction">{currentStep.instruction}</p>
-
-      {#if activeTimer}
-        <GiantTimerRing
-          remainingSeconds={activeTimer.remainingSeconds}
-          totalSeconds={activeTimer.totalSeconds}
-          running={activeTimer.running}
-          temperatureCelsius={currentStep.temperature_celsius}
-          onToggle={toggleCurrentTimer}
-          onAddSeconds={addSecondsToCurrentTimer}
-        />
-      {:else if currentStep.temperature_celsius !== null}
-        <span class="badge-pill badge-tangerine thermal-solo">
-          🔥 Fuego / Horno: {currentStep.temperature_celsius} °C
-        </span>
-      {/if}
-    </div>
-  {/if}
-
-  <footer class="asymmetric-controls">
+  {#each others as other (other.number)}
     <button
       type="button"
-      class="btn-pill btn-neutral prev-btn"
-      disabled={currentIndex <= 0}
+      class="btn-pill btn-neutral wide"
       onclick={() => {
-        if (currentIndex > 0) currentIndex -= 1;
+        const at = recipe.steps.findIndex((entry) => entry.step_number === other.number);
+        if (at >= 0) index = at;
       }}
     >
-      ← Anterior
+      Paso {other.number}: quedan {show(other.left)}
     </button>
+  {/each}
 
-    {#if currentIndex + 1 < totalSteps}
-      <button
-        type="button"
-        class="btn-pill btn-primary-tangerine next-btn"
-        onclick={() => {
-          currentIndex += 1;
-        }}
-      >
-        ¡Siguiente Paso! →
+  <div class="body" aria-live="polite">
+    {#if finished}
+      <span class="done"><Icon name="check" size={56} /></span>
+      <h1>¡Ya está! Que aproveche.</h1>
+    {:else if step}
+      <p class="instruction">{step.instruction}</p>
+      {#if step.temperature_celsius !== null}
+        <p class="heat">A {step.temperature_celsius} grados</p>
+      {/if}
+      {#if clock}
+        <div class="clock">
+          <span class="time" role="timer">{show(clock.left)}</span>
+          <button type="button" class="btn-pill btn-neutral main-action" onclick={toggleClock}>
+            {clock.endsAt !== null ? 'Parar el reloj' : 'Poner el reloj'}
+          </button>
+          <button type="button" class="btn-pill btn-plain wide" onclick={addMinute}>
+            Añadir un minuto
+          </button>
+        </div>
+      {/if}
+    {:else}
+      <h1>Ten a mano</h1>
+      <ul>
+        {#each lines as line, i (i)}<li>{line}</li>{/each}
+      </ul>
+    {/if}
+  </div>
+
+  <footer>
+    {#if finished}
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onExit}>
+        Terminar
       </button>
     {:else}
-      <button
-        type="button"
-        class="btn-pill btn-primary-tangerine next-btn"
-        onclick={onExit}
-      >
-        ¡Plato Terminado! ✓
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => move(1)}>
+        {#if index < 0}
+          Empezar
+        {:else if index + 1 === recipe.steps.length}
+          He terminado
+        {:else}
+          Siguiente paso
+        {/if}
+      </button>
+    {/if}
+    {#if index >= 0}
+      <button type="button" class="btn-pill btn-plain wide" onclick={() => move(-1)}>
+        Volver al anterior
       </button>
     {/if}
   </footer>
 </section>
 
 <style>
-  .cooking-stage {
-    min-block-size: calc(100dvh - 3rem);
+  .cook {
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
-    gap: 1.25rem;
-    padding-block: 0.5rem 1rem;
+    gap: 1rem;
+    min-block-size: calc(100dvh - 2.5rem);
+    max-inline-size: 760px;
+    margin-inline: auto;
   }
 
-  .cook-header {
+  header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 1.25rem;
+    gap: 1rem;
+    font-size: 1.1rem;
   }
 
-  .progress-meta {
+  .body {
     flex: 1;
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
-  }
-
-  .step-counter {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.6rem;
-    font-size: 1rem;
-  }
-
-  .progress-track {
-    block-size: 10px;
-    border-radius: var(--radius-pill);
-    background: var(--border-subtle);
-    overflow: hidden;
-  }
-
-  .progress-fill {
-    block-size: 100%;
-    inline-size: 100%;
-    background: var(--color-tangerine);
-    transform-origin: left center;
-    transition: transform 220ms ease;
-  }
-
-  .exit-btn {
-    flex: none;
-    margin-inline-start: 0.75rem;
-  }
-
-  .bg-timers-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-  }
-
-  .bg-timer-pill {
-    border: 1px solid var(--color-saffron);
-    cursor: pointer;
-    font-family: var(--font-mono);
-  }
-
-  .instruction-card {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
     justify-content: center;
-    text-align: center;
-    gap: 1.5rem;
-    padding: clamp(1.4rem, 4vw, 2.5rem);
+    gap: 1.3rem;
   }
 
-  .recipe-mini-title {
-    font-size: 0.88rem;
-    font-weight: 700;
-    color: var(--text-secondary);
-  }
-
-  .high-vis-instruction {
-    font-size: clamp(1.5rem, 3.2vw, 1.75rem);
+  .instruction {
+    font-size: clamp(1.55rem, 6.500vw, 2.1rem);
     line-height: 1.35;
     font-weight: 700;
-    color: var(--text-primary);
-    max-inline-size: 46ch;
   }
 
-  .thermal-solo {
-    font-size: 1rem;
-    padding: 0.5rem 1.1rem;
+  .heat {
+    font-size: 1.25rem;
+    font-weight: 700;
+    color: var(--color-tangerine-ink);
   }
 
-  /* Botonera Inferior Asimétrica Anti-Errores (35% / 65%, altura 60px) */
-  .asymmetric-controls {
-    display: grid;
-    grid-template-columns: 35fr 65fr;
-    gap: 0.85rem;
+  .clock {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 1.1rem;
+    border-radius: var(--radius-bento);
+    background: var(--color-saffron-soft);
+    text-align: center;
   }
 
-  .prev-btn,
-  .next-btn {
-    min-block-size: 60px;
-    font-size: 1.05rem;
+  .time {
+    font-size: 3.4rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
   }
 
-  .prev-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
+  .ringing {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    padding: 1.1rem;
+    border-radius: var(--radius-md);
+    background: var(--color-action);
+    color: #fff;
+    font-size: 1.2rem;
+  }
+
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 1.25rem;
+  }
+
+  li {
+    padding-block: 0.6rem;
+    border-block-end: 1px solid var(--border-subtle);
+  }
+
+  .done {
+    align-self: center;
+    color: var(--color-mint-ink);
+  }
+
+  .done + h1 {
+    text-align: center;
+  }
+
+  footer {
+    position: sticky;
+    inset-block-end: 0;
+    padding-block: 0.6rem calc(0.4rem + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-canvas);
   }
 </style>

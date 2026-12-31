@@ -19,17 +19,21 @@ import type {
   RecipeCardItem,
   RecipeDocV1,
   ScaledRecipe,
+  SetupState,
   ShareLinkRequest,
   ShareLinkView,
   ShareRequest,
   SubstitutionGoal,
   VariantSuggestionItem,
+  WrittenRecipe,
 } from '@recetario/ui-shared';
 import {
   getOrCreateDeviceWrapToken,
   readEncryptedVaultBytes,
   readSavedPersistenceMode,
+  readSetupDone,
   savePersistenceMode,
+  saveSetupDone,
   type WebPersistenceMode,
   wipeEncryptedDeviceStorage,
   writeEncryptedVaultBytes,
@@ -40,6 +44,7 @@ import initWasm, {
   wasm_apply_import,
   wasm_begin_qr_web_session,
   wasm_build_variant_recipe,
+  wasm_build_written_recipe,
   wasm_classify_import_text,
   wasm_complete_qr_web_session,
   wasm_compute_book_metrics,
@@ -63,6 +68,7 @@ import initWasm, {
   wasm_share_pack_cards,
   wasm_suggest_variants,
   wasm_validate_recipe_json,
+  wasm_written_recipe_fields,
 } from './wasm-pkg/wasm_web.js';
 
 const CATALOG_JSON = JSON.stringify(seedData.foods);
@@ -230,14 +236,10 @@ interface RawSubstitutionSuggestion {
   fact_summary_es: string;
 }
 
-const STARTER_OCR_TEXTS = [
-  'Salmorejo Cordobés de la Abuela (4 personas)\nNota: Emulsionar el aceite de oliva virgen extra a hilo muy fino al final.\nIngredientes:\n- 1 kg de tomate\n- 200 g de pan\n- 100 ml de aceite de oliva virgen extra\n- 1 diente de ajo\nPreparación:\n1. Triturar los tomates maduros con el ajo y el pan reposado durante 3 minutos.\n2. Emulsionar con el AOVE y enfriar 30 minutos.',
-  'Lentejas Estofadas Caseras (4 personas)\nNota: Añadir el pimentón fuera del fuego para conservar todo su aroma.\nIngredientes:\n- 320 g de lentejas\n- 2 zanahorias\n- 2 cucharadas de aceite de oliva virgen extra\n- 1 cucharadita de pimentón dulce\nPreparación:\n1. Rehogar la zanahoria picada en AOVE durante 5 minutos.\n2. Cubrir con agua fría y lentejas y cocer 40 minutos.',
-  'Tarta de Santiago Familiar (8 personas)\nNota: Espolvorear azúcar glas solo cuando la tarta esté completamente fría.\nIngredientes:\n- 250 g de almendra\n- 200 g de azúcar\n- 4 huevos\nPreparación:\n1. Integrar los huevos con el azúcar y la almendra molida.\n2. Hornear 30 minutos a 180 ºC.',
-];
-
 export class WasmPwaBackend implements RecetarioBackend {
   readonly runtimeKind = 'wasm-pwa' as const;
+  readonly canImportLinks = false;
+  readonly canMakeBook = false;
   private recipes: RecipeCardItem[] = [];
   /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
@@ -278,17 +280,14 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async setPersistenceMode(nextMode: WebPersistenceMode): Promise<void> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     this.persistenceMode = nextMode;
+    if (nextMode === 'ephemeral_ram') await wipeEncryptedDeviceStorage();
     savePersistenceMode(nextMode);
-    if (nextMode === 'remember_encrypted') {
-      await this.persistIfConfigured();
-    } else {
-      await wipeEncryptedDeviceStorage();
-    }
+    await this.persistIfConfigured();
   }
 
-  private async ensureSeeded(): Promise<void> {
+  private async ensureOpened(): Promise<void> {
     await ensureWasmReady();
     if (this.initialized) return;
     this.initialized = true;
@@ -304,7 +303,7 @@ export class WasmPwaBackend implements RecetarioBackend {
             recipes_json: string;
           };
           const parsedRecipes = JSON.parse(restored.recipes_json) as RecipeCardItem[];
-          if (Array.isArray(parsedRecipes) && parsedRecipes.length > 0) {
+          if (Array.isArray(parsedRecipes)) {
             this.recipes = parsedRecipes;
             if (restored.channel_id !== 'local-standalone') {
               this.linkedChannelId = restored.channel_id;
@@ -313,14 +312,9 @@ export class WasmPwaBackend implements RecetarioBackend {
             return;
           }
         } catch {
-          // Si el token rotó o la bóveda fue revocada, regenerar semilla limpia
+          // La clave de este navegador ya no abre lo guardado: se empieza de cero.
         }
       }
-    }
-
-    for (const rawText of STARTER_OCR_TEXTS) {
-      const docJson = wasm_parse_ocr_recipe(rawText, CATALOG_JSON);
-      this.recipes.push(this.buildCardFromValidatedJson(docJson));
     }
   }
 
@@ -345,7 +339,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       total_minutes: doc.prep_minutes + doc.cook_minutes,
       dietary_flags: nutri.dietary_flags,
       times_cooked: 0,
-      family_rating: 5,
+      family_rating: null,
       cover_data_url: null,
     };
   }
@@ -400,6 +394,7 @@ export class WasmPwaBackend implements RecetarioBackend {
               this.linkedChannelId = paired.channel_id;
               this.linkedDeviceLabel = paired.device_label;
               this.lastSyncedSeq = 0;
+              await this.ensureOpened();
               await this.pullEncryptedSyncDeltas();
               await this.persistIfConfigured();
               onPaired({
@@ -437,7 +432,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async pullEncryptedSyncDeltas(): Promise<{ appliedDeltas: number; revoked: boolean }> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     if (!this.linkedChannelId) return { appliedDeltas: 0, revoked: false };
 
     const resp = await fetch(
@@ -483,15 +478,18 @@ export class WasmPwaBackend implements RecetarioBackend {
     return { appliedDeltas: applied, revoked: false };
   }
 
-  private async pushSyncDeltaIfLinked(upserted: RecipeDocV1[]): Promise<void> {
-    if (!this.linkedChannelId || upserted.length === 0) return;
+  private async pushSyncDeltaIfLinked(
+    upserted: RecipeDocV1[],
+    deletedIds: string[] = [],
+  ): Promise<void> {
+    if (!this.linkedChannelId || upserted.length + deletedIds.length === 0) return;
     try {
       const nextSeq = this.lastSyncedSeq + 1;
       const deltaPayload = {
         sequence: nextSeq,
         exported_at_unix: Math.floor(Date.now() / 1000),
         upserted_recipes: upserted.map((recipe) => ({ recipe, cover_webp: null })),
-        deleted_recipe_ids: [],
+        deleted_recipe_ids: deletedIds,
       };
       const opaque = wasm_seal_active_sync_delta(JSON.stringify(deltaPayload));
       const copy = new Uint8Array(opaque.byteLength);
@@ -524,17 +522,71 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.shareLinks = [];
     this.pendingImports.clear();
     this.initialized = false;
-    this.persistenceMode = 'ephemeral_ram';
     await wipeEncryptedDeviceStorage();
+    this.persistenceMode = readSavedPersistenceMode();
   }
 
   async listRecipes(): Promise<RecipeCardItem[]> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     return [...this.recipes];
   }
 
+  async setup(): Promise<SetupState> {
+    return { done: readSetupDone(), lock: false, locked: false, way: null };
+  }
+
+  async finishSetup(): Promise<void> {
+    saveSetupDone();
+  }
+
+  async writtenFields(recipeId: string): Promise<WrittenRecipe> {
+    await this.ensureOpened();
+    const found = this.recipes.find((r) => r.doc.id === recipeId);
+    if (!found) throw new Error('No encontramos esa receta.');
+    return JSON.parse(wasm_written_recipe_fields(JSON.stringify(found.doc))) as WrittenRecipe;
+  }
+
+  async saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem> {
+    await this.ensureOpened();
+    const previous = this.recipes.find((r) => r.doc.id === recipeId);
+    let docJson: string;
+    try {
+      docJson = wasm_build_written_recipe(
+        JSON.stringify(fields),
+        previous ? JSON.stringify(previous.doc) : '',
+        CATALOG_JSON,
+      );
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido guardar. Revisa el nombre, los ingredientes y los pasos.');
+    }
+    const built = this.buildCardFromValidatedJson(docJson);
+    let card = built;
+    if (previous) {
+      card = {
+        ...previous,
+        doc: built.doc,
+        slug: built.slug,
+        total_minutes: built.total_minutes,
+        dietary_flags: built.dietary_flags,
+      };
+      this.recipes = this.recipes.map((r) => (r === previous ? card : r));
+    } else {
+      this.recipes = [card, ...this.recipes];
+    }
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([card.doc]);
+    return card;
+  }
+
+  async deleteRecipe(recipeId: string): Promise<void> {
+    await this.ensureOpened();
+    this.recipes = this.recipes.filter((r) => r.doc.id !== recipeId);
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([], [recipeId]);
+  }
+
   async searchHybrid(query: string): Promise<HybridSearchResponse> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const t0 = performance.now();
     const docsJson = JSON.stringify(this.recipes.map((r) => r.doc));
     const res = JSON.parse(wasm_search_recipes_json(docsJson, query)) as {
@@ -560,7 +612,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const docJson = wasm_parse_ocr_recipe(rawOcrText, CATALOG_JSON);
     const card = this.buildCardFromValidatedJson(docJson);
     this.recipes = [card, ...this.recipes];
@@ -574,14 +626,14 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const clamped = Math.max(1, Math.min(100, Math.round(targetServings)));
     const scaledJson = wasm_scale_recipe_json(JSON.stringify(recipe), clamped);
     return JSON.parse(scaledJson) as ScaledRecipe;
   }
 
   async analyzeNutrition(recipe: RecipeDocV1): Promise<NutritionPerServingView> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const raw = JSON.parse(
       wasm_analyze_nutrition(JSON.stringify(recipe), CATALOG_JSON),
     ) as RawNutritionReport;
@@ -610,7 +662,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     recipe: RecipeDocV1,
     goal: SubstitutionGoal,
   ): Promise<VariantSuggestionItem[]> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const rawList = JSON.parse(
       wasm_suggest_variants(
         JSON.stringify(recipe),
@@ -635,7 +687,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     goal: SubstitutionGoal,
     suggestions: VariantSuggestionItem[],
   ): Promise<RecipeCardItem> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const notes = suggestions.map((s) => s.replacement_text_es);
     const variantJson = wasm_build_variant_recipe(
       JSON.stringify(baseRecipe),
@@ -650,7 +702,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async attachPhotoDataUrl(recipeId: string, dataUrl: string): Promise<RecipeCardItem> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     let updated: RecipeCardItem | null = null;
     this.recipes = this.recipes.map((r) => {
       if (r.doc.id === recipeId) {
@@ -661,7 +713,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     });
     await this.persistIfConfigured();
     if (!updated) {
-      throw new Error('Receta no encontrada en almacenamiento local');
+      throw new Error('No encontramos esa receta.');
     }
     return updated;
   }
@@ -695,14 +747,14 @@ export class WasmPwaBackend implements RecetarioBackend {
     >,
     chaptersOverride?: BookChapterView[],
   ): Promise<BookPreviewState> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const chapters: BookChapterView[] =
       chaptersOverride && chaptersOverride.length > 0
         ? chaptersOverride
         : [
             {
-              title: 'Selección Familiar de Casa',
-              subtitle: 'Platos disponibles en tu sesión Web',
+              title: 'Recetas de casa',
+              subtitle: 'Todas tus recetas',
               recipe_ids: this.recipes.map((r) => r.doc.id),
             },
           ];
@@ -733,7 +785,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   async compileBookPdfs(): Promise<CompiledBookDownload> {
     throw new Error(
-      'La compilación Typst completa de PDFs de imprenta se ejecuta en la app nativa Tauri v2 (macOS, Linux, Windows, iOS y Android).',
+      'El libro solo se puede descargar desde la aplicación de CocinameTu, no desde la web.',
     );
   }
 
@@ -776,7 +828,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async getBackupStatus(): Promise<BackupStatusView> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     return {
       runtime_label:
         this.persistenceMode === 'remember_encrypted'
@@ -798,7 +850,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     bytes_b64: string;
     unique_blobs: number;
   }> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const snapshotJson = JSON.stringify({
       exported_at: new Date().toISOString(),
       recipes: this.recipes,
@@ -915,7 +967,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async createShareLink(request: ShareLinkRequest): Promise<ShareLinkView> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const pack = this.buildSharePack(request);
     let sealed: SealedShareLink;
     try {
@@ -952,7 +1004,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async listShareLinks(recipeId?: string | null): Promise<ShareLinkView[]> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const nowUnix = Math.floor(Date.now() / 1000);
     this.shareLinks = this.shareLinks.filter((link) => link.view.expires_at_unix > nowUnix);
     return this.shareLinks
@@ -961,7 +1013,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async revokeShareLink(shareId: string): Promise<void> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const link = this.shareLinks.find((l) => l.view.share_id === shareId);
     if (!link) return;
 
@@ -993,7 +1045,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     request: ShareRequest,
     passphrase: string | null,
   ): Promise<CocinaFileExport> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const pack = this.buildSharePack(request);
     try {
       return JSON.parse(
@@ -1005,7 +1057,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async encodeOfflineQr(recipeId: string, sharedBy: string | null): Promise<OfflineQrView> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const found = this.recipes.find((r) => r.doc.id === recipeId);
     if (!found) {
       throw new Error('Esa receta ya no está en tu recetario.');
@@ -1048,7 +1100,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   /** Abre el envío de la ruta pública `/s/{id}#clave` y lo devuelve como tarjetas para mostrarlo. */
   async decryptPublicShareRoute(shareId: string, fragmentKey: string): Promise<SharedPackCards> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const blob = await this.fetchShareBlob(this.currentOrigin(), shareId);
     try {
       const packJson = wasm_open_share_link(blob, fragmentKey);
@@ -1059,7 +1111,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async previewImport(source: ImportSource): Promise<ImportPreviewOutcome> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     let packJson: string;
 
     if (source.kind === 'cocina_file') {
@@ -1114,7 +1166,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const packJson = this.pendingImports.get(importToken);
     if (!packJson) {
       throw new Error('Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.');
@@ -1167,7 +1219,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
     const generated = JSON.parse(wasm_generate_mailbox_invite(origin, boxId.trim())) as {
       box_id: string;
@@ -1198,22 +1250,22 @@ export class WasmPwaBackend implements RecetarioBackend {
     inviteUrl: string,
     recipe: RecipeDocV1,
   ): Promise<{ box_id: string; sealed_bytes: number }> {
-    await this.ensureSeeded();
+    await this.ensureOpened();
     const [beforeHash, fragHash] = inviteUrl.split('#');
     if (!beforeHash || !fragHash) {
-      throw new Error('El enlace del buzón debe incluir el hash anti-MITM #blake3_256(pubkey)');
+      throw new Error('A la invitación le falta una parte. Pide que te la envíen otra vez completa.');
     }
     const parts = beforeHash.split('/').filter(Boolean);
     const boxId = parts[parts.length - 1];
     if (!boxId) {
-      throw new Error('Identificador de buzón inválido');
+      throw new Error('Esa invitación no es correcta. Pide que te la envíen otra vez.');
     }
 
     let pubkeyBytes = this.localMailboxes.get(boxId);
     if (!pubkeyBytes) {
       const resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
       if (!resp.ok) {
-        throw new Error(`No se pudo obtener la clave pública X-Wing del buzón ${boxId}`);
+        throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
       }
       pubkeyBytes = new Uint8Array(await resp.arrayBuffer());
     }
@@ -1225,35 +1277,26 @@ export class WasmPwaBackend implements RecetarioBackend {
       JSON.stringify(recipe),
     );
 
+    let delivered = false;
     try {
       const copy = new Uint8Array(sealed.byteLength);
       copy.set(sealed);
-      await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
+      const resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: copy.buffer,
       });
+      delivered = resp.ok;
     } catch {
-      // Si es buzón local en sesión offline, ya se verificó la encapsulación post-cuántica
+      delivered = false;
+    }
+    if (!delivered) {
+      throw new Error('No se ha podido enviar la receta. Comprueba la conexión a internet y prueba otra vez.');
     }
 
     return {
       box_id: boxId,
       sealed_bytes: sealed.byteLength,
     };
-  }
-
-  async parseAndSubmitPublicContribution(
-    boxId: string,
-    pkHashFragment: string,
-    rawContributionText: string,
-  ): Promise<{ box_id: string; sealed_bytes: number; title: string }> {
-    await this.ensureSeeded();
-    const docJson = wasm_parse_ocr_recipe(rawContributionText, CATALOG_JSON);
-    const doc = JSON.parse(docJson) as RecipeDocV1;
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
-    const inviteUrl = `${origin}/m/${boxId}#${pkHashFragment.replace(/^#/, '')}`;
-    const res = await this.submitToCollaborativeMailbox(inviteUrl, doc);
-    return { ...res, title: doc.title };
   }
 }

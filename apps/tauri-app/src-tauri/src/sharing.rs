@@ -37,6 +37,8 @@ use super::{
 
 /// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
 pub const DEFAULT_RELAY_BASE_URL: &str = "https://cocinametu.es";
+/// Tamaño máximo de una página web al copiar una receta de internet.
+const MAX_WEB_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Tamaño máximo de un envío, igual al límite de subida del servidor (`SHARING_SPEC.md` §4).
 pub const MAX_SHARE_BLOB_BYTES: usize = 5 * 1024 * 1024;
 /// Importaciones abiertas a la vez pendientes de confirmar; al superarlo se descarta la más antigua.
@@ -233,6 +235,46 @@ async fn read_body_bounded(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// Dirección de página si el texto pegado es solo eso; `None` si es el HTML de una página.
+pub(crate) fn web_page_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) || text.contains('<') {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(text.to_string())
+    } else if text.contains('.') {
+        Some(format!("https://{text}"))
+    } else {
+        None
+    }
+}
+
+/// Descarga la página de una receta. La petición sale del propio dispositivo, sin intermediarios.
+pub(crate) async fn download_web_page(url: &str) -> Result<String, TauriBoundaryError> {
+    let response = http_client()?
+        .get(url)
+        .header("user-agent", "Mozilla/5.0 (compatible; CocinameTu)")
+        .header("accept", "text/html")
+        .send()
+        .await
+        .map_err(|_| {
+            sharing_error(
+                "page_unreachable",
+                "No se ha podido abrir esa página. Comprueba la dirección y la conexión a internet.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(sharing_error(
+            "page_rejected",
+            "Esa página no nos deja leer la receta. Puedes hacerle una foto o escribirla.",
+        ));
+    }
+    let body = read_body_bounded(response, MAX_WEB_PAGE_BYTES).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 async fn download_share_blob(link: &ParsedShareLink) -> Result<Vec<u8>, TauriBoundaryError> {
@@ -830,6 +872,7 @@ impl TauriCoreState {
             ref catalog_index,
             ref embedder,
             ref mut cover_images,
+            ref media_dir,
             ref mut pending_imports,
             ..
         } = *guard;
@@ -911,6 +954,7 @@ impl TauriCoreState {
                 .as_deref()
                 .and_then(cover_data_url_from_bytes)
             {
+                super::store_cover(media_dir.as_deref(), &stored.doc.id, &cover);
                 cover_images.insert(stored.doc.id.clone(), cover);
             }
             result.saved.push(map_stored_to_card(stored, cover_images));
@@ -1039,6 +1083,21 @@ impl TauriCoreState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_page_addresses_from_pasted_html() {
+        assert_eq!(
+            web_page_url(" https://ejemplo.es/lentejas \n").as_deref(),
+            Some("https://ejemplo.es/lentejas")
+        );
+        assert_eq!(
+            web_page_url("www.ejemplo.es/lentejas").as_deref(),
+            Some("https://www.ejemplo.es/lentejas")
+        );
+        assert_eq!(web_page_url("<html><body></body></html>"), None);
+        assert_eq!(web_page_url("lentejas con chorizo"), None);
+        assert_eq!(web_page_url(""), None);
+    }
 
     #[test]
     fn only_https_or_loopback_http_servers_are_contacted() {

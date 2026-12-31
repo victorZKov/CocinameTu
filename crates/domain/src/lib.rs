@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+mod amounts;
 pub mod import;
 pub mod local_ai;
 
@@ -463,10 +464,7 @@ impl ScalingMode {
     /// Devuelve un aviso culinario para la interfaz cuando el modo lo requiere.
     pub fn culinary_notice(self, base_servings: u8, target_servings: u8) -> Option<String> {
         if self == Self::FixedFrying && base_servings != target_servings {
-            Some(
-                "Cantidad de baño de fritura mantenida fija: ajusta únicamente si cambias el diámetro del recipiente."
-                    .to_string(),
-            )
+            Some("El aceite de freír no cambia: depende del tamaño de la sartén.".to_string())
         } else {
             None
         }
@@ -624,6 +622,8 @@ pub struct ScaledRecipe {
     pub base_servings: u8,
     pub target_servings: u8,
     pub ingredients: Vec<ScaledIngredient>,
+    /// Pasos con las cantidades ya cambiadas. Los tiempos y las temperaturas son los originales.
+    pub steps: Vec<StepItem>,
     pub notices: Vec<String>,
 }
 
@@ -675,6 +675,7 @@ impl RecipeDocV1 {
 
         let mut scaled_ingredients = Vec::with_capacity(self.ingredients.len());
         let mut notices = Vec::new();
+        let mut changes = Vec::new();
 
         for ing in &self.ingredients {
             let factor = ing
@@ -690,6 +691,9 @@ impl RecipeDocV1 {
             }
 
             let mut updated = ing.clone();
+            let (display_text, change) = amounts::rescale_text(&ing.display_text, factor);
+            updated.display_text = display_text;
+            changes.extend(change);
             updated.quantity_value = ing.quantity_value.map(|q| round_culinary(q * factor));
             updated.normalized_grams = ing.normalized_grams.map(|g| round_culinary(g * factor));
 
@@ -700,10 +704,24 @@ impl RecipeDocV1 {
             });
         }
 
+        let mut steps = self.steps.clone();
+        if !changes.is_empty() {
+            for step in &mut steps {
+                step.instruction = amounts::rescale_step(&step.instruction, &changes);
+            }
+        }
+        let ratio = f64::from(target_servings) / f64::from(self.servings_base);
+        if ratio >= 1.5 {
+            notices.push("Al hacer más cantidad puede tardar un poco más.".to_string());
+        } else if ratio <= 0.5 {
+            notices.push("Al hacer menos cantidad puede tardar un poco menos.".to_string());
+        }
+
         Ok(ScaledRecipe {
             base_servings: self.servings_base,
             target_servings,
             ingredients: scaled_ingredients,
+            steps,
             notices,
         })
     }
@@ -1104,7 +1122,8 @@ mod tests {
         // FixedFrying: 250 * 1.0 = 250.0 + aviso culinario
         assert_eq!(scaled.ingredients[3].item.quantity_value, Some(250.0));
         assert!(scaled.ingredients[3].culinary_notice.is_some());
-        assert_eq!(scaled.notices.len(), 1);
+        assert_eq!(scaled.notices.len(), 2);
+        assert_eq!(scaled.ingredients[0].item.display_text, "1,2 kg de patatas");
     }
 
     #[test]

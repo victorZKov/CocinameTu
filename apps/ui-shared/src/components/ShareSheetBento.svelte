@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { decodeBase64ToBytes, triggerBrowserDownload } from '../browserFiles.js';
+  import { deliverFile } from '../browserFiles.js';
   import { prepareCoverForSharing } from '../sharePhoto.js';
+  import Icon from './Icon.svelte';
+  import { readSenderName, saveSenderName } from '../senderName.js';
   import { userMessage } from '../userMessage.js';
   import type {
     CocinaFileExport,
@@ -24,9 +26,8 @@
 
   let { backend, open, recipe, allRecipes, onClose, onNotify }: Props = $props();
 
-  type Channel = 'link' | 'qr' | 'file' | 'mailbox';
+  type Channel = 'link' | 'qr' | 'file';
 
-  const SENDER_STORAGE_KEY = 'cocinametu.share.sender-name';
   const COCINA_MIME_TYPE = 'application/vnd.cocinametu.bundle';
 
   let dialogEl: HTMLDialogElement | undefined = $state();
@@ -42,7 +43,6 @@
   let errorText = $state<string | null>(null);
   let photosLeftOut = $state(0);
 
-  let publicPreview = $state(false);
   let createdLink = $state<ShareLinkView | null>(null);
   let copiedShareId = $state<string | null>(null);
   let activeLinks = $state<ShareLinkView[]>([]);
@@ -54,17 +54,16 @@
   let filePassword = $state('');
   let exportedFile = $state<CocinaFileExport | null>(null);
 
-  let inviteUrl = $state('');
-  let mailboxSentCount = $state<number | null>(null);
-
   let otherRecipes = $derived(
     recipe ? allRecipes.filter((candidate) => candidate.doc.id !== recipe.doc.id) : [],
   );
   let selectedIds = $derived(recipe ? [recipe.doc.id, ...extraIds] : []);
   let isPack = $derived(selectedIds.length > 1);
 
-  const canUseSystemShare =
-    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+  let canUseSystemShare = $derived(
+    Boolean(backend.shareText) ||
+    (typeof navigator !== 'undefined' && typeof navigator.share === 'function'),
+  );
 
   $effect(() => {
     if (open && !wasOpen) {
@@ -92,7 +91,6 @@
     busy = false;
     errorText = null;
     photosLeftOut = 0;
-    publicPreview = false;
     createdLink = null;
     copiedShareId = null;
     activeLinks = [];
@@ -101,21 +99,11 @@
     usePassword = false;
     filePassword = '';
     exportedFile = null;
-    inviteUrl = '';
-    mailboxSentCount = null;
-    try {
-      senderName = localStorage.getItem(SENDER_STORAGE_KEY) ?? '';
-    } catch {
-      senderName = '';
-    }
+    senderName = readSenderName();
   }
 
   function rememberSender(): void {
-    try {
-      localStorage.setItem(SENDER_STORAGE_KEY, senderName.trim());
-    } catch {
-      // Sin almacenamiento local, el nombre se pide de nuevo la próxima vez.
-    }
+    saveSenderName(senderName);
   }
 
   function isOutsideRect(e: PointerEvent, el: HTMLDialogElement): boolean {
@@ -200,13 +188,21 @@
     const link = await run(
       'No se pudo crear el enlace. Comprueba la conexión a internet e inténtalo de nuevo.',
       async () =>
-        backend.createShareLink({ ...(await buildRequest()), public_preview: publicPreview }),
+        backend.createShareLink({ ...(await buildRequest()), public_preview: false }),
     );
     if (link) {
       createdLink = link;
       copiedShareId = null;
       await loadActiveLinks();
+      // En la app se abre directamente WhatsApp, correo…; el navegador exige otro toque.
+      if (backend.shareText) await shareWithSystemMenu(link);
     }
+  }
+
+  /** Botón principal: prepara el enlace y abre el menú para enviarlo. */
+  function sendNow(): void {
+    openChannel('link');
+    void createLink();
   }
 
   async function copyLink(link: ShareLinkView): Promise<void> {
@@ -220,8 +216,14 @@
   }
 
   async function shareWithSystemMenu(link: ShareLinkView): Promise<void> {
+    const text = `Te mando una receta: ${link.share_url}`;
+    if (backend.shareText) {
+      const send = backend.shareText.bind(backend);
+      await run('No se ha podido abrir el menú para enviar.', () => send(text));
+      return;
+    }
     try {
-      await navigator.share({ title: link.label, url: link.share_url });
+      await navigator.share({ text });
     } catch {
       // El usuario cerró el menú del sistema sin elegir destino.
     }
@@ -265,28 +267,13 @@
     exportedFile = file;
     filePassword = '';
     if (file.bytes_b64) {
-      triggerBrowserDownload(file.filename, decodeBase64ToBytes(file.bytes_b64), COCINA_MIME_TYPE);
+      const { filename, bytes_b64: bytes } = file;
+      await run('No se ha podido guardar el archivo.', () =>
+        deliverFile(backend, filename, bytes, COCINA_MIME_TYPE),
+      );
     }
   }
 
-  async function sendToFamilyBook(): Promise<void> {
-    const sent = await run(
-      'No se pudo enviar. Revisa que el enlace de invitación esté completo y que tengas conexión a internet.',
-      async () => {
-        let count = 0;
-        for (const recipeId of selectedIds) {
-          const card = findCard(recipeId);
-          if (!card) continue;
-          await backend.submitToCollaborativeMailbox(inviteUrl.trim(), card.doc);
-          count += 1;
-        }
-        return count;
-      },
-    );
-    if (sent !== null) {
-      mailboxSentCount = sent;
-    }
-  }
 </script>
 
 <dialog
@@ -311,7 +298,7 @@
     <div class="sheet-inner">
       <header class="sheet-head">
         <div>
-          <p class="kicker">Compartir</p>
+          <p class="kicker">Enviar</p>
           <h1 id="share-sheet-title" tabindex="-1" bind:this={titleEl}>
             {isPack ? `${selectedIds.length} recetas` : recipe.doc.title}
           </h1>
@@ -320,23 +307,51 @@
       </header>
 
       {#if channel === null}
-        <div class="field">
-          <label for="share-sender-name">Tu nombre (opcional)</label>
-          <input
-            id="share-sender-name"
-            type="text"
-            bind:value={senderName}
-            onblur={rememberSender}
-            placeholder="Ej. Abuela Carmen"
-            maxlength="60"
-            autocomplete="name"
-          />
-          <p class="hint">Quien la reciba verá «De: {senderName.trim() || 'tu nombre'}».</p>
-        </div>
+        <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={sendNow}>
+          <Icon name="send" />
+          Enviar por WhatsApp o correo
+        </button>
+        <p class="hint">Quien la reciba puede verla sin instalar nada.</p>
 
-        {#if otherRecipes.length > 0}
-          <details class="more-recipes">
-            <summary>Añadir más recetas a este envío</summary>
+        <ul class="rows">
+          {#if !isPack}
+            <li>
+              <button type="button" class="row" onclick={() => openChannel('qr')}>
+                <span class="row-icon"><Icon name="code" /></span>
+                <span class="row-text">
+                  <strong>Pasarla a alguien que está aquí</strong>
+                  <small>Le enseñas un código en la pantalla</small>
+                </span>
+              </button>
+            </li>
+          {/if}
+          <li>
+            <button type="button" class="row" onclick={() => openChannel('file')}>
+              <span class="row-icon"><Icon name="copy" /></span>
+              <span class="row-text">
+                <strong>Guardarla en un archivo</strong>
+                <small>Para llevarla en una memoria USB</small>
+              </span>
+            </button>
+          </li>
+        </ul>
+
+        <details class="more-recipes">
+          <summary>Poner mi nombre o añadir más recetas</summary>
+          <div class="field">
+            <label for="share-sender-name">Tu nombre</label>
+            <input
+              id="share-sender-name"
+              type="text"
+              bind:value={senderName}
+              onblur={rememberSender}
+              maxlength="60"
+              autocomplete="name"
+            />
+            <p class="hint">Para que sepan quién la envía.</p>
+          </div>
+          {#if otherRecipes.length > 0}
+            <p><strong>Enviar también:</strong></p>
             <ul class="recipe-checks">
               {#each otherRecipes as other (other.doc.id)}
                 <li>
@@ -351,90 +366,29 @@
                 </li>
               {/each}
             </ul>
-            {#if isPack}
-              <div class="field">
-                <label for="share-pack-title">Nombre del envío (opcional)</label>
-                <input
-                  id="share-pack-title"
-                  type="text"
-                  bind:value={bundleTitle}
-                  placeholder="Ej. Recetas de Navidad"
-                  maxlength="70"
-                />
-              </div>
-            {/if}
-          </details>
-        {/if}
-
-        <h2 class="section-title">
-          {isPack ? '¿Cómo quieres enviarlas?' : '¿Cómo quieres enviarla?'}
-        </h2>
-        <div class="channel-grid">
-          <button
-            type="button"
-            class="channel-card bento-tangerine"
-            onclick={() => openChannel('link')}
-          >
-            <span class="channel-icon" aria-hidden="true">🔗</span>
-            <strong>Enlace</strong>
-            <span class="channel-desc">Para enviarlo por WhatsApp, correo o mensaje.</span>
-          </button>
-          <button
-            type="button"
-            class="channel-card bento-mint"
-            disabled={isPack}
-            onclick={() => openChannel('qr')}
-          >
-            <span class="channel-icon" aria-hidden="true">📱</span>
-            <strong>Código QR</strong>
-            <span class="channel-desc">
-              {isPack
-                ? 'Solo sirve para una receta cada vez.'
-                : 'Para alguien que está a tu lado. Funciona sin internet.'}
-            </span>
-          </button>
-          <button
-            type="button"
-            class="channel-card bento-saffron"
-            onclick={() => openChannel('file')}
-          >
-            <span class="channel-icon" aria-hidden="true">📄</span>
-            <strong>Archivo</strong>
-            <span class="channel-desc">Un archivo para guardar o enviar. No caduca.</span>
-          </button>
-          <button
-            type="button"
-            class="channel-card bento-berry"
-            onclick={() => openChannel('mailbox')}
-          >
-            <span class="channel-icon" aria-hidden="true">📖</span>
-            <strong>Libro familiar</strong>
-            <span class="channel-desc">Para quien está reuniendo recetas en un libro.</span>
-          </button>
-        </div>
+          {/if}
+        </details>
 
         {#if activeLinks.length > 0}
-          <section class="active-links" aria-labelledby="active-links-title">
-            <h2 class="section-title" id="active-links-title">
-              Enlaces que has creado con esta receta
-            </h2>
+          <details class="active-links">
+            <summary>Envíos anteriores de esta receta</summary>
             <ul>
               {#each activeLinks as link (link.share_id)}
                 <li class="link-row">
                   <div class="link-info">
                     <strong>{link.label}</strong>
-                    <span>Funciona hasta el {formatDate(link.expires_at_unix)}</span>
+                    <span>Se puede ver hasta el {formatDate(link.expires_at_unix)}</span>
                   </div>
                   {#if confirmRevokeId === link.share_id}
                     <div class="row-actions">
-                      <span class="confirm-text">Dejará de funcionar. ¿Anular?</span>
+                      <span class="confirm-text">Ya no podrán verla. ¿Seguro?</span>
                       <button
                         type="button"
                         class="btn-pill btn-primary-berry small"
                         disabled={busy}
                         onclick={() => void revokeLink(link.share_id)}
                       >
-                        Sí, anular
+                        Sí
                       </button>
                       <button
                         type="button"
@@ -463,7 +417,7 @@
                             confirmRevokeId = link.share_id;
                           }}
                         >
-                          Anular enlace
+                          Que deje de verse
                         </button>
                       {/if}
                     </div>
@@ -471,7 +425,7 @@
                 </li>
               {/each}
             </ul>
-          </section>
+          </details>
         {/if}
       {:else}
         <button
@@ -482,59 +436,41 @@
             errorText = null;
           }}
         >
-          ← Otras formas de enviar
+          ← Volver
         </button>
 
         {#if channel === 'link'}
           {#if createdLink}
-            <h2 class="panel-title">Enlace listo</h2>
-            <p class="link-box">{createdLink.share_url}</p>
-            <div class="panel-actions">
+            <h2 class="panel-title">Lista para enviar</h2>
+            {#if !canUseSystemShare}
+              <p>Copia el enlace y pégalo en WhatsApp o en un correo.</p>
+            {/if}
+            {#if canUseSystemShare}
               <button
                 type="button"
-                class="btn-pill btn-primary-tangerine"
-                onclick={() => createdLink && void copyLink(createdLink)}
+                class="btn-pill btn-primary-tangerine main-action"
+                onclick={() => createdLink && void shareWithSystemMenu(createdLink)}
               >
-                {copiedShareId === createdLink.share_id ? 'Copiado' : 'Copiar enlace'}
+                Elegir a quién enviarla
               </button>
-              {#if canUseSystemShare}
-                <button
-                  type="button"
-                  class="btn-pill btn-neutral"
-                  onclick={() => createdLink && void shareWithSystemMenu(createdLink)}
-                >
-                  Enviar…
-                </button>
-              {/if}
-            </div>
-            <p class="hint">
-              Funciona hasta el {formatDate(createdLink.expires_at_unix)}. Si quieres que deje de
-              funcionar antes, vuelve a «Compartir» y pulsa «Anular enlace».
-            </p>
-          {:else}
-            <h2 class="panel-title">Enviar con un enlace</h2>
-            <p class="lead">
-              Se crea un enlace que solo puede abrir quien lo reciba. Funciona durante unos tres
-              meses y puedes anularlo antes.
-            </p>
-            <label class="switch-row">
-              <input type="checkbox" role="switch" bind:checked={publicPreview} />
-              <span>
-                <strong>Mostrar el nombre del plato en la vista previa del chat</strong>
-                <small>
-                  {publicPreview
-                    ? 'El nombre se verá en el chat antes de abrir el enlace.'
-                    : 'El chat mostrará un aviso general, sin decir qué receta es.'}
-                </small>
-              </span>
-            </label>
+            {/if}
             <button
               type="button"
-              class="btn-pill btn-primary-tangerine"
-              disabled={busy}
+              class="btn-pill main-action {canUseSystemShare ? 'btn-neutral' : 'btn-primary-tangerine'}"
+              onclick={() => createdLink && void copyLink(createdLink)}
+            >
+              {copiedShareId === createdLink.share_id ? 'Copiado. Pégalo en el mensaje' : 'Copiar el enlace'}
+            </button>
+            <p class="hint">Se puede ver hasta el {formatDate(createdLink.expires_at_unix)}.</p>
+          {:else if busy}
+            <p class="lead" role="status">Preparando el envío…</p>
+          {:else}
+            <button
+              type="button"
+              class="btn-pill btn-primary-tangerine main-action"
               onclick={() => void createLink()}
             >
-              {busy ? 'Creando enlace…' : 'Crear enlace'}
+              Probar otra vez
             </button>
           {/if}
         {:else if channel === 'qr'}
@@ -553,33 +489,33 @@
             </div>
             <ol class="steps">
               <li>La otra persona abre CocinameTu en su móvil.</li>
-              <li>Toca «Importar recetas» y después «Escanear un código».</li>
+              <li>Toca «Me la han enviado» y después «Leer un código».</li>
               <li>Apunta la cámara a esta pantalla.</li>
             </ol>
             <p class="hint">
               La receta pasa de una pantalla a otra sin internet. La foto no se incluye.
             </p>
           {:else if qr}
-            <h2 class="panel-title">Esta receta no cabe en un código QR</h2>
-            <p class="lead">Es demasiado larga. Puedes enviarla de otra forma:</p>
+            <h2 class="panel-title">Esta receta es muy larga para un código</h2>
+            <p class="lead">Puedes enviarla de otra forma:</p>
             <div class="panel-actions">
               <button
                 type="button"
                 class="btn-pill btn-primary-tangerine"
-                onclick={() => openChannel('link')}
+                onclick={sendNow}
               >
-                Enviar con un enlace
+                Enviar por WhatsApp o correo
               </button>
               <button
                 type="button"
                 class="btn-pill btn-neutral"
                 onclick={() => openChannel('file')}
               >
-                Enviar como archivo
+                Guardarla en un archivo
               </button>
             </div>
           {:else if busy}
-            <p class="lead" role="status">Generando el código…</p>
+            <p class="lead" role="status">Preparando el código…</p>
           {/if}
         {:else if channel === 'file'}
           {#if exportedFile}
@@ -595,7 +531,7 @@
               <p class="hint">Recuerda decirle la contraseña a quien lo reciba.</p>
             {/if}
             <p class="hint">
-              Quien lo reciba lo abre en CocinameTu desde «Importar recetas».
+              Quien lo reciba lo abre en CocinameTu en «Me la han enviado».
             </p>
             <button type="button" class="btn-pill btn-primary-tangerine" onclick={onClose}>
               Listo
@@ -631,46 +567,6 @@
               onclick={() => void saveFile()}
             >
               {busy ? 'Creando archivo…' : 'Guardar archivo'}
-            </button>
-          {/if}
-        {:else}
-          {#if mailboxSentCount !== null}
-            <h2 class="panel-title">
-              {mailboxSentCount === 1 ? 'Receta enviada' : `${mailboxSentCount} recetas enviadas`}
-            </h2>
-            <p class="lead">
-              Quien organiza el libro la recibirá la próxima vez que abra CocinameTu.
-            </p>
-            <button type="button" class="btn-pill btn-primary-tangerine" onclick={onClose}>
-              Listo
-            </button>
-          {:else}
-            <h2 class="panel-title">Enviar a un libro familiar</h2>
-            <p class="lead">
-              Si alguien de la familia está reuniendo recetas para un libro, te habrá enviado un
-              enlace de invitación. Pégalo aquí.
-            </p>
-            <div class="field">
-              <label for="share-invite-url">Enlace de invitación</label>
-              <input
-                id="share-invite-url"
-                type="url"
-                bind:value={inviteUrl}
-                placeholder="https://cocinametu.es/m/…"
-                autocomplete="off"
-              />
-            </div>
-            <button
-              type="button"
-              class="btn-pill btn-primary-tangerine"
-              disabled={busy || inviteUrl.trim().length === 0}
-              onclick={() => void sendToFamilyBook()}
-            >
-              {#if busy}
-                Enviando…
-              {:else}
-                {isPack ? 'Enviar recetas al libro' : 'Enviar receta al libro'}
-              {/if}
             </button>
           {/if}
         {/if}
@@ -820,57 +716,9 @@
     accent-color: var(--color-tangerine);
   }
 
-  .section-title {
-    font-size: 1rem;
-    font-weight: 800;
-    margin: 0;
-  }
-
   .panel-title {
     font-size: 1.15rem;
     margin: 0;
-  }
-
-  .channel-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.7rem;
-  }
-
-  .channel-card {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.25rem;
-    text-align: start;
-    border-width: 1px;
-    border-style: solid;
-    border-radius: var(--radius-md);
-    padding: 0.9rem;
-    min-block-size: 7.5rem;
-    cursor: pointer;
-    color: var(--text-primary);
-    font: inherit;
-  }
-
-  .channel-card:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
-  }
-
-  .channel-card strong {
-    font-size: 1.05rem;
-  }
-
-  .channel-icon {
-    font-size: 1.4rem;
-    line-height: 1;
-  }
-
-  .channel-desc {
-    font-size: 0.85rem;
-    color: var(--text-secondary);
-    line-height: 1.35;
   }
 
   .active-links {
@@ -943,7 +791,6 @@
     padding: 0;
   }
 
-  .link-box,
   .path-text {
     font-family: var(--font-mono);
     font-size: 0.85rem;
@@ -951,42 +798,6 @@
     user-select: all;
   }
 
-  .link-box {
-    margin: 0;
-    border: 1.5px dashed var(--border-subtle);
-    border-radius: var(--radius-md);
-    background: var(--bg-card);
-    padding: 0.75rem 0.85rem;
-    max-block-size: 6.5rem;
-    overflow-y: auto;
-  }
-
-  .switch-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.7rem;
-    cursor: pointer;
-    min-block-size: var(--target-min);
-  }
-
-  .switch-row input {
-    flex: none;
-    inline-size: 1.35rem;
-    block-size: 1.35rem;
-    margin-block-start: 0.15rem;
-    accent-color: var(--color-tangerine);
-  }
-
-  .switch-row span {
-    display: flex;
-    flex-direction: column;
-    gap: 0.15rem;
-  }
-
-  .switch-row small {
-    font-size: 0.85rem;
-    color: var(--text-secondary);
-  }
 
   .qr-frame {
     align-self: center;

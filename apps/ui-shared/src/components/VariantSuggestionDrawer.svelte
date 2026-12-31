@@ -18,19 +18,19 @@
   }: Props = $props();
 
   const goals: Array<{ id: SubstitutionGoal; label: string }> = [
-    { id: 'lower_fat', label: '🌿 Hacer más ligera' },
-    { id: 'gluten_free', label: '🌾 Versión sin gluten' },
-    { id: 'vegan', label: '🌱 Versión vegana' },
-    { id: 'boost_umami', label: '🍄 Potenciar umami' },
-    { id: 'reduce_sugar', label: '🍯 Reducir azúcar' },
+    { id: 'lower_fat', label: '🌿 Con menos grasa' },
+    { id: 'gluten_free', label: '🌾 Sin gluten' },
+    { id: 'vegan', label: '🌱 Sin nada de origen animal' },
+    { id: 'boost_umami', label: '🍄 Con más sabor' },
+    { id: 'reduce_sugar', label: '🍯 Con menos azúcar' },
   ];
 </script>
 
 <section class="bento-card variant-card" aria-labelledby="variant-drawer-title">
   <div>
-    <h3 id="variant-drawer-title">Sugerir Variante Culinaria Verificada</h3>
+    <h3 id="variant-drawer-title">¿Quieres cambiar algo de esta receta?</h3>
     <p class="variant-sub">
-      Calculada con reglas gastronómicas locales. Si te convence, se guarda aparte sin tocar la receta original.
+      Elige una opción y te diremos qué ingredientes cambiar. Tu receta original no se toca.
     </p>
   </div>
 
@@ -50,7 +50,7 @@
   {#if selectedGoal}
     {#if suggestions.length === 0}
       <div class="suggestion-box bento-mint">
-        <strong>Esta receta ya cumple de forma natural con ese objetivo culinario.</strong>
+        <strong>No hemos encontrado ningún cambio para esta receta.</strong>
       </div>
     {:else}
       <div class="suggestions-list">
@@ -59,7 +59,7 @@
             <span class="attrib">{s.attribution_note_es}</span>
             <strong>{s.replacement_text_es}</strong>
             {#if s.technique_note_es}
-              <p class="tech-note">Consejo de técnica: {s.technique_note_es}</p>
+              <p class="tech-note">Consejo: {s.technique_note_es}</p>
             {/if}
           </div>
         {/each}
@@ -70,7 +70,7 @@
           disabled={savingVariant}
           onclick={onSaveVariant}
         >
-          {savingVariant ? 'Guardando variante...' : 'Guardar como Variante Familiar'}
+          {savingVariant ? 'Guardando…' : 'Guardar como receta nueva'}
         </button>
       </div>
     {/if}

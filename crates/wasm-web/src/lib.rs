@@ -19,7 +19,9 @@ use recetario_domain::{
     new_uuid_v7, normalize_search_text, CulinarySubstitution, DishCategory, DomainError,
     FoodCatalogEntry, RecipeDocV1, SubstitutionGoal,
 };
-use recetario_heuristic_nlp::{parse_ocr_recipe, HeuristicNlpError};
+use recetario_heuristic_nlp::{
+    build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
+};
 use recetario_nutrition::{
     analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex, NutritionError,
 };
@@ -210,6 +212,30 @@ pub fn parse_ocr_recipe_json_core(
     let index = FoodCatalogIndex::new(entries);
     let doc = parse_ocr_recipe(raw_ocr_text, &index)?;
     Ok(serde_json::to_string(&doc)?)
+}
+
+/// Crea una receta a partir de los campos escritos a mano o corrige `previous_json` si no está vacío.
+pub fn build_written_recipe_json_core(
+    fields_json: &str,
+    previous_json: &str,
+    catalog_json: &str,
+) -> Result<String, WasmWebError> {
+    let fields: WrittenRecipe = serde_json::from_str(fields_json)?;
+    let previous: Option<RecipeDocV1> = if previous_json.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(previous_json)?)
+    };
+    let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
+    let index = FoodCatalogIndex::new(entries);
+    let doc = build_written_recipe(&fields, previous.as_ref(), &index)?;
+    Ok(serde_json::to_string(&doc)?)
+}
+
+/// Campos con los que se abre una receta guardada para corregirla.
+pub fn written_recipe_fields_json_core(recipe_json: &str) -> Result<String, WasmWebError> {
+    let doc: RecipeDocV1 = serde_json::from_str(recipe_json)?;
+    Ok(serde_json::to_string(&WrittenRecipe::from_doc(&doc))?)
 }
 
 /// Ejecuta el cálculo nutricional determinista y de alérgenos en Rust/Wasm.
@@ -668,6 +694,21 @@ pub fn wasm_scale_recipe_json(recipe_json: &str, target_servings: u8) -> Result<
 #[wasm_bindgen]
 pub fn wasm_parse_ocr_recipe(raw_ocr_text: &str, catalog_json: &str) -> Result<String, JsValue> {
     parse_ocr_recipe_json_core(raw_ocr_text, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_build_written_recipe(
+    fields_json: &str,
+    previous_json: &str,
+    catalog_json: &str,
+) -> Result<String, JsValue> {
+    build_written_recipe_json_core(fields_json, previous_json, catalog_json)
+        .map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_written_recipe_fields(recipe_json: &str) -> Result<String, JsValue> {
+    written_recipe_fields_json_core(recipe_json).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]
