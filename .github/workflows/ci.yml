@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust Fmt, Clippy & Workspace Tests (Local Ubuntu Runner)
+    name: Rust & Frontend Verification (Local Ubuntu Runner)
     # Ejecuta exclusivamente en el runner local Ubuntu para no consumir minutos de GitHub.
     runs-on: [self-hosted, linux, x64, ubuntu-fast]
     timeout-minutes: 20
@@ -48,3 +48,19 @@ jobs:
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
+
+      - name: Setup Node.js 22 and enable Corepack pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install frontend workspace dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Typecheck Svelte 5 and TypeScript packages
+        run: pnpm check
+
+      - name: Build WebAssembly PWA and Tauri frontend bundles
+        run: pnpm build
