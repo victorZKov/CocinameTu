@@ -17,8 +17,9 @@ use recetario_book_engine::{
     BookTemplateStyle, CuratableRecipe, TrimSize,
 };
 use recetario_crypto::{
-    encode_base64url, open_recipe_bundle, seal_recipe_bundle, verify_and_seal_for_mailbox,
-    Argon2BackupParams, MailboxKeypair, SharedRecipeBundle,
+    approve_qr_session_from_mobile, encode_base64url, open_recipe_bundle, parse_qr_pairing_uri,
+    seal_recipe_bundle, seal_sync_delta, verify_and_seal_for_mailbox, Argon2BackupParams,
+    HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_db::{Database, SaveRecipeInput, StoredRecipe};
 use recetario_domain::{
@@ -30,7 +31,10 @@ use recetario_heuristic_nlp::parse_ocr_recipe;
 use recetario_importer::import_recipe_from_html;
 use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
-use recetario_relay_server::{LocalEstimatorPrintProvider, PrintProvider, PrintQuoteRequest};
+use recetario_relay_server::{
+    current_unix_seconds, ApproveQrSessionRequest, LocalEstimatorPrintProvider, PrintProvider,
+    PrintQuoteRequest,
+};
 use recetario_sync_backup::{create_snapshot_bytes, BackupProtection};
 use seed_builder::{default_culinary_substitutions, default_food_catalog};
 use serde::{Deserialize, Serialize};
@@ -199,6 +203,22 @@ pub struct DirectShareCreatedDto {
     pub byte_length: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedBrowserDto {
+    pub channel_id: String,
+    pub device_label: String,
+    pub relay_base_url: String,
+    pub paired_at_unix: i64,
+    pub last_synced_seq: u64,
+    pub revoked: bool,
+}
+
+struct LinkedBrowserRecord {
+    info: LinkedBrowserDto,
+    sync_key: SyncChannelKey,
+    revoke_secret_b64: zeroize::Zeroizing<String>,
+}
+
 /// Estado centralizado en Rust del contenedor Tauri v2.
 pub struct TauriCoreState {
     inner: Mutex<CoreInner>,
@@ -212,6 +232,9 @@ struct CoreInner {
     cover_images: HashMap<String, String>,
     media_dir: Option<PathBuf>,
     wake_lock_active: bool,
+    biometric_approved: bool,
+    device_signing_kp: HybridSigningKeypair,
+    linked_browsers: Vec<LinkedBrowserRecord>,
     last_backup_iso: Option<String>,
     mailboxes: HashMap<String, MailboxKeypair>,
     last_mailbox_invite: Option<String>,
@@ -276,6 +299,9 @@ impl TauriCoreState {
             }
         }
 
+        let device_signing_kp = HybridSigningKeypair::generate()
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
         Ok(Self {
             inner: Mutex::new(CoreInner {
                 db,
@@ -285,6 +311,9 @@ impl TauriCoreState {
                 cover_images: HashMap::new(),
                 media_dir,
                 wake_lock_active: false,
+                biometric_approved: true,
+                device_signing_kp,
+                linked_browsers: Vec::new(),
                 last_backup_iso: None,
                 mailboxes: HashMap::new(),
                 last_mailbox_invite: None,
@@ -888,6 +917,247 @@ impl TauriCoreState {
                 .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         Ok((box_id.to_string(), envelope.len()))
     }
+
+    /// Configura el estado de confirmación biométrica (FaceID / BiometricPrompt) antes de vincular un navegador QR.
+    pub fn set_biometric_approval(&self, approved: bool) -> Result<(), TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.biometric_approved = approved;
+        Ok(())
+    }
+
+    /// Construye la aprobación criptográfica móvil para "Vincular Web (`cocinametu.es`)":
+    /// 1. Exige confirmación biométrica activa.
+    /// 2. Verifica en tiempo constante `BLAKE3(pk_web) == h` (protección anti-MITM).
+    /// 3. Encapsula `K_sync` (256 bits) con `X-Wing`, firma con `Ed25519 + ML-DSA-65` y cifra el snapshot inicial con `XChaCha20-Poly1305`.
+    pub fn prepare_web_qr_approval(
+        &self,
+        qr_uri: &str,
+        fetched_pk_web: &[u8],
+        relay_base_url: &str,
+        device_label: &str,
+    ) -> Result<(String, ApproveQrSessionRequest, LinkedBrowserDto), TauriBoundaryError> {
+        let parsed = parse_qr_pairing_uri(qr_uri)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        if !guard.biometric_approved {
+            return Err(TauriBoundaryError::CryptoOrBackup(
+                "confirmación biométrica rechazada por FaceID / BiometricPrompt".to_string(),
+            ));
+        }
+
+        let channel_id = format!("ch-{}", new_uuid_v7());
+        let label = if device_label.trim().is_empty() {
+            "Navegador Web cocinametu.es"
+        } else {
+            device_label.trim()
+        };
+
+        let approval = approve_qr_session_from_mobile(
+            &parsed,
+            fetched_pk_web,
+            &guard.device_signing_kp,
+            &channel_id,
+            label,
+        )
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+        let stored_recipes = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let now = current_unix_seconds();
+        let initial_delta = SyncDeltaPayloadV1 {
+            sequence: 1,
+            exported_at_unix: now,
+            upserted_recipes: stored_recipes
+                .into_iter()
+                .map(|r| SharedRecipeBundle {
+                    recipe: r.doc,
+                    cover_webp: None,
+                })
+                .collect(),
+            deleted_recipe_ids: Vec::new(),
+        };
+
+        let encrypted_snapshot = seal_sync_delta(&channel_id, &approval.sync_key, &initial_delta)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+        let dto = LinkedBrowserDto {
+            channel_id: channel_id.clone(),
+            device_label: label.to_string(),
+            relay_base_url: relay_base_url.trim_end_matches('/').to_string(),
+            paired_at_unix: now,
+            last_synced_seq: 1,
+            revoked: false,
+        };
+
+        let req = ApproveQrSessionRequest {
+            channel_id,
+            revoke_token_hash_b64: approval.revoke_token_hash_b64,
+            sealed_handshake_b64: encode_base64url(&approval.sealed_handshake),
+            initial_sync_blob_b64: Some(encode_base64url(&encrypted_snapshot)),
+        };
+
+        guard.linked_browsers.push(LinkedBrowserRecord {
+            info: dto.clone(),
+            sync_key: approval.sync_key,
+            revoke_secret_b64: approval.revoke_secret_b64,
+        });
+
+        Ok((parsed.session_id, req, dto))
+    }
+
+    /// Genera un nuevo delta diferencial cifrado con `K_sync` para un navegador vinculado activo.
+    pub fn build_encrypted_delta_for_channel(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<u8>, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored_recipes = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+
+        let rec = guard
+            .linked_browsers
+            .iter_mut()
+            .find(|b| b.info.channel_id == channel_id && !b.info.revoked)
+            .ok_or_else(|| {
+                TauriBoundaryError::CryptoOrBackup(format!(
+                    "canal no encontrado o revocado: {channel_id}"
+                ))
+            })?;
+
+        rec.info.last_synced_seq = rec.info.last_synced_seq.saturating_add(1);
+        let delta = SyncDeltaPayloadV1 {
+            sequence: rec.info.last_synced_seq,
+            exported_at_unix: current_unix_seconds(),
+            upserted_recipes: stored_recipes
+                .into_iter()
+                .map(|r| SharedRecipeBundle {
+                    recipe: r.doc,
+                    cover_webp: None,
+                })
+                .collect(),
+            deleted_recipe_ids: Vec::new(),
+        };
+
+        seal_sync_delta(channel_id, &rec.sync_key, &delta)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
+    }
+
+    /// Lista los navegadores web vinculados desde este móvil.
+    pub fn list_linked_browsers(&self) -> Result<Vec<LinkedBrowserDto>, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        Ok(guard
+            .linked_browsers
+            .iter()
+            .map(|b| b.info.clone())
+            .collect())
+    }
+
+    /// Marca como revocado un navegador vinculado y devuelve `(relay_base_url, X-Revoke-Secret)`.
+    pub fn mark_linked_browser_revoked(
+        &self,
+        channel_id: &str,
+    ) -> Result<(String, zeroize::Zeroizing<String>, LinkedBrowserDto), TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let rec = guard
+            .linked_browsers
+            .iter_mut()
+            .find(|b| b.info.channel_id == channel_id)
+            .ok_or_else(|| {
+                TauriBoundaryError::CryptoOrBackup(format!(
+                    "navegador vinculado no encontrado: {channel_id}"
+                ))
+            })?;
+        rec.info.revoked = true;
+        Ok((
+            rec.info.relay_base_url.clone(),
+            rec.revoke_secret_b64.clone(),
+            rec.info.clone(),
+        ))
+    }
+
+    /// Ejecuta el flujo completo HTTP contra el relay ciego (`GET /pubkey` -> verificación `BLAKE3` -> `POST /approve`).
+    pub async fn pair_web_qr_via_relay(
+        &self,
+        relay_base_url: &str,
+        qr_uri: &str,
+        device_label: &str,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        let parsed = parse_qr_pairing_uri(qr_uri)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let base = relay_base_url.trim_end_matches('/');
+        let client = reqwest::Client::new();
+
+        let pk_resp = client
+            .get(format!("{base}/v1/qr/session/{}/pubkey", parsed.session_id))
+            .send()
+            .await
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        if !pk_resp.status().is_success() {
+            return Err(TauriBoundaryError::CryptoOrBackup(format!(
+                "sesión QR expirada o inexistente en relay ({})",
+                pk_resp.status()
+            )));
+        }
+        let fetched_pk = pk_resp
+            .bytes()
+            .await
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+        let (session_id, approve_req, dto) =
+            self.prepare_web_qr_approval(qr_uri, &fetched_pk, base, device_label)?;
+
+        let app_resp = client
+            .post(format!("{base}/v1/qr/session/{session_id}/approve"))
+            .json(&approve_req)
+            .send()
+            .await
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        if !app_resp.status().is_success() {
+            return Err(TauriBoundaryError::CryptoOrBackup(format!(
+                "el relay rechazó la aprobación QR ({})",
+                app_resp.status()
+            )));
+        }
+
+        Ok(dto)
+    }
+
+    /// Revoca un navegador vinculado tanto en local como enviando `DELETE /v1/sync/{channel_id}` al relay.
+    pub async fn revoke_linked_browser_via_relay(
+        &self,
+        channel_id: &str,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        let (base_url, secret, dto) = self.mark_linked_browser_revoked(channel_id)?;
+        if !base_url.is_empty() {
+            let client = reqwest::Client::new();
+            let _ = client
+                .delete(format!("{base_url}/v1/sync/{channel_id}"))
+                .header("x-revoke-secret", secret.as_str())
+                .send()
+                .await;
+        }
+        Ok(dto)
+    }
 }
 
 fn save_and_index_recipe(
@@ -1172,8 +1442,8 @@ pub mod commands {
     use super::{
         BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
         CompiledBookDownloadDto, DirectShareCreatedDto, ExportedBackupDto, HybridSearchResponseDto,
-        NutritionPerServingDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, ScaledRecipe,
-        TauriBoundaryError, TauriCoreState, VariantSuggestionDto,
+        LinkedBrowserDto, NutritionPerServingDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1,
+        ScaledRecipe, TauriBoundaryError, TauriCoreState, VariantSuggestionDto,
     };
 
     #[tauri::command]
@@ -1335,6 +1605,33 @@ pub mod commands {
         recipe: RecipeDocV1,
     ) -> Result<(String, usize), TauriBoundaryError> {
         state.submit_to_collaborative_mailbox(&invite_url, &recipe)
+    }
+
+    #[tauri::command]
+    pub async fn cmd_pair_web_qr(
+        state: State<'_, TauriCoreState>,
+        relay_base_url: String,
+        qr_uri: String,
+        device_label: String,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        state
+            .pair_web_qr_via_relay(&relay_base_url, &qr_uri, &device_label)
+            .await
+    }
+
+    #[tauri::command]
+    pub fn cmd_list_linked_browsers(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<LinkedBrowserDto>, TauriBoundaryError> {
+        state.list_linked_browsers()
+    }
+
+    #[tauri::command]
+    pub async fn cmd_revoke_linked_browser(
+        state: State<'_, TauriCoreState>,
+        channel_id: String,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        state.revoke_linked_browser_via_relay(&channel_id).await
     }
 }
 

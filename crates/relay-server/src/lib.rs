@@ -4,9 +4,12 @@
 )]
 
 pub mod print;
+pub mod qr_sync;
 pub mod storage;
+pub mod web_static;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +29,11 @@ use serde::{Deserialize, Serialize};
 pub use print::{
     LocalEstimatorPrintProvider, PrintCheckoutRequest, PrintCheckoutResponse, PrintProvider,
     PrintProviderError, PrintQuoteRequest, PrintQuoteResponse,
+};
+pub use qr_sync::{
+    ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
+    CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
+    QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, DEFAULT_QR_SESSION_TTL_SECONDS,
 };
 pub use storage::{
     current_unix_seconds, BlindStorage, FilesystemBlindStorage, InMemoryBlindStorage,
@@ -78,6 +86,8 @@ pub struct RelayAppState {
     pub print_provider: Arc<dyn PrintProvider>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub max_blob_bytes: usize,
+    pub qr_hub: Arc<QrSyncHub>,
+    pub static_dir: Option<PathBuf>,
 }
 
 impl RelayAppState {
@@ -87,7 +97,14 @@ impl RelayAppState {
             print_provider: Arc::new(LocalEstimatorPrintProvider),
             rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
             max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
+            qr_hub: Arc::new(QrSyncHub::default()),
+            static_dir: None,
         }
+    }
+
+    pub fn with_static_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.static_dir = dir;
+        self
     }
 }
 
@@ -97,7 +114,7 @@ pub struct ApiErrorBody {
     pub detail: String,
 }
 
-fn json_error(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
     let body = ApiErrorBody {
         error: error.to_string(),
         detail: detail.into(),
@@ -148,6 +165,7 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
 
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/v1/web/logout", post(web_static::handle_web_logout))
         .route("/v1/share", post(handle_post_share))
         .route("/v1/share/{id}", get(handle_get_share))
         .route("/v1/mailbox", post(handle_register_mailbox))
@@ -159,8 +177,29 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
             "/v1/mailbox/{box_id}/items",
             post(handle_post_mailbox_item).get(handle_list_mailbox_items),
         )
+        .route("/v1/qr/session", post(qr_sync::handle_create_qr_session))
+        .route(
+            "/v1/qr/session/{id}/pubkey",
+            get(qr_sync::handle_get_qr_session_pubkey),
+        )
+        .route(
+            "/v1/qr/session/{id}/approve",
+            post(qr_sync::handle_approve_qr_session),
+        )
+        .route(
+            "/v1/qr/session/{id}/stream",
+            get(qr_sync::handle_qr_session_stream),
+        )
+        .route(
+            "/v1/sync/{channel_id}",
+            post(qr_sync::handle_post_sync_delta)
+                .get(qr_sync::handle_get_sync_deltas)
+                .delete(qr_sync::handle_revoke_sync_channel),
+        )
         .route("/v1/print/quote", post(handle_print_quote))
         .route("/v1/print/checkout", post(handle_print_checkout))
+        .fallback(web_static::handle_static_or_spa_fallback)
+        .layer(middleware::from_fn(web_static::security_headers_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -491,7 +530,7 @@ async fn handle_print_checkout(
     }
 }
 
-fn is_safe_identifier(s: &str) -> bool {
+pub(crate) fn is_safe_identifier(s: &str) -> bool {
     let len = s.len();
     (3..=64).contains(&len)
         && s.chars()

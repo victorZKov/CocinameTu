@@ -1,0 +1,10 @@
+target/
+node_modules/
+apps/*/node_modules/
+apps/*/dist/
+.git/
+.github/
+.env
+.env.*
+*.log
+.DS_Store

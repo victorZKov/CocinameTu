@@ -1,0 +1,175 @@
+export type WebPersistenceMode = 'ephemeral_ram' | 'remember_encrypted';
+
+const OPFS_VAULT_FILENAME = 'cocinametu_vault_v1.enc';
+const IDB_NAME = 'cocinametu_encrypted_vault_db';
+const IDB_STORE = 'vault_blobs';
+const IDB_BLOB_KEY = 'encrypted_vault_bytes';
+const TOKEN_STORAGE_KEY = 'cocinametu_device_wrap_token_v1';
+const MODE_STORAGE_KEY = 'cocinametu_persistence_mode_v1';
+
+function randomTokenHex(): string {
+  const buf = new Uint8Array(32);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function readSavedPersistenceMode(): WebPersistenceMode {
+  try {
+    return localStorage.getItem(MODE_STORAGE_KEY) === 'remember_encrypted'
+      ? 'remember_encrypted'
+      : 'ephemeral_ram';
+  } catch {
+    return 'ephemeral_ram';
+  }
+}
+
+export function savePersistenceMode(mode: WebPersistenceMode): void {
+  try {
+    if (mode === 'remember_encrypted') {
+      localStorage.setItem(MODE_STORAGE_KEY, mode);
+    } else {
+      localStorage.removeItem(MODE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignorar en entornos sin acceso a Web Storage
+  }
+}
+
+export function getOrCreateDeviceWrapToken(): string {
+  try {
+    const existing = localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (existing && existing.length >= 32) {
+      return existing;
+    }
+    const created = randomTokenHex();
+    localStorage.setItem(TOKEN_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return randomTokenHex();
+  }
+}
+
+function openIdb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('No se pudo abrir IndexedDB'));
+  });
+}
+
+export async function writeEncryptedVaultBytes(encryptedBytes: Uint8Array): Promise<void> {
+  const copy = new Uint8Array(encryptedBytes.byteLength);
+  copy.set(encryptedBytes);
+
+  // 1. Preferir Origin Private File System (OPFS)
+  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(copy.buffer);
+      await writable.close();
+      return;
+    } catch {
+      // Caer a IndexedDB cifrado si OPFS está restringido (ej. modo incógnito de ciertos navegadores)
+    }
+  }
+
+  // 2. Fallback cifrado en IndexedDB
+  const db = await openIdb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(copy, IDB_BLOB_KEY);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Error guardando bóveda cifrada en IndexedDB'));
+    };
+  });
+}
+
+export async function readEncryptedVaultBytes(): Promise<Uint8Array | null> {
+  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: false });
+      const file = await handle.getFile();
+      const buf = await file.arrayBuffer();
+      if (buf.byteLength > 0) {
+        return new Uint8Array(buf);
+      }
+    } catch {
+      // Continuar con IndexedDB
+    }
+  }
+
+  if (typeof indexedDB === 'undefined') return null;
+  try {
+    const db = await openIdb();
+    return await new Promise<Uint8Array | null>((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const getReq = tx.objectStore(IDB_STORE).get(IDB_BLOB_KEY);
+      getReq.onsuccess = () => {
+        db.close();
+        const res = getReq.result as Uint8Array | ArrayBuffer | undefined;
+        if (res instanceof Uint8Array) resolve(res);
+        else if (res instanceof ArrayBuffer) resolve(new Uint8Array(res));
+        else resolve(null);
+      };
+      getReq.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function wipeEncryptedDeviceStorage(): Promise<void> {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(MODE_STORAGE_KEY);
+    localStorage.removeItem('cocinametu_pwa_recipes_v1');
+    sessionStorage.clear();
+  } catch {
+    // Ignorar
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry(OPFS_VAULT_FILENAME);
+    } catch {
+      // Puede no existir
+    }
+  }
+
+  if (typeof indexedDB !== 'undefined') {
+    try {
+      await new Promise<void>((resolve) => {
+        const del = indexedDB.deleteDatabase(IDB_NAME);
+        del.onsuccess = () => resolve();
+        del.onerror = () => resolve();
+        del.onblocked = () => resolve();
+      });
+    } catch {
+      // Ignorar
+    }
+  }
+
+  try {
+    await fetch('/v1/web/logout', { method: 'POST' });
+  } catch {
+    // En modo 100 % offline el servidor local puede no estar activo
+  }
+}

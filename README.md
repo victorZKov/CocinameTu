@@ -30,6 +30,8 @@ Toda la lógica de negocio, criptografía y maquetación vive en crates de Rust 
 CocinameTu/
 ├── Cargo.toml                  # Workspace raíz de Rust con dependencias centralizadas
 ├── package.json                # Workspace raíz de Frontend (pnpm + Svelte 5 + Vite)
+├── Dockerfile                  # Imagen unificada multi-stage (web-pwa Wasm + relay-server ciego)
+├── docker-compose.yml          # Despliegue autoalojado endurecido para cocinametu.es
 ├── SPEC.md                     # Especificación arquitectónica Local-First & Zero-Cloud-AI
 ├── UI_SPEC.md                  # Sistema de diseño visual "Mercado Fresco Pop" (Bento Grid)
 ├── SHARING_SPEC.md             # Especificación de compartición autoalojada y offline (Fase 7)
@@ -50,7 +52,7 @@ CocinameTu/
 │   │       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
 │   │       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
 │   │       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
-│   └── web-pwa/                # PWA familiar offline-first conectada a crates/wasm-web
+│   └── web-pwa/                # Web pública y Área Privada cocinametu.es (/, /s/#key, /m/#pk_hash, /app)
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
     ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF
@@ -58,11 +60,11 @@ CocinameTu/
     ├── nutrition/              # Conversión de medidas caseras a gramos, macros, alérgenos y variantes
     ├── heuristic-nlp/          # Parser determinista de texto OCR/manuscritos en español (sin LLM)
     ├── importer/               # Extractor HTML schema.org/Recipe (JSON-LD/@graph) + limpiador espacial OCR
-    ├── crypto/                 # E2EE Híbrido Post-Cuántico 100 % Rust puro (#key, X-Wing, Ed25519+ML-DSA-65, Argon2id)
+    ├── crypto/                 # E2EE Híbrido Post-Cuántico (#key, X-Wing, QR Auth PQC, Ed25519+ML-DSA-65, Argon2id)
     ├── book-engine/            # Curador local, auditoría >= 220 DPI y compilador Typst (interior.pdf + cover.pdf)
     ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV / S3
-    ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown) para PWA y colaboradores web
-    ├── relay-server/           # Micro-servidor ciego en Axum (/v1/share, /v1/mailbox, /v1/print + rate-limit)
+    ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown): QR X-Wing, sync E2EE y bóveda OPFS
+    ├── relay-server/           # Servidor ciego Axum (/v1/qr, /v1/sync, /v1/share, /v1/mailbox + SPA estática CSP/COOP/COEP)
     └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite, CSV BEDCA/USDA y paquete Wasm PWA
 ```
 
@@ -114,11 +116,17 @@ cd apps/tauri-app && pnpm dlx @tauri-apps/cli ios init
 cd apps/tauri-app && pnpm dlx @tauri-apps/cli android init
 ```
 
-### 4. Micro-Servidor Relay Ciego (`crates/relay-server`)
+### 4. Despliegue Unificado de `cocinametu.es` (`crates/relay-server` + `apps/web-pwa`)
+
+El binario `recetario-relay-server` puede servir tanto la API ciega post-cuántica (`/v1/qr/*`, `/v1/sync/*`, `/v1/share/*`, `/v1/mailbox/*`) como el bundle estático de `apps/web-pwa/dist` (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`, `/app`) con cabeceras `CSP`, `COOP/COEP`, `CORP` y `HSTS`:
 
 ```bash
-# Por defecto escucha en 0.0.0.0:8787 con almacenamiento en memoria o en disco (RELAY_STORAGE_DIR)
-RELAY_STORAGE_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run -p recetario-relay-server
+# Ejecución directa local sirviendo estáticos compilados y datos ciegos en disco
+pnpm --filter @recetario/web-pwa build
+RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run -p recetario-relay-server
+
+# O despliegue contenedorizado endurecido (read-only rootfs, usuario no-root)
+docker compose up --build -d
 ```
 
 ---
@@ -133,7 +141,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
 - [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV / S3, `wasm-web` y `relay-server` ciego en Axum.
 - [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
-- [ ] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
+- [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
 - [ ] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
 
 ---

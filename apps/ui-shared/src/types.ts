@@ -182,6 +182,15 @@ export interface DirectShareCreated {
   byte_length: number;
 }
 
+export interface LinkedBrowserView {
+  channel_id: string;
+  device_label: string;
+  relay_base_url: string;
+  paired_at_unix: number;
+  last_synced_seq: number;
+  revoked: boolean;
+}
+
 export interface RecetarioBackend {
   readonly runtimeKind: 'tauri' | 'wasm-pwa';
   listRecipes(): Promise<RecipeCardItem[]>;
@@ -222,4 +231,11 @@ export interface RecetarioBackend {
     inviteUrl: string,
     recipe: RecipeDocV1,
   ): Promise<{ box_id: string; sealed_bytes: number }>;
+  pairWebQrSession?(
+    relayBaseUrl: string,
+    qrUri: string,
+    deviceLabel: string,
+  ): Promise<LinkedBrowserView>;
+  listLinkedBrowsers?(): Promise<LinkedBrowserView[]>;
+  revokeLinkedBrowser?(channelId: string): Promise<LinkedBrowserView>;
 }

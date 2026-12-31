@@ -7,6 +7,7 @@ import type {
   CompiledBookDownload,
   DirectShareCreated,
   HybridSearchResponse,
+  LinkedBrowserView,
   NutritionPerServingView,
   PrintQuoteView,
   RecetarioBackend,
@@ -164,5 +165,25 @@ export class TauriIpcBackend implements RecetarioBackend {
       recipe,
     });
     return { box_id, sealed_bytes };
+  }
+
+  async pairWebQrSession(
+    relayBaseUrl: string,
+    qrUri: string,
+    deviceLabel: string,
+  ): Promise<LinkedBrowserView> {
+    return invoke<LinkedBrowserView>('cmd_pair_web_qr', {
+      relayBaseUrl,
+      qrUri,
+      deviceLabel,
+    });
+  }
+
+  async listLinkedBrowsers(): Promise<LinkedBrowserView[]> {
+    return invoke<LinkedBrowserView[]>('cmd_list_linked_browsers');
+  }
+
+  async revokeLinkedBrowser(channelId: string): Promise<LinkedBrowserView> {
+    return invoke<LinkedBrowserView>('cmd_revoke_linked_browser', { channelId });
   }
 }

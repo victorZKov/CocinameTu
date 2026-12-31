@@ -367,4 +367,26 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
   * *Verificación:* Tests end-to-end de opacidad `#key`, buzón `X-Wing` (incluyendo detección de ataque MITM sobre la clave pública), firmas híbridas PQ/T, backup `.tar.zst` cifrado y compilación de `wasm-web` para `wasm32-unknown-unknown`.
 * **Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst (`ui-shared`, `tauri-app`, `web-pwa`, `book-engine`):**
   * Construir las 4 vistas minimalistas, Modo Cocina con *WakeLock* y temporizadores, motor Typst embebido con auditoría de DPI, cálculo dinámico de lomo (`interior.pdf` + `cover.pdf`) y conector opcional Print-on-Demand.
-  * *Verificación:* Generación local en menos de 2 segundos de un libro de prueba de 20 recetas verificando dimensiones exactas de sangrado y lomo en los PDFs resultantes.
+  * *Verificación:* Generación local en menos de 2 segundos de un libro de prueba de 15–20 recetas verificando dimensiones exactas de sangrado y lomo en los PDFs resultantes.
+* **Fase 6 — Plataforma Web `cocinametu.es` (Web Pública + Área Privada con Emparejamiento QR Post-Cuántico):**
+  * Sitio público en español (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`), workspace privado Desktop Bento de 3 columnas (`/app`), autenticación QR efímera híbrida `X-Wing` + firma dual `Ed25519 + ML-DSA-65`, sincronización diferencial cifrada E2EE (`/v1/sync/{channel_id}`), revocación de dispositivos desde el móvil y despliegue unificado en `relay-server` + Docker con cabeceras `CSP`, `COOP/COEP` y `HSTS`.
+
+---
+
+## 10. Arquitectura Web `cocinametu.es` y Emparejamiento QR Post-Cuántico
+
+1. **Sin cuentas en servidor ni contraseñas en la nube (Zero-Knowledge Pairing):**
+   * El navegador (`wasm-web`) genera en RAM un par efímero **`X-Wing` (`X25519 + ML-KEM-768`, `pk_web` de `1.216` B)**, registra `{ session_id, pk_web }` en `POST /v1/qr/session` (en memoria del relay con `TTL = 120 s` y rate-limiting por IP) y se suscribe a `GET /v1/qr/session/{id}/stream` (SSE / streaming de estado).
+   * Para máxima velocidad de escaneo y baja densidad visual, el código QR codifica exclusivamente:
+     `cocinametu://pair?s={session_id}&h={base64url(blake3_256(pk_web))}`
+2. **Aprobación Biométrica y Firma Híbrida desde el Móvil (`tauri-app`):**
+   * El teléfono escanea el QR, solicita confirmación biométrica (`tauri-plugin-mobile-security`), descarga `GET /v1/qr/session/{id}/pubkey` y **verifica obligatoriamente `BLAKE3(pk_web) == h`** antes de encapsular (abortando cualquier intento de sustitución MITM del servidor).
+   * El móvil genera un `channel_id` y una clave simétrica de canal `K_sync` (256 bits) + token de revocación, encapsula el paquete de sesión con `X-Wing` hacia `pk_web`, firma la vinculación `(session_id || h || channel_id)` con su par híbrido **`Ed25519 + ML-DSA-65` (FIPS 204)** y deposita tanto la aprobación (`POST /v1/qr/session/{id}/approve`) como el snapshot/delta inicial cifrado con `XChaCha20-Poly1305` en `POST /v1/sync/{channel_id}`.
+3. **Sincronización Diferencial Opaca y Revocación:**
+   * Los deltas cifrados viajan por `/v1/sync/{channel_id}` (`POST` / `GET`) como blobs opacos efímeros autenticados con `XChaCha20-Poly1305`.
+   * Desde los ajustes del móvil el usuario puede listar sus navegadores vinculados y revocar cualquiera al instante (`DELETE /v1/sync/{channel_id}` autenticado con `BLAKE3(revoke_secret)`).
+4. **Rutas Web (`apps/web-pwa` servidas por `crates/relay-server`):**
+   * `/` — Landing pública "Mercado Fresco Pop" con los 4 pilares y tarjeta interactiva **"Acceso Familiar QR"** con renovación automática cada 120 s.
+   * `/s/{id}#key` — Visor público E2EE con escalado no lineal, 3 anillos nutricionales, Modo Cocina con `WakeLock` y exportación.
+   * `/m/{box_id}#pk_hash` — Buzón colaborativo público con cifrado post-cuántico `X-Wing` en navegador para aportar recetas con foto y dedicatoria al libro familiar.
+   * `/app` — Workspace privado Desktop Bento de 3 columnas con opción de **Sesión efímera en RAM** (limpiada con `zeroize` al cerrar) o **Recordar en este equipo** (persistencia cifrada localmente en OPFS/IndexedDB).

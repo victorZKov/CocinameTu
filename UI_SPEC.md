@@ -146,3 +146,17 @@ Al entrar en esta vista se activa automáticamente el plugin `WakeLock` (pantall
 2. **Accesibilidad:** Todos los botones con solo icono tienen `aria-label`; contraste de texto principal `>= 7:1`; soporte de navegación por teclado en escritorio/web.
 3. **Rendimiento:** Transiciones suaves a 60 fps usando únicamente propiedades componibles por GPU (`transform`, `opacity`), sin librerías pesadas de animación.
 4. **Verificación automática:** `pnpm --filter @recetario/ui-shared check` (`svelte-check` + `tsc --noEmit`) sin errores ni warnings antes de cerrar la Fase 5.
+
+---
+
+## 6. Layouts Responsivos Desktop Bento para `cocinametu.es` (Fase 6)
+
+1. **Web Pública (`/` · `/s/{id}#key` · `/m/{box_id}#pk_hash`):**
+   * **Landing `/`:** Cabecera editorial sobre `--bg-canvas` (`#FAF8F5`), tarjeta Hero dividida en 2 columnas (`1.2fr 0.8fr` en escritorio): propuesta de valor familiar + enlaces Open Source/descarga a la izquierda y tarjeta interactiva **"Acceso Familiar QR"** (SVG QR compacto `cocinametu://pair?s=...&h=...` + barra de cuenta atrás de 120 s con renovación automática) a la derecha; debajo, rejilla Bento 2×2 de los **4 pilares** (*Escaneo IA 100 % Local*, *Seguridad Post-Cuántica X-Wing*, *Libro Impreso con Typst*, *Copias Soberanas .tar.zst*).
+   * **Visor `/s/{id}#key`:** Ficha editorial directa descifrada en cliente con `ServingsStepper`, `NutritionRingsCard`, botón de Modo Cocina con `WakeLock` y botón de exportación local.
+   * **Buzón `/m/{box_id}#pk_hash`:** Formulario festivo Bento para que cualquier familiar aporte su receta, foto y dedicatoria al libro verificando `#pk_hash` y sellando con `X-Wing` en su navegador.
+2. **Área Privada `cocinametu.es/app` (Workspace Panorámico de 3 Columnas en Escritorio `>= 1100px`):**
+   * **Columna 1 (`236px`):** Barra lateral familiar con estado del canal E2EE vinculado, modo de persistencia (*Sesión efímera en RAM `zeroize`* vs *Recordar cifrado en OPFS/IndexedDB*) y botón explícito **"Cerrar sesión y borrar datos locales"**.
+   * **Columna 2 (`minmax(0, 1.35fr)`):** Panel maestro-detalle del recetario (búsqueda local en `wasm-web`, lista Bento, ficha con anillos de macros y lanzamiento de Modo Manos Sucias a pantalla completa).
+   * **Columna 3 (`minmax(320px, 0.9fr)`):** Panel lateral vivo con Estudio del Libro, Buzón Familiar Colaborativo y estado de sincronización diferencial cifrada (`/v1/sync/{channel_id}`).
+   * En tablet y móvil (`< 1100px`), el layout colapsa limpiamente a navegación por pestañas Bento manteniendo áreas táctiles `>= 48x48px`.

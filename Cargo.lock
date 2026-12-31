@@ -4171,6 +4171,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edecfcd5d755a5e5d98e24cf43113e7cdaec5a070edd0f6b250c03a573da30fa"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4453,6 +4459,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.4",
  "ml-dsa",
+ "qrcodegen",
  "recetario-domain",
  "ruzstd",
  "serde",
@@ -4547,6 +4554,7 @@ name = "recetario-relay-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures-util",
  "recetario-crypto",
  "recetario-db",
  "recetario-domain",
@@ -4582,6 +4590,7 @@ dependencies = [
 name = "recetario-tauri-app"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "recetario-book-engine",
  "recetario-crypto",
@@ -4593,6 +4602,7 @@ dependencies = [
  "recetario-nutrition",
  "recetario-relay-server",
  "recetario-sync-backup",
+ "reqwest 0.12.28",
  "seed-builder",
  "serde",
  "serde_json",
@@ -4601,6 +4611,9 @@ dependencies = [
  "tauri-plugin-local-ocr",
  "tauri-plugin-mobile-security",
  "thiserror 2.0.28",
+ "tokio",
+ "wasm-web",
+ "zeroize",
 ]
 
 [[package]]

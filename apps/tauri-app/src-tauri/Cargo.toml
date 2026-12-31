@@ -27,6 +27,7 @@ recetario-local-embed.workspace = true
 recetario-nutrition.workspace = true
 recetario-relay-server.workspace = true
 recetario-sync-backup.workspace = true
+reqwest.workspace = true
 seed-builder.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,3 +36,9 @@ tauri-plugin-local-ai.workspace = true
 tauri-plugin-local-ocr.workspace = true
 tauri-plugin-mobile-security.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+wasm-web.workspace = true

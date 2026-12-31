@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod qr_pairing;
 pub mod zstd_codec;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -29,6 +30,12 @@ use x_wing::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+pub use qr_pairing::{
+    approve_qr_session_from_mobile, build_qr_pairing_uri, encode_qr_svg_geometry, open_sync_delta,
+    parse_qr_pairing_uri, render_qr_code_svg, seal_sync_delta, verify_revoke_secret,
+    MobileQrApprovalBundle, ParsedQrPairingUri, QrSvgGeometry, QrWebEphemeralSession,
+    SyncChannelKey, SyncDeltaPayloadV1, VerifiedWebSyncChannel, QR_PAIRING_URI_PREFIX,
+};
 pub use zstd_codec::{
     compress_zstd, decompress_zstd_bounded, encode_rfc8878_raw_frame, MAX_DECOMPRESSED_SHARE_BYTES,
 };
@@ -76,6 +83,12 @@ pub enum CryptoError {
 
     #[error("¡ALERTA MITM! el hash BLAKE3 de la clave pública del buzón no coincide con el #fragment del enlace")]
     MailboxPublicKeyMitmDetected,
+
+    #[error("¡ALERTA MITM EN QR! el hash BLAKE3 de pk_web devuelto por el relay no coincide con el QR escaneado")]
+    QrPublicKeyMitmDetected,
+
+    #[error("URI de emparejamiento QR inválida: {0}")]
+    InvalidQrPairingUri(String),
 
     #[error("clave pública o ciphertext post-cuántico X-Wing inválido")]
     InvalidXWingMaterial,

@@ -46,6 +46,9 @@ fn main() {
             recetario_tauri_app_lib::commands::cmd_import_direct_share,
             recetario_tauri_app_lib::commands::cmd_create_mailbox,
             recetario_tauri_app_lib::commands::cmd_submit_to_mailbox,
+            recetario_tauri_app_lib::commands::cmd_pair_web_qr,
+            recetario_tauri_app_lib::commands::cmd_list_linked_browsers,
+            recetario_tauri_app_lib::commands::cmd_revoke_linked_browser,
         ])
         .run(tauri::generate_context!());
 }

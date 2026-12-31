@@ -1,0 +1,480 @@
+use chacha20poly1305::aead::{Aead, KeyInit as AeadKeyInit, Payload};
+use chacha20poly1305::{Key as AeadKey, XChaCha20Poly1305, XNonce};
+use qrcodegen::{QrCode, QrCodeEcc};
+use serde::{Deserialize, Serialize};
+use x_wing::EncapsulationKey as XWingEncapsulationKey;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::{
+    blake3_256, compress_zstd, decode_base64url, decompress_zstd_bounded, encode_base64url,
+    fill_random_bytes, CryptoError, HybridSignature, HybridSigningKeypair, HybridVerifyingKey,
+    MailboxKeypair, SharedRecipeBundle, BLAKE3_HASH_BYTES, MAX_DECOMPRESSED_SHARE_BYTES,
+    SYMMETRIC_KEY_BYTES, XCHACHA20_NONCE_BYTES, XWING_PUBLIC_KEY_BYTES,
+};
+
+/// Esquema compacto de baja densidad visual para emparejamiento QR instantáneo (`SPEC.md` §10).
+pub const QR_PAIRING_URI_PREFIX: &str = "cocinametu://pair";
+const QR_TRANSCRIPT_DOMAIN: &[u8] = b"cocinametu-qr-pair-v1|";
+const SYNC_INNER_MAGIC: &[u8; 8] = b"CMTSYN01";
+
+/// Clave simétrica de canal E2EE `K_sync` de 256 bits (limpiada con `zeroize` al destruirse).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SyncChannelKey([u8; SYMMETRIC_KEY_BYTES]);
+
+impl SyncChannelKey {
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut raw = [0_u8; SYMMETRIC_KEY_BYTES];
+        fill_random_bytes(&mut raw)?;
+        Ok(Self(raw))
+    }
+
+    pub const fn from_bytes(bytes: [u8; SYMMETRIC_KEY_BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn from_base64url(s: &str) -> Result<Self, CryptoError> {
+        let mut vec = decode_base64url(s)?;
+        if vec.len() != SYMMETRIC_KEY_BYTES {
+            let actual = vec.len();
+            vec.zeroize();
+            return Err(CryptoError::InvalidLength {
+                item: "sync_channel_key".to_string(),
+                expected: SYMMETRIC_KEY_BYTES,
+                actual,
+            });
+        }
+        let mut out = [0_u8; SYMMETRIC_KEY_BYTES];
+        out.copy_from_slice(&vec);
+        vec.zeroize();
+        Ok(Self(out))
+    }
+
+    pub fn to_base64url(&self) -> String {
+        encode_base64url(&self.0)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; SYMMETRIC_KEY_BYTES] {
+        &self.0
+    }
+}
+
+/// URI de emparejamiento QR parseada y validada antes de contactar con el relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedQrPairingUri {
+    pub session_id: String,
+    pub pk_hash_b64: String,
+    pub expected_pk_hash: [u8; BLAKE3_HASH_BYTES],
+}
+
+/// Construye el payload QR compacto `cocinametu://pair?s={session_id}&h={base64url(blake3_256(pk_web))}`.
+pub fn build_qr_pairing_uri(session_id: &str, pk_web_hash_b64: &str) -> String {
+    format!("{QR_PAIRING_URI_PREFIX}?s={session_id}&h={pk_web_hash_b64}")
+}
+
+/// Parsea y valida estrictamente un código QR `cocinametu://pair?s=...&h=...`.
+pub fn parse_qr_pairing_uri(uri: &str) -> Result<ParsedQrPairingUri, CryptoError> {
+    let trimmed = uri.trim();
+    let Some(rest) = trimmed.strip_prefix(QR_PAIRING_URI_PREFIX) else {
+        return Err(CryptoError::InvalidQrPairingUri(
+            "esquema desconocido; se esperaba cocinametu://pair".to_string(),
+        ));
+    };
+    let query = rest.strip_prefix('?').ok_or_else(|| {
+        CryptoError::InvalidQrPairingUri("faltan parámetros ?s=...&h=...".to_string())
+    })?;
+
+    let mut session_id: Option<String> = None;
+    let mut pk_hash_b64: Option<String> = None;
+
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "s" if !v.is_empty() => session_id = Some(v.to_string()),
+                "h" if !v.is_empty() => pk_hash_b64 = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let sid = session_id.ok_or_else(|| {
+        CryptoError::InvalidQrPairingUri("parámetro 's' (session_id) ausente".to_string())
+    })?;
+    if !(3..=64).contains(&sid.len())
+        || !sid
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CryptoError::InvalidQrPairingUri(
+            "session_id contiene caracteres no permitidos".to_string(),
+        ));
+    }
+
+    let hash_str = pk_hash_b64.ok_or_else(|| {
+        CryptoError::InvalidQrPairingUri("parámetro 'h' (BLAKE3 hash) ausente".to_string())
+    })?;
+    let raw_hash = decode_base64url(&hash_str)?;
+    if raw_hash.len() != BLAKE3_HASH_BYTES {
+        return Err(CryptoError::InvalidLength {
+            item: "qr_pk_web_hash".to_string(),
+            expected: BLAKE3_HASH_BYTES,
+            actual: raw_hash.len(),
+        });
+    }
+    let mut expected_pk_hash = [0_u8; BLAKE3_HASH_BYTES];
+    expected_pk_hash.copy_from_slice(&raw_hash);
+
+    Ok(ParsedQrPairingUri {
+        session_id: sid,
+        pk_hash_b64: hash_str,
+        expected_pk_hash,
+    })
+}
+
+/// Datos geométricos puros de un código QR (`view_box_size` y comandos SVG `<path d="...">`) para renderizar sin `innerHTML`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrSvgGeometry {
+    pub view_box_size: i32,
+    pub path_d: String,
+}
+
+/// Calcula los módulos exactos de un código QR ISO/IEC 18004 en Rust puro.
+pub fn encode_qr_svg_geometry(
+    payload: &str,
+    border_modules: i32,
+) -> Result<QrSvgGeometry, CryptoError> {
+    let border = border_modules.clamp(1, 8);
+    let qr = QrCode::encode_text(payload, QrCodeEcc::Medium)
+        .map_err(|e| CryptoError::InvalidQrPairingUri(format!("error codificando QR: {e:?}")))?;
+    let size = qr.size();
+    let total = size + border * 2;
+
+    let mut path_data = String::with_capacity((size as usize) * (size as usize) * 8);
+    for y in 0..size {
+        for x in 0..size {
+            if qr.get_module(x, y) {
+                let px = x + border;
+                let py = y + border;
+                path_data.push_str(&format!("M{px},{py}h1v1h-1z "));
+            }
+        }
+    }
+
+    Ok(QrSvgGeometry {
+        view_box_size: total,
+        path_d: path_data.trim_end().to_string(),
+    })
+}
+
+/// Renderiza en Rust puro un código QR ISO/IEC 18004 en SVG vectorial nítido (cero dependencias JS/CDN).
+pub fn render_qr_code_svg(payload: &str, border_modules: i32) -> Result<String, CryptoError> {
+    let geom = encode_qr_svg_geometry(payload, border_modules)?;
+    Ok(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {0} {0}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"Código QR de vinculación familiar post-cuántica\"><rect width=\"100%\" height=\"100%\" fill=\"#FFFFFF\" rx=\"2\"/><path d=\"{1}\" fill=\"#1E1916\"/></svg>",
+        geom.view_box_size, geom.path_d
+    ))
+}
+
+#[derive(Serialize, Deserialize)]
+struct QrHandshakeInner {
+    channel_id: String,
+    sync_key_b64: String,
+    device_label: String,
+    mobile_verifying_key: HybridVerifyingKey,
+    pairing_signature: HybridSignature,
+}
+
+fn pairing_transcript_bytes(session_id: &str, pk_hash_b64: &str, channel_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        QR_TRANSCRIPT_DOMAIN.len() + session_id.len() + pk_hash_b64.len() + channel_id.len() + 2,
+    );
+    out.extend_from_slice(QR_TRANSCRIPT_DOMAIN);
+    out.extend_from_slice(session_id.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(pk_hash_b64.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(channel_id.as_bytes());
+    out
+}
+
+/// Sesión efímera generada en RAM por el navegador (`wasm-web`) con par híbrido `X-Wing` (`1.216` B pubkey).
+/// Al destruirse o cerrarse la sesión, `MailboxKeypair` limpia su semilla secreta con `zeroize`.
+pub struct QrWebEphemeralSession {
+    session_id: String,
+    xwing_kp: MailboxKeypair,
+    pk_hash_b64: String,
+}
+
+/// Canal E2EE establecido en el navegador tras verificar la firma híbrida `Ed25519 + ML-DSA-65` del móvil.
+pub struct VerifiedWebSyncChannel {
+    pub channel_id: String,
+    pub sync_key: SyncChannelKey,
+    pub device_label: String,
+    pub mobile_verifying_key: HybridVerifyingKey,
+}
+
+impl QrWebEphemeralSession {
+    pub fn generate(session_id: String) -> Result<Self, CryptoError> {
+        let xwing_kp = MailboxKeypair::generate()?;
+        let pk_hash_b64 = xwing_kp.public_key_fingerprint_b64();
+        Ok(Self {
+            session_id,
+            xwing_kp,
+            pk_hash_b64,
+        })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn public_key_bytes(&self) -> &[u8] {
+        self.xwing_kp.public_key_bytes()
+    }
+
+    pub fn public_key_b64(&self) -> String {
+        encode_base64url(self.xwing_kp.public_key_bytes())
+    }
+
+    pub fn public_key_hash_b64(&self) -> &str {
+        &self.pk_hash_b64
+    }
+
+    pub fn qr_uri(&self) -> String {
+        build_qr_pairing_uri(&self.session_id, &self.pk_hash_b64)
+    }
+
+    /// Decapsula el sobre `X-Wing` enviado por el móvil y verifica obligatoriamente la firma híbrida
+    /// `Ed25519 + ML-DSA-65` sobre `(session_id || pk_web_hash || channel_id)`.
+    pub fn complete_handshake(
+        &self,
+        sealed_handshake: &[u8],
+    ) -> Result<VerifiedWebSyncChannel, CryptoError> {
+        let mut plain = self
+            .xwing_kp
+            .open_item(&self.session_id, sealed_handshake)?;
+        let parsed_res: Result<QrHandshakeInner, _> = serde_json::from_slice(&plain);
+        plain.zeroize();
+
+        let mut inner = parsed_res.map_err(|e| CryptoError::Serialization(e.to_string()))?;
+        let transcript =
+            pairing_transcript_bytes(&self.session_id, &self.pk_hash_b64, &inner.channel_id);
+        inner
+            .mobile_verifying_key
+            .verify(&transcript, &inner.pairing_signature)?;
+
+        let sync_key = SyncChannelKey::from_base64url(&inner.sync_key_b64)?;
+        inner.sync_key_b64.zeroize();
+
+        Ok(VerifiedWebSyncChannel {
+            channel_id: inner.channel_id,
+            sync_key,
+            device_label: inner.device_label,
+            mobile_verifying_key: inner.mobile_verifying_key,
+        })
+    }
+}
+
+/// Resultado generado en la app móvil (`tauri-app`) tras verificar biometría y `BLAKE3(pk_web) == h`.
+pub struct MobileQrApprovalBundle {
+    pub channel_id: String,
+    pub sync_key: SyncChannelKey,
+    pub revoke_secret_b64: zeroize::Zeroizing<String>,
+    pub revoke_token_hash_b64: String,
+    pub sealed_handshake: Vec<u8>,
+}
+
+/// Verifica en tiempo constante `BLAKE3(fetched_pk_web) == h`, genera `K_sync` (256 bits) y secreto de revocación,
+/// firma el emparejamiento con `Ed25519 + ML-DSA-65` y encapsula hacia `pk_web` usando `X-Wing`.
+pub fn approve_qr_session_from_mobile(
+    parsed_qr: &ParsedQrPairingUri,
+    fetched_pk_web: &[u8],
+    mobile_signing_kp: &HybridSigningKeypair,
+    channel_id: &str,
+    device_label: &str,
+) -> Result<MobileQrApprovalBundle, CryptoError> {
+    if fetched_pk_web.len() != XWING_PUBLIC_KEY_BYTES {
+        return Err(CryptoError::InvalidLength {
+            item: "qr_xwing_pk_web".to_string(),
+            expected: XWING_PUBLIC_KEY_BYTES,
+            actual: fetched_pk_web.len(),
+        });
+    }
+
+    // Verificación anti-MITM en tiempo constante antes de encapsular
+    let actual_hash = blake3::hash(fetched_pk_web);
+    if actual_hash != blake3::Hash::from_bytes(parsed_qr.expected_pk_hash) {
+        return Err(CryptoError::QrPublicKeyMitmDetected);
+    }
+
+    // Comprobar además que los bytes forman una clave de encapsulación X-Wing válida
+    let _ = XWingEncapsulationKey::try_from(fetched_pk_web)
+        .map_err(|_| CryptoError::InvalidXWingMaterial)?;
+
+    let sync_key = SyncChannelKey::generate()?;
+    let mut revoke_raw = [0_u8; 32];
+    fill_random_bytes(&mut revoke_raw)?;
+    let revoke_token_hash_b64 = encode_base64url(&blake3_256(&revoke_raw));
+    let revoke_secret_b64 = zeroize::Zeroizing::new(encode_base64url(&revoke_raw));
+    revoke_raw.zeroize();
+
+    let transcript =
+        pairing_transcript_bytes(&parsed_qr.session_id, &parsed_qr.pk_hash_b64, channel_id);
+    let pairing_signature = mobile_signing_kp.sign(&transcript);
+    let mobile_verifying_key = mobile_signing_kp.verifying_key();
+
+    let mut inner = QrHandshakeInner {
+        channel_id: channel_id.to_string(),
+        sync_key_b64: sync_key.to_base64url(),
+        device_label: device_label.to_string(),
+        mobile_verifying_key,
+        pairing_signature,
+    };
+    let mut inner_bytes =
+        serde_json::to_vec(&inner).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    inner.sync_key_b64.zeroize();
+
+    let sealed_handshake = crate::verify_and_seal_for_mailbox(
+        fetched_pk_web,
+        &parsed_qr.pk_hash_b64,
+        &parsed_qr.session_id,
+        &inner_bytes,
+    )?;
+    inner_bytes.zeroize();
+
+    Ok(MobileQrApprovalBundle {
+        channel_id: channel_id.to_string(),
+        sync_key,
+        revoke_secret_b64,
+        revoke_token_hash_b64,
+        sealed_handshake,
+    })
+}
+
+/// Verifica en tiempo constante un `X-Revoke-Secret` recibido contra el `revoke_token_hash_b64` registrado.
+pub fn verify_revoke_secret(revoke_secret_b64: &str, expected_hash_b64: &str) -> bool {
+    let Ok(mut raw_secret) = decode_base64url(revoke_secret_b64) else {
+        return false;
+    };
+    let Ok(expected_raw) = decode_base64url(expected_hash_b64) else {
+        raw_secret.zeroize();
+        return false;
+    };
+    if expected_raw.len() != BLAKE3_HASH_BYTES {
+        raw_secret.zeroize();
+        return false;
+    }
+    let mut exp_arr = [0_u8; BLAKE3_HASH_BYTES];
+    exp_arr.copy_from_slice(&expected_raw);
+    let actual = blake3::hash(&raw_secret);
+    raw_secret.zeroize();
+    actual == blake3::Hash::from_bytes(exp_arr)
+}
+
+/// Snapshot o delta diferencial de recetas sincronizado entre móvil y navegador vinculado (`SPEC.md` §10).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncDeltaPayloadV1 {
+    pub sequence: u64,
+    pub exported_at_unix: i64,
+    pub upserted_recipes: Vec<SharedRecipeBundle>,
+    pub deleted_recipe_ids: Vec<String>,
+}
+
+/// Comprime (`zstd`), añade huella `BLAKE3` y cifra un delta diferencial con `K_sync` (`XChaCha20-Poly1305`),
+/// produciendo un blob opaco `nonce_24 || ciphertext || tag_16` ilegible para el relay.
+pub fn seal_sync_delta(
+    channel_id: &str,
+    key: &SyncChannelKey,
+    delta: &SyncDeltaPayloadV1,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut plain =
+        serde_json::to_vec(delta).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    let digest = blake3_256(&plain);
+    let compressed = compress_zstd(&plain)?;
+    plain.zeroize();
+
+    let mut inner =
+        Vec::with_capacity(SYNC_INNER_MAGIC.len() + BLAKE3_HASH_BYTES + compressed.len());
+    inner.extend_from_slice(SYNC_INNER_MAGIC);
+    inner.extend_from_slice(&digest);
+    inner.extend_from_slice(&compressed);
+
+    let mut nonce = [0_u8; XCHACHA20_NONCE_BYTES];
+    fill_random_bytes(&mut nonce)?;
+    let aad = format!("cocinametu-sync-v1:{channel_id}");
+
+    let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(key.as_bytes()));
+    let ct = cipher
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &inner,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| CryptoError::AeadAuthenticationFailed)?;
+    inner.zeroize();
+
+    let mut out = Vec::with_capacity(XCHACHA20_NONCE_BYTES + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Descifra y valida un delta diferencial `SyncDeltaPayloadV1` recibido desde `/v1/sync/{channel_id}`.
+pub fn open_sync_delta(
+    channel_id: &str,
+    key: &SyncChannelKey,
+    opaque_blob: &[u8],
+) -> Result<SyncDeltaPayloadV1, CryptoError> {
+    let min_len = XCHACHA20_NONCE_BYTES + 16 + SYNC_INNER_MAGIC.len() + BLAKE3_HASH_BYTES;
+    if opaque_blob.len() < min_len {
+        return Err(CryptoError::InvalidLength {
+            item: "opaque_sync_delta".to_string(),
+            expected: min_len,
+            actual: opaque_blob.len(),
+        });
+    }
+
+    let (nonce, ct) = opaque_blob.split_at(XCHACHA20_NONCE_BYTES);
+    let aad = format!("cocinametu-sync-v1:{channel_id}");
+    let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(key.as_bytes()));
+    let mut inner = cipher
+        .decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| CryptoError::AeadAuthenticationFailed)?;
+
+    if inner.get(..8) != Some(SYNC_INNER_MAGIC.as_slice()) {
+        inner.zeroize();
+        return Err(CryptoError::AeadAuthenticationFailed);
+    }
+
+    let mut exp_hash = [0_u8; BLAKE3_HASH_BYTES];
+    exp_hash.copy_from_slice(&inner[8..40]);
+    let compressed = &inner[40..];
+
+    let mut plain = decompress_zstd_bounded(compressed, MAX_DECOMPRESSED_SHARE_BYTES)?;
+    inner.zeroize();
+
+    if blake3::hash(&plain) != blake3::Hash::from_bytes(exp_hash) {
+        plain.zeroize();
+        return Err(CryptoError::IntegrityHashMismatch);
+    }
+
+    let delta: SyncDeltaPayloadV1 =
+        serde_json::from_slice(&plain).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    plain.zeroize();
+
+    for entry in &delta.upserted_recipes {
+        entry
+            .recipe
+            .validate()
+            .map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    }
+
+    Ok(delta)
+}

@@ -1,27 +1,33 @@
 <script lang="ts">
   import BackupStatusCard from '../components/BackupStatusCard.svelte';
-  import type { BackupStatusView, RecipeCardItem } from '../types.js';
+  import type { BackupStatusView, LinkedBrowserView, RecipeCardItem } from '../types.js';
 
   interface Props {
     status: BackupStatusView | null;
     recipes: RecipeCardItem[];
+    linkedBrowsers?: LinkedBrowserView[];
     exportingBackup: boolean;
     mailboxInviteLink: string | null;
     onExportBackup: (passphrase: string | null) => void;
     onCreateMailbox: (boxId: string) => void;
     onSubmitToMailbox: (inviteUrl: string, recipeId: string) => void;
     onImportShareFragment: (blobHexOrBase64: string, fragmentKey: string) => void;
+    onPairWebQr?: (relayUrl: string, qrUri: string, deviceLabel: string) => void;
+    onRevokeLinkedBrowser?: (channelId: string) => void;
   }
 
   let {
     status,
     recipes,
+    linkedBrowsers = [],
     exportingBackup,
     mailboxInviteLink,
     onExportBackup,
     onCreateMailbox,
     onSubmitToMailbox,
     onImportShareFragment,
+    onPairWebQr,
+    onRevokeLinkedBrowser,
   }: Props = $props();
 
   let boxIdInput = $state('libro-navidad-familia');
@@ -30,6 +36,9 @@
   let webdavUrl = $state('https://nextcloud.familia.local/remote.php/dav/files/familia');
   let shareFragmentKey = $state('');
   let shareBlobBase64 = $state('');
+  let relayPairUrl = $state('https://cocinametu.es');
+  let qrPairUriInput = $state('');
+  let browserLabelInput = $state('Portátil Familiar · cocinametu.es');
 
   $effect(() => {
     if (!selectedRecipeId && recipes[0]) {
@@ -66,6 +75,79 @@
     exporting={exportingBackup}
     onExportNow={onExportBackup}
   />
+
+  {#if onPairWebQr}
+    <section class="bento-card qr-pair-card" aria-labelledby="pair-web-heading">
+      <div class="pair-head">
+        <div>
+          <span class="badge-pill badge-tangerine">FaceID / Huella · X-Wing + ML-DSA-65</span>
+          <h2 id="pair-web-heading">Vincular Web (`cocinametu.es`)</h2>
+          <p class="small">
+            Escanea o pega el código `cocinametu://pair?s=...&amp;h=...` mostrado en el ordenador para abrir el área privada con cifrado extremo a extremo.
+          </p>
+        </div>
+      </div>
+
+      <div class="pair-grid">
+        <div class="field-group">
+          <label for="qr-uri-pair-input">Código QR escaneado (`cocinametu://pair`)</label>
+          <input
+            id="qr-uri-pair-input"
+            type="text"
+            bind:value={qrPairUriInput}
+            placeholder="cocinametu://pair?s=session_id&h=blake3_pk_web"
+          />
+        </div>
+        <div class="field-group">
+          <label for="qr-relay-url-input">Servidor Relay</label>
+          <input id="qr-relay-url-input" type="url" bind:value={relayPairUrl} />
+        </div>
+        <div class="field-group">
+          <label for="qr-device-label-input">Etiqueta del navegador</label>
+          <input id="qr-device-label-input" type="text" bind:value={browserLabelInput} />
+        </div>
+      </div>
+
+      <div>
+        <button
+          type="button"
+          class="btn-pill btn-primary-tangerine"
+          disabled={!qrPairUriInput.trim()}
+          onclick={() => {
+            onPairWebQr(relayPairUrl.trim(), qrPairUriInput.trim(), browserLabelInput.trim());
+            qrPairUriInput = '';
+          }}
+        >
+          Confirmar con Biometría y Vincular Web
+        </button>
+      </div>
+
+      {#if linkedBrowsers.length > 0}
+        <div class="linked-list">
+          <h3>Navegadores vinculados</h3>
+          {#each linkedBrowsers as b (b.channel_id)}
+            <div class="linked-row {b.revoked ? 'is-revoked' : ''}">
+              <div>
+                <strong>{b.device_label}</strong>
+                <span class="small">
+                  Canal `{b.channel_id}` · Seq #{b.last_synced_seq} · {b.revoked ? 'Revocado' : 'Activo E2EE'}
+                </span>
+              </div>
+              {#if !b.revoked && onRevokeLinkedBrowser}
+                <button
+                  type="button"
+                  class="btn-pill btn-primary-berry"
+                  onclick={() => onRevokeLinkedBrowser(b.channel_id)}
+                >
+                  Revocar acceso
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   <div class="bento-grid-2">
     <section class="bento-card mailbox-card" aria-labelledby="mailbox-heading">
@@ -202,10 +284,49 @@
   }
 
   .mailbox-card,
-  .nas-card {
+  .nas-card,
+  .qr-pair-card {
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
+  }
+
+  .pair-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 0.65rem;
+  }
+
+  .linked-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    border-block-start: 1px solid var(--border-subtle);
+    padding-block-start: 0.75rem;
+  }
+
+  .linked-list h3 {
+    font-size: 0.98rem;
+  }
+
+  .linked-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.65rem 0.85rem;
+    border-radius: var(--radius-md);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .linked-row span {
+    display: block;
+  }
+
+  .linked-row.is-revoked {
+    opacity: 0.55;
   }
 
   @media (max-width: 720px) {

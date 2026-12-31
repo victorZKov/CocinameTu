@@ -11,6 +11,7 @@
     BackupStatusView,
     BookChapterView,
     BookPreviewState,
+    LinkedBrowserView,
     NutritionPerServingView,
     PrintQuoteView,
     RecetarioBackend,
@@ -75,6 +76,7 @@
   let quotingPrint = $state(false);
 
   let backupStatus = $state<BackupStatusView | null>(null);
+  let linkedBrowsers = $state<LinkedBrowserView[]>([]);
   let exportingBackup = $state(false);
   let mailboxInviteLink = $state<string | null>(null);
   let toastMessage = $state<string | null>(null);
@@ -124,6 +126,9 @@
     recipes = list;
     visibleRecipes = list;
     backupStatus = await backend.getBackupStatus();
+    if (backend.listLinkedBrowsers) {
+      linkedBrowsers = await backend.listLinkedBrowsers();
+    }
     if (list.length > 0) {
       bookPreview = await backend.previewBookStudio({
         title: bookPreview.title,
@@ -370,6 +375,36 @@
       showToast(`Clave #key inválida o paquete corrupto: ${String(err)}`);
     }
   }
+
+  async function handlePairWebQr(
+    relayUrl: string,
+    qrUri: string,
+    deviceLabel: string,
+  ): Promise<void> {
+    if (!backend.pairWebQrSession) return;
+    try {
+      const linked = await backend.pairWebQrSession(relayUrl, qrUri, deviceLabel);
+      if (backend.listLinkedBrowsers) {
+        linkedBrowsers = await backend.listLinkedBrowsers();
+      }
+      showToast(`Navegador vinculado con X-Wing + ML-DSA-65: «${linked.device_label}»`);
+    } catch (err) {
+      showToast(`Error vinculando QR Web: ${String(err)}`);
+    }
+  }
+
+  async function handleRevokeLinkedBrowser(channelId: string): Promise<void> {
+    if (!backend.revokeLinkedBrowser) return;
+    try {
+      await backend.revokeLinkedBrowser(channelId);
+      if (backend.listLinkedBrowsers) {
+        linkedBrowsers = await backend.listLinkedBrowsers();
+      }
+      showToast(`Acceso web revocado inmediatamente (${channelId})`);
+    } catch (err) {
+      showToast(`No se pudo revocar el navegador: ${String(err)}`);
+    }
+  }
 </script>
 
 {#if cookingModeActive && selectedRecipe}
@@ -481,12 +516,19 @@
         <BackupPanel
           status={backupStatus}
           {recipes}
+          {linkedBrowsers}
           {exportingBackup}
           {mailboxInviteLink}
           onExportBackup={(pw) => void handleExportBackup(pw)}
           onCreateMailbox={(boxId) => void handleCreateMailbox(boxId)}
           onSubmitToMailbox={(inv, recId) => void handleSubmitToMailbox(inv, recId)}
           onImportShareFragment={(blob, key) => void handleImportShareFragment(blob, key)}
+          onPairWebQr={backend.pairWebQrSession
+            ? (relay, qr, label) => void handlePairWebQr(relay, qr, label)
+            : undefined}
+          onRevokeLinkedBrowser={backend.revokeLinkedBrowser
+            ? (chId) => void handleRevokeLinkedBrowser(chId)
+            : undefined}
         />
       {/if}
     </main>

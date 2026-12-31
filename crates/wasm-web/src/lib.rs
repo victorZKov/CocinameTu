@@ -4,11 +4,14 @@
 )]
 
 use std::str::FromStr;
+use std::sync::Mutex;
 
 use recetario_crypto::{
-    decode_base64url, encode_base64url, open_recipe_bundle, seal_recipe_bundle,
-    verify_and_seal_for_mailbox, CryptoError, HybridSignature, HybridVerifyingKey, MailboxKeypair,
-    SharedRecipeBundle,
+    blake3_256, decode_base64url, encode_base64url, encode_qr_svg_geometry, open_direct_share,
+    open_recipe_bundle, open_sync_delta, render_qr_code_svg, seal_direct_share_with_key,
+    seal_recipe_bundle, seal_sync_delta, verify_and_seal_for_mailbox, CryptoError, HybridSignature,
+    HybridVerifyingKey, MailboxKeypair, QrWebEphemeralSession, ShareSymmetricKey,
+    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_domain::{
     new_uuid_v7, normalize_search_text, CulinarySubstitution, DishCategory, DomainError,
@@ -407,6 +410,191 @@ pub fn compute_book_metrics_core(
 }
 
 // ============================================================================
+// FASE 6: SESIÓN QR POST-CUÁNTICA EN RAM + PERSISTENCIA CIFRADA OPFS/INDEXEDDB
+// ============================================================================
+
+struct ActiveWasmSyncState {
+    channel_id: String,
+    sync_key: SyncChannelKey,
+    device_label: String,
+}
+
+static PENDING_QR_SESSION: Mutex<Option<QrWebEphemeralSession>> = Mutex::new(None);
+static ACTIVE_SYNC_SESSION: Mutex<Option<ActiveWasmSyncState>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmQrSessionStarted {
+    pub session_id: String,
+    pub qr_uri: String,
+    pub qr_svg: String,
+    pub qr_view_box_size: i32,
+    pub qr_path_d: String,
+    pub xwing_pubkey_b64: String,
+    pub pk_hash_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmQrSessionPaired {
+    pub channel_id: String,
+    pub device_label: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedDeviceVault {
+    channel_id: String,
+    sync_key_b64: String,
+    device_label: String,
+    recipes_json: String,
+}
+
+/// Inicia en RAM del navegador una sesión QR efímera `X-Wing` (`1.216` B) y genera el SVG del QR compacto.
+pub fn begin_qr_web_session_core(session_id: &str) -> Result<String, WasmWebError> {
+    let eph = QrWebEphemeralSession::generate(session_id.to_string())?;
+    let qr_uri = eph.qr_uri();
+    let geom = encode_qr_svg_geometry(&qr_uri, 2)?;
+    let qr_svg = render_qr_code_svg(&qr_uri, 2)?;
+    let out = WasmQrSessionStarted {
+        session_id: eph.session_id().to_string(),
+        qr_uri,
+        qr_svg,
+        qr_view_box_size: geom.view_box_size,
+        qr_path_d: geom.path_d,
+        xwing_pubkey_b64: eph.public_key_b64(),
+        pk_hash_b64: eph.public_key_hash_b64().to_string(),
+    };
+    if let Ok(mut slot) = PENDING_QR_SESSION.lock() {
+        *slot = Some(eph);
+    }
+    Ok(serde_json::to_string(&out)?)
+}
+
+/// Completa el emparejamiento QR decapsulando `X-Wing` y verificando la firma híbrida `Ed25519 + ML-DSA-65`.
+pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, WasmWebError> {
+    let pending = PENDING_QR_SESSION
+        .lock()
+        .ok()
+        .and_then(|mut s| s.take())
+        .ok_or_else(|| {
+            WasmWebError::Crypto(CryptoError::InvalidQrPairingUri(
+                "no hay sesión QR efímera activa en RAM".to_string(),
+            ))
+        })?;
+
+    let verified = pending.complete_handshake(sealed_handshake)?;
+    let summary = WasmQrSessionPaired {
+        channel_id: verified.channel_id.clone(),
+        device_label: verified.device_label.clone(),
+    };
+    if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
+        *active = Some(ActiveWasmSyncState {
+            channel_id: verified.channel_id,
+            sync_key: verified.sync_key,
+            device_label: verified.device_label,
+        });
+    }
+    Ok(serde_json::to_string(&summary)?)
+}
+
+/// Cifra un delta diferencial con la clave `K_sync` activa en RAM de Wasm.
+pub fn seal_active_sync_delta_core(delta_json: &str) -> Result<Vec<u8>, WasmWebError> {
+    let delta: SyncDeltaPayloadV1 = serde_json::from_str(delta_json)?;
+    let guard = ACTIVE_SYNC_SESSION
+        .lock()
+        .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
+    let active = guard
+        .as_ref()
+        .ok_or(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))?;
+    Ok(seal_sync_delta(
+        &active.channel_id,
+        &active.sync_key,
+        &delta,
+    )?)
+}
+
+/// Descifra un delta diferencial opaco recibido desde `/v1/sync/{channel_id}` usando `K_sync` en RAM de Wasm.
+pub fn open_active_sync_delta_core(opaque_blob: &[u8]) -> Result<String, WasmWebError> {
+    let guard = ACTIVE_SYNC_SESSION
+        .lock()
+        .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
+    let active = guard
+        .as_ref()
+        .ok_or(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))?;
+    let delta = open_sync_delta(&active.channel_id, &active.sync_key, opaque_blob)?;
+    Ok(serde_json::to_string(&delta)?)
+}
+
+/// Cifra el estado local para persistencia opcional ("Recordar en este equipo") en OPFS / IndexedDB.
+pub fn seal_device_vault_core(
+    device_token: &str,
+    recipes_json: &str,
+) -> Result<Vec<u8>, WasmWebError> {
+    let guard = ACTIVE_SYNC_SESSION
+        .lock()
+        .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
+    let (channel_id, sync_key_b64, device_label) = match guard.as_ref() {
+        Some(a) => (
+            a.channel_id.clone(),
+            a.sync_key.to_base64url(),
+            a.device_label.clone(),
+        ),
+        None => (
+            "local-standalone".to_string(),
+            encode_base64url(&[0_u8; 32]),
+            "Sesión Local".to_string(),
+        ),
+    };
+    let vault = PersistedDeviceVault {
+        channel_id,
+        sync_key_b64,
+        device_label,
+        recipes_json: recipes_json.to_string(),
+    };
+    let key = ShareSymmetricKey::from_bytes(blake3_256(
+        format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
+    ));
+    let plain = serde_json::to_vec(&vault)?;
+    Ok(seal_direct_share_with_key(&plain, &key)?)
+}
+
+/// Descifra la bóveda local OPFS / IndexedDB al reabrir el navegador en modo "Recordar en este equipo".
+pub fn open_device_vault_core(
+    device_token: &str,
+    encrypted_vault: &[u8],
+) -> Result<String, WasmWebError> {
+    let key = ShareSymmetricKey::from_bytes(blake3_256(
+        format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
+    ));
+    let plain = open_direct_share(encrypted_vault, &key)?;
+    let vault: PersistedDeviceVault = serde_json::from_slice(&plain)?;
+    if vault.channel_id != "local-standalone" {
+        if let Ok(sync_key) = SyncChannelKey::from_base64url(&vault.sync_key_b64) {
+            if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
+                *active = Some(ActiveWasmSyncState {
+                    channel_id: vault.channel_id.clone(),
+                    sync_key,
+                    device_label: vault.device_label.clone(),
+                });
+            }
+        }
+    }
+    Ok(serde_json::to_string(&serde_json::json!({
+        "channel_id": vault.channel_id,
+        "device_label": vault.device_label,
+        "recipes_json": vault.recipes_json
+    }))?)
+}
+
+/// Destruye explícitamente cualquier clave efímera `X-Wing` y `K_sync` en RAM (`zeroize` inmediato).
+pub fn destroy_web_session_core() {
+    if let Ok(mut pending) = PENDING_QR_SESSION.lock() {
+        *pending = None;
+    }
+    if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
+        *active = None;
+    }
+}
+
+// ============================================================================
 // BINDINGS WASM-BINDGEN PARA EJECUCIÓN 100 % LOCAL EN EL NAVEGADOR (PWA)
 // ============================================================================
 
@@ -512,4 +700,49 @@ pub fn wasm_compute_book_metrics(
     binding_type: &str,
 ) -> Result<String, JsValue> {
     compute_book_metrics_core(recipe_count, paper_ppi, binding_type).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_render_qr_svg(payload: &str) -> Result<String, JsValue> {
+    render_qr_code_svg(payload, 2)
+        .map_err(WasmWebError::Crypto)
+        .map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_begin_qr_web_session(session_id: &str) -> Result<String, JsValue> {
+    begin_qr_web_session_core(session_id).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_complete_qr_web_session(sealed_handshake: &[u8]) -> Result<String, JsValue> {
+    complete_qr_web_session_core(sealed_handshake).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_seal_active_sync_delta(delta_json: &str) -> Result<Vec<u8>, JsValue> {
+    seal_active_sync_delta_core(delta_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_open_active_sync_delta(opaque_blob: &[u8]) -> Result<String, JsValue> {
+    open_active_sync_delta_core(opaque_blob).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_seal_device_vault(device_token: &str, recipes_json: &str) -> Result<Vec<u8>, JsValue> {
+    seal_device_vault_core(device_token, recipes_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_open_device_vault(
+    device_token: &str,
+    encrypted_vault: &[u8],
+) -> Result<String, JsValue> {
+    open_device_vault_core(device_token, encrypted_vault).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_destroy_web_session() {
+    destroy_web_session_core();
 }

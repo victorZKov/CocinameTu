@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use recetario_relay_server::{
     build_relay_router, BlindStorage, FilesystemBlindStorage, InMemoryBlindStorage, IpRateLimiter,
-    LocalEstimatorPrintProvider, RelayAppState, S3R2BlindStorage, MAX_ENCRYPTED_BLOB_BYTES,
+    LocalEstimatorPrintProvider, QrSyncHub, RelayAppState, S3R2BlindStorage,
+    MAX_ENCRYPTED_BLOB_BYTES,
 };
 use recetario_sync_backup::S3CompatibleConfig;
 
@@ -56,11 +57,15 @@ async fn main() -> ExitCode {
             Arc::new(InMemoryBlindStorage::new())
         };
 
+    let static_dir = env::var("RELAY_STATIC_DIR").ok().map(PathBuf::from);
+
     let state = RelayAppState {
         storage,
         print_provider: Arc::new(LocalEstimatorPrintProvider),
         rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
+        qr_hub: Arc::new(QrSyncHub::default()),
+        static_dir,
     };
 
     let app = build_relay_router(state);

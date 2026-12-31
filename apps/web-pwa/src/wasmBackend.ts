@@ -16,35 +16,59 @@ import type {
   SubstitutionGoal,
   VariantSuggestionItem,
 } from '@recetario/ui-shared';
+import {
+  getOrCreateDeviceWrapToken,
+  readEncryptedVaultBytes,
+  readSavedPersistenceMode,
+  savePersistenceMode,
+  type WebPersistenceMode,
+  wipeEncryptedDeviceStorage,
+  writeEncryptedVaultBytes,
+} from './deviceVault.js';
 import seedData from './generated/catalog_seed.json';
 import initWasm, {
   wasm_analyze_nutrition,
+  wasm_begin_qr_web_session,
   wasm_build_variant_recipe,
+  wasm_complete_qr_web_session,
   wasm_compute_book_metrics,
   wasm_decode_base64url,
+  wasm_destroy_web_session,
   wasm_generate_mailbox_invite,
+  wasm_open_active_sync_delta,
+  wasm_open_device_vault,
   wasm_open_shared_recipe,
   wasm_parse_ocr_recipe,
   wasm_scale_recipe_json,
   wasm_search_recipes_json,
+  wasm_seal_active_sync_delta,
+  wasm_seal_device_vault,
   wasm_seal_recipe_for_mailbox,
   wasm_seal_shared_recipe,
   wasm_suggest_variants,
   wasm_validate_recipe_json,
 } from './wasm-pkg/wasm_web.js';
 
-const STORAGE_KEY = 'cocinametu_pwa_recipes_v1';
 const CATALOG_JSON = JSON.stringify(seedData.foods);
 const SUBSTITUTIONS_JSON = JSON.stringify(seedData.substitutions);
 
 let wasmReadyPromise: Promise<void> | null = null;
 
-async function ensureWasmReady(): Promise<void> {
+export async function ensureWasmReady(): Promise<void> {
   if (!wasmReadyPromise) {
     const wasmAssetUrl = new URL('./wasm-pkg/wasm_web_bg.wasm', import.meta.url);
     wasmReadyPromise = initWasm({ module_or_path: wasmAssetUrl }).then(() => undefined);
   }
   return wasmReadyPromise;
+}
+
+export interface QrVisualSession {
+  sessionId: string;
+  qrUri: string;
+  viewBoxSize: number;
+  pathD: string;
+  ttlSeconds: number;
+  relayOnline: boolean;
 }
 
 interface RawNutritionReport {
@@ -87,49 +111,88 @@ export class WasmPwaBackend implements RecetarioBackend {
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private initialized = false;
 
+  private persistenceMode: WebPersistenceMode = readSavedPersistenceMode();
+  private linkedChannelId: string | null = null;
+  private linkedDeviceLabel: string | null = null;
+  private lastSyncedSeq = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => {
+        if (this.persistenceMode === 'ephemeral_ram') {
+          wasm_destroy_web_session();
+        }
+      });
+    }
+  }
+
+  getPersistenceMode(): WebPersistenceMode {
+    return this.persistenceMode;
+  }
+
+  getLinkedSessionInfo(): { channelId: string | null; deviceLabel: string | null; lastSeq: number } {
+    return {
+      channelId: this.linkedChannelId,
+      deviceLabel: this.linkedDeviceLabel,
+      lastSeq: this.lastSyncedSeq,
+    };
+  }
+
+  async setPersistenceMode(nextMode: WebPersistenceMode): Promise<void> {
+    await this.ensureSeeded();
+    this.persistenceMode = nextMode;
+    savePersistenceMode(nextMode);
+    if (nextMode === 'remember_encrypted') {
+      await this.persistIfConfigured();
+    } else {
+      await wipeEncryptedDeviceStorage();
+    }
+  }
+
   private async ensureSeeded(): Promise<void> {
     await ensureWasmReady();
     if (this.initialized) return;
     this.initialized = true;
 
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as RecipeCardItem[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          this.recipes = parsed;
-          return;
+    if (this.persistenceMode === 'remember_encrypted') {
+      const encrypted = await readEncryptedVaultBytes();
+      if (encrypted) {
+        try {
+          const token = getOrCreateDeviceWrapToken();
+          const restored = JSON.parse(wasm_open_device_vault(token, encrypted)) as {
+            channel_id: string;
+            device_label: string;
+            recipes_json: string;
+          };
+          const parsedRecipes = JSON.parse(restored.recipes_json) as RecipeCardItem[];
+          if (Array.isArray(parsedRecipes) && parsedRecipes.length > 0) {
+            this.recipes = parsedRecipes;
+            if (restored.channel_id !== 'local-standalone') {
+              this.linkedChannelId = restored.channel_id;
+              this.linkedDeviceLabel = restored.device_label;
+            }
+            return;
+          }
+        } catch {
+          // Si el token rotó o la bóveda fue revocada, regenerar semilla limpia
         }
       }
-    } catch {
-      // Continuar con semilla local si localStorage está bloqueado en modo privado
     }
 
     for (const rawText of STARTER_OCR_TEXTS) {
       const docJson = wasm_parse_ocr_recipe(rawText, CATALOG_JSON);
-      const doc = JSON.parse(docJson) as RecipeDocV1;
-      const summary = JSON.parse(wasm_validate_recipe_json(docJson)) as { slug: string };
-      const nutri = JSON.parse(
-        wasm_analyze_nutrition(docJson, CATALOG_JSON),
-      ) as RawNutritionReport;
-      this.recipes.push({
-        doc,
-        slug: summary.slug,
-        total_minutes: doc.prep_minutes + doc.cook_minutes,
-        dietary_flags: nutri.dietary_flags,
-        times_cooked: 1,
-        family_rating: 5,
-        cover_data_url: null,
-      });
+      this.recipes.push(this.buildCardFromValidatedJson(docJson));
     }
-    this.persistLocal();
   }
 
-  private persistLocal(): void {
+  private async persistIfConfigured(): Promise<void> {
+    if (this.persistenceMode !== 'remember_encrypted') return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.recipes));
+      const token = getOrCreateDeviceWrapToken();
+      const encrypted = wasm_seal_device_vault(token, JSON.stringify(this.recipes));
+      await writeEncryptedVaultBytes(encrypted);
     } catch {
-      // Ignorar si la cuota de almacenamiento está restringida
+      // Ignorar si OPFS/IndexedDB no están disponibles
     }
   }
 
@@ -143,9 +206,184 @@ export class WasmPwaBackend implements RecetarioBackend {
       total_minutes: doc.prep_minutes + doc.cook_minutes,
       dietary_flags: nutri.dietary_flags,
       times_cooked: 0,
-      family_rating: null,
+      family_rating: 5,
       cover_data_url: null,
     };
+  }
+
+  async startQrWebSession(
+    onPaired: (info: { channelId: string; deviceLabel: string }) => void,
+    onExpired?: () => void,
+  ): Promise<{ session: QrVisualSession; stopStream: () => void }> {
+    await ensureWasmReady();
+    const provisionalId = `qrs-${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+    const started = JSON.parse(wasm_begin_qr_web_session(provisionalId)) as {
+      session_id: string;
+      qr_uri: string;
+      qr_view_box_size: number;
+      qr_path_d: string;
+      xwing_pubkey_b64: string;
+    };
+
+    let relayOnline = false;
+    let ttlSeconds = 120;
+    let eventSource: EventSource | null = null;
+
+    try {
+      const resp = await fetch('/v1/qr/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          session_id: started.session_id,
+          xwing_pubkey_b64: started.xwing_pubkey_b64,
+        }),
+      });
+      if (resp.ok) {
+        const reg = (await resp.json()) as { session_id: string; ttl_seconds: number };
+        ttlSeconds = reg.ttl_seconds;
+        relayOnline = true;
+
+        eventSource = new EventSource(
+          `/v1/qr/session/${encodeURIComponent(started.session_id)}/stream`,
+        );
+        eventSource.addEventListener('paired', (ev) => {
+          eventSource?.close();
+          void (async () => {
+            try {
+              const data = JSON.parse((ev as MessageEvent<string>).data) as {
+                channel_id: string;
+                sealed_handshake_b64: string;
+              };
+              const rawHandshake = wasm_decode_base64url(data.sealed_handshake_b64);
+              const paired = JSON.parse(
+                wasm_complete_qr_web_session(rawHandshake),
+              ) as { channel_id: string; device_label: string };
+              this.linkedChannelId = paired.channel_id;
+              this.linkedDeviceLabel = paired.device_label;
+              this.lastSyncedSeq = 0;
+              await this.pullEncryptedSyncDeltas();
+              await this.persistIfConfigured();
+              onPaired({
+                channelId: paired.channel_id,
+                deviceLabel: paired.device_label,
+              });
+            } catch {
+              onExpired?.();
+            }
+          })();
+        });
+
+        eventSource.addEventListener('expired', () => {
+          eventSource?.close();
+          onExpired?.();
+        });
+      }
+    } catch {
+      // Modo demo / offline sin relay en segundo plano: muestra igualmente el QR post-cuántico X-Wing real
+    }
+
+    return {
+      session: {
+        sessionId: started.session_id,
+        qrUri: started.qr_uri,
+        viewBoxSize: started.qr_view_box_size,
+        pathD: started.qr_path_d,
+        ttlSeconds,
+        relayOnline,
+      },
+      stopStream: () => {
+        eventSource?.close();
+      },
+    };
+  }
+
+  async pullEncryptedSyncDeltas(): Promise<{ appliedDeltas: number; revoked: boolean }> {
+    await this.ensureSeeded();
+    if (!this.linkedChannelId) return { appliedDeltas: 0, revoked: false };
+
+    const resp = await fetch(
+      `/v1/sync/${encodeURIComponent(this.linkedChannelId)}?after_seq=${this.lastSyncedSeq}`,
+    );
+    if (resp.status === 410) {
+      await this.logoutAndWipeLocalData();
+      return { appliedDeltas: 0, revoked: true };
+    }
+    if (!resp.ok) return { appliedDeltas: 0, revoked: false };
+
+    const payload = (await resp.json()) as {
+      latest_seq: number;
+      deltas: Array<{ seq: number; blob_b64: string }>;
+    };
+
+    let applied = 0;
+    for (const item of payload.deltas) {
+      const opaque = wasm_decode_base64url(item.blob_b64);
+      const deltaJson = wasm_open_active_sync_delta(opaque);
+      const delta = JSON.parse(deltaJson) as {
+        sequence: number;
+        upserted_recipes: Array<{ recipe: RecipeDocV1 }>;
+        deleted_recipe_ids: string[];
+      };
+
+      const deletedSet = new Set(delta.deleted_recipe_ids);
+      this.recipes = this.recipes.filter((r) => !deletedSet.has(r.doc.id));
+
+      for (const up of delta.upserted_recipes) {
+        const card = this.buildCardFromValidatedJson(JSON.stringify(up.recipe));
+        const idx = this.recipes.findIndex((r) => r.doc.id === card.doc.id);
+        if (idx >= 0) this.recipes[idx] = card;
+        else this.recipes = [card, ...this.recipes];
+      }
+      this.lastSyncedSeq = Math.max(this.lastSyncedSeq, item.seq);
+      applied += 1;
+    }
+
+    if (applied > 0) {
+      await this.persistIfConfigured();
+    }
+    return { appliedDeltas: applied, revoked: false };
+  }
+
+  private async pushSyncDeltaIfLinked(upserted: RecipeDocV1[]): Promise<void> {
+    if (!this.linkedChannelId || upserted.length === 0) return;
+    try {
+      const nextSeq = this.lastSyncedSeq + 1;
+      const deltaPayload = {
+        sequence: nextSeq,
+        exported_at_unix: Math.floor(Date.now() / 1000),
+        upserted_recipes: upserted.map((recipe) => ({ recipe, cover_webp: null })),
+        deleted_recipe_ids: [],
+      };
+      const opaque = wasm_seal_active_sync_delta(JSON.stringify(deltaPayload));
+      const copy = new Uint8Array(opaque.byteLength);
+      copy.set(opaque);
+      const resp = await fetch(`/v1/sync/${encodeURIComponent(this.linkedChannelId)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: copy.buffer,
+      });
+      if (resp.status === 410) {
+        await this.logoutAndWipeLocalData();
+        return;
+      }
+      if (resp.ok) {
+        const created = (await resp.json()) as { seq: number };
+        this.lastSyncedSeq = Math.max(this.lastSyncedSeq, created.seq);
+      }
+    } catch {
+      // Operación offline tolerante a fallos de red
+    }
+  }
+
+  async logoutAndWipeLocalData(): Promise<void> {
+    wasm_destroy_web_session();
+    this.linkedChannelId = null;
+    this.linkedDeviceLabel = null;
+    this.lastSyncedSeq = 0;
+    this.recipes = [];
+    this.initialized = false;
+    this.persistenceMode = 'ephemeral_ram';
+    await wipeEncryptedDeviceStorage();
   }
 
   async listRecipes(): Promise<RecipeCardItem[]> {
@@ -184,18 +422,13 @@ export class WasmPwaBackend implements RecetarioBackend {
     const docJson = wasm_parse_ocr_recipe(rawOcrText, CATALOG_JSON);
     const card = this.buildCardFromValidatedJson(docJson);
     this.recipes = [card, ...this.recipes];
-    this.persistLocal();
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
 
   async importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem> {
-    await this.ensureSeeded();
-    // Si contiene texto o JSON-LD pegado en el navegador, delega la estructuración al motor Rust/Wasm
-    const docJson = wasm_parse_ocr_recipe(urlOrHtml, CATALOG_JSON);
-    const card = this.buildCardFromValidatedJson(docJson);
-    this.recipes = [card, ...this.recipes];
-    this.persistLocal();
-    return card;
+    return this.captureFromOcrText(urlOrHtml);
   }
 
   async scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe> {
@@ -269,7 +502,8 @@ export class WasmPwaBackend implements RecetarioBackend {
     );
     const card = this.buildCardFromValidatedJson(variantJson);
     this.recipes = [card, ...this.recipes];
-    this.persistLocal();
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
 
@@ -283,7 +517,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       }
       return r;
     });
-    this.persistLocal();
+    await this.persistIfConfigured();
     if (!updated) {
       throw new Error('Receta no encontrada en almacenamiento local');
     }
@@ -326,7 +560,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         : [
             {
               title: 'Selección Familiar de Casa',
-              subtitle: 'Platos guardados en tu navegador',
+              subtitle: 'Platos disponibles en tu sesión Web',
               recipe_ids: this.recipes.map((r) => r.doc.id),
             },
           ];
@@ -366,8 +600,28 @@ export class WasmPwaBackend implements RecetarioBackend {
     bindingType: BindingType,
     copies: number,
   ): Promise<PrintQuoteView> {
+    try {
+      const resp = await fetch('/v1/print/quote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          page_count: Math.max(16, pageCount),
+          trim_size: '170x240mm',
+          binding_type: bindingType,
+          paper_ppi: 400,
+          copies: Math.max(1, copies),
+          country_code: 'ES',
+          postal_code: '28001',
+        }),
+      });
+      if (resp.ok) {
+        return (await resp.json()) as PrintQuoteView;
+      }
+    } catch {
+      // Caer a estimador offline si el relay no está disponible
+    }
     const baseCents = bindingType === 'hardcover' ? 1490 : bindingType === 'coil' ? 1090 : 950;
-    const printing = (baseCents + pageCount * 8) * Math.max(1, copies);
+    const printing = (baseCents + Math.max(16, pageCount) * 8) * Math.max(1, copies);
     const shipping = 495;
     return {
       quote_id: `pod-pwa-${Date.now()}`,
@@ -382,8 +636,13 @@ export class WasmPwaBackend implements RecetarioBackend {
   async getBackupStatus(): Promise<BackupStatusView> {
     await this.ensureSeeded();
     return {
-      runtime_label: 'Web PWA · Rust WebAssembly (wasm-web)',
-      local_ai_status: 'Parser Determinista Rust en Wasm + Cifrado Post-Cuántico X-Wing',
+      runtime_label:
+        this.persistenceMode === 'remember_encrypted'
+          ? 'Web cocinametu.es · Bóveda OPFS/IndexedDB Cifrada'
+          : 'Web cocinametu.es · Sesión Efímera en RAM (zeroize)',
+      local_ai_status: this.linkedChannelId
+        ? `Vinculado E2EE (${this.linkedDeviceLabel ?? this.linkedChannelId})`
+        : 'Motor Rust en WebAssembly · Post-Cuántico X-Wing',
       biometric_available: typeof window !== 'undefined' && 'PublicKeyCredential' in window,
       wake_lock_active: this.wakeLockSentinel !== null,
       last_backup_iso: null,
@@ -408,7 +667,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       bin += String.fromCharCode(byte);
     }
     return {
-      filename: 'cocinametu_pwa_recetas.json',
+      filename: 'cocinametu_web_recetas.json',
       bytes_b64: btoa(bin),
       unique_blobs: 0,
     };
@@ -423,8 +682,25 @@ export class WasmPwaBackend implements RecetarioBackend {
       fragment_key_b64: string;
       byte_length: number;
     };
-    const shareId = recipe.id;
     const rawOpaque = wasm_decode_base64url(sealed.opaque_blob_b64);
+    let shareId = recipe.id;
+
+    try {
+      const copy = new Uint8Array(rawOpaque.byteLength);
+      copy.set(rawOpaque);
+      const resp = await fetch('/v1/share', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: copy.buffer,
+      });
+      if (resp.ok) {
+        const up = (await resp.json()) as { id: string };
+        shareId = up.id;
+      }
+    } catch {
+      // Conservar en caché de sesión local cuando se trabaja 100 % offline
+    }
+
     this.localShares.set(shareId, rawOpaque);
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
     return {
@@ -432,6 +708,33 @@ export class WasmPwaBackend implements RecetarioBackend {
       fragment_key: `#${sealed.fragment_key_b64}`,
       byte_length: sealed.byte_length,
     };
+  }
+
+  async decryptPublicShareRoute(shareId: string, fragmentKey: string): Promise<RecipeCardItem> {
+    await this.ensureSeeded();
+    let blob = this.localShares.get(shareId);
+    if (!blob) {
+      const resp = await fetch(`/v1/share/${encodeURIComponent(shareId)}`);
+      if (!resp.ok) {
+        throw new Error('El enlace compartido no existe o ha caducado en el servidor.');
+      }
+      blob = new Uint8Array(await resp.arrayBuffer());
+    }
+    const openedJson = wasm_open_shared_recipe(blob, fragmentKey);
+    const bundle = JSON.parse(openedJson) as { recipe: RecipeDocV1 };
+    return this.buildCardFromValidatedJson(JSON.stringify(bundle.recipe));
+  }
+
+  async savePublicRecipeToWorkspace(card: RecipeCardItem): Promise<void> {
+    await this.ensureSeeded();
+    const existingIdx = this.recipes.findIndex((r) => r.doc.id === card.doc.id);
+    if (existingIdx >= 0) {
+      this.recipes[existingIdx] = card;
+    } else {
+      this.recipes = [card, ...this.recipes];
+    }
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([card.doc]);
   }
 
   async importDirectSharePayload(
@@ -442,33 +745,8 @@ export class WasmPwaBackend implements RecetarioBackend {
     const openedJson = wasm_open_shared_recipe(opaqueBlob, fragmentKey);
     const bundle = JSON.parse(openedJson) as { recipe: RecipeDocV1 };
     const card = this.buildCardFromValidatedJson(JSON.stringify(bundle.recipe));
-    const existingIdx = this.recipes.findIndex((r) => r.doc.id === card.doc.id);
-    if (existingIdx >= 0) {
-      this.recipes[existingIdx] = card;
-    } else {
-      this.recipes = [card, ...this.recipes];
-    }
-    this.persistLocal();
+    await this.savePublicRecipeToWorkspace(card);
     return card;
-  }
-
-  async tryAutoOpenUrlShare(): Promise<RecipeCardItem | null> {
-    if (typeof window === 'undefined') return null;
-    const path = window.location.pathname;
-    const hash = window.location.hash;
-    if (!path.startsWith('/s/') || hash.length <= 1) return null;
-    const shareId = path.slice(3).split('/')[0];
-    if (!shareId) return null;
-
-    const localBlob = this.localShares.get(shareId);
-    if (localBlob) {
-      return this.importDirectSharePayload(localBlob, hash);
-    }
-
-    const resp = await fetch(`/v1/share/${encodeURIComponent(shareId)}`);
-    if (!resp.ok) return null;
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    return this.importDirectSharePayload(buf, hash);
   }
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {
@@ -483,6 +761,18 @@ export class WasmPwaBackend implements RecetarioBackend {
       generated.box_id,
       wasm_decode_base64url(generated.xwing_pubkey_b64),
     );
+    try {
+      await fetch('/v1/mailbox', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          box_id: generated.box_id,
+          xwing_pubkey_b64: generated.xwing_pubkey_b64,
+        }),
+      });
+    } catch {
+      // Soportar también prueba offline en la misma sesión
+    }
     this.lastMailboxUrl = generated.invite_url;
     return generated.invite_url;
   }
@@ -511,16 +801,42 @@ export class WasmPwaBackend implements RecetarioBackend {
       pubkeyBytes = new Uint8Array(await resp.arrayBuffer());
     }
 
-    // Verifica en tiempo constante BLAKE3(pubkey) == #pk_hash y encapsula con X-Wing en Rust/Wasm
     const sealed = wasm_seal_recipe_for_mailbox(
       pubkeyBytes,
       fragHash,
       boxId,
       JSON.stringify(recipe),
     );
+
+    try {
+      const copy = new Uint8Array(sealed.byteLength);
+      copy.set(sealed);
+      await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: copy.buffer,
+      });
+    } catch {
+      // Si es buzón local en sesión offline, ya se verificó la encapsulación post-cuántica
+    }
+
     return {
       box_id: boxId,
       sealed_bytes: sealed.byteLength,
     };
+  }
+
+  async parseAndSubmitPublicContribution(
+    boxId: string,
+    pkHashFragment: string,
+    rawContributionText: string,
+  ): Promise<{ box_id: string; sealed_bytes: number; title: string }> {
+    await this.ensureSeeded();
+    const docJson = wasm_parse_ocr_recipe(rawContributionText, CATALOG_JSON);
+    const doc = JSON.parse(docJson) as RecipeDocV1;
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
+    const inviteUrl = `${origin}/m/${boxId}#${pkHashFragment.replace(/^#/, '')}`;
+    const res = await this.submitToCollaborativeMailbox(inviteUrl, doc);
+    return { ...res, title: doc.title };
   }
 }

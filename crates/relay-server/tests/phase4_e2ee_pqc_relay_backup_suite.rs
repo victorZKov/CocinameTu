@@ -152,6 +152,7 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
         print_provider: Arc::new(LocalEstimatorPrintProvider),
         rate_limiter: Arc::new(IpRateLimiter::new(100, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
+        ..RelayAppState::new_in_memory()
     };
     let app = build_relay_router(state);
 
@@ -340,6 +341,7 @@ async fn e2e_hybrid_pqt_signatures_in_wasm_rate_limiting_and_print_provider() {
         print_provider: Arc::new(LocalEstimatorPrintProvider),
         rate_limiter: Arc::new(IpRateLimiter::new(3, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
+        ..RelayAppState::new_in_memory()
     };
     let app = build_relay_router(strict_state);
 
