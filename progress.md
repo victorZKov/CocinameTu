@@ -10,6 +10,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
 | **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV/S3, `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ⏳ Pendiente | Compilación local `< 2 s` de libro de 20 recetas con sangrado y lomo exactos |
+| **Fase 6** | Plataforma web `cocinametu.es` (web pública + área privada Desktop Bento `/app` con login QR post-cuántico y sync E2EE) | `apps/web-pwa`, `apps/tauri-app`, `crates/crypto`, `crates/wasm-web`, `crates/relay-server` | ⏳ Pendiente | E2E sesión QR anti-MITM (`X-Wing` + `Ed25519+ML-DSA-65`), sync opaco, revocación y `pnpm build` |
 
 ---
 
@@ -47,3 +48,9 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 ### Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst
 - [ ] `crates/book-engine`: Curador local, plantillas `typst`, auditoría de DPI, cálculo dinámico de lomo y compilación de `interior.pdf` y `cover.pdf`.
 - [ ] `apps/ui-shared`, `apps/tauri-app` y `apps/web-pwa`: 4 vistas minimalistas y Modo Cocina.
+
+### Fase 6 — Plataforma Web `cocinametu.es` (Web Pública + Área Privada con Login QR Post-Cuántico)
+- [ ] Protocolo de autenticación QR post-cuántico (`X-Wing` efímero en `wasm-web`, QR compacto `cocinametu://pair?s={id}&h={blake3}`, confirmación biométrica móvil, firma híbrida `Ed25519 + ML-DSA-65` y sincronización diferencial E2EE `/v1/sync/{channel_id}`).
+- [ ] Web pública `cocinametu.es` (`apps/web-pwa`): landing "Mercado Fresco Pop" con Acceso Familiar QR, visor E2EE `/s/{id}#key` y buzón colaborativo `/m/{box_id}#pk_hash`.
+- [ ] Área privada `cocinametu.es/app`: workspace Desktop Bento de 3 columnas (recetario local, Modo Manos Sucias y Estudio del Libro) con sesión efímera en RAM (`zeroize`) o persistencia cifrada local (OPFS/IndexedDB).
+- [ ] Despliegue unificado en `crates/relay-server` (estáticos + cabeceras `CSP`/`COOP`/`COEP`/`HSTS`), `Dockerfile` / `docker-compose.yml` y tests E2E de emparejamiento QR, anti-MITM y revocación.

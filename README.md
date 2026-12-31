@@ -58,7 +58,7 @@ CocinameTu/
     └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite + importador CSV BEDCA/USDA
 ```
 
-*(Los módulos de la Fase 5 — `book-engine` con Typst y las apps Svelte 5 / Tauri v2 — se incorporan en la siguiente fase según [`progress.md`](./progress.md)).*
+*(Los módulos de las Fases 5 y 6 — `book-engine` con Typst, apps Svelte 5 / Tauri v2 y la plataforma web `cocinametu.es` pública + área privada `/app` con login QR post-cuántico — se incorporan en las siguientes fases según [`progress.md`](./progress.md)).*
 
 ---
 
@@ -99,6 +99,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
 - [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV / S3, `wasm-web` y `relay-server` ciego en Axum.
 - [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).
+- [ ] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
 
 ---
 
