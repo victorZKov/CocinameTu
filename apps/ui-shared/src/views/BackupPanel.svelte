@@ -11,7 +11,8 @@
     onExportBackup: (passphrase: string | null) => void;
     onCreateMailbox: (boxId: string) => void;
     onSubmitToMailbox: (inviteUrl: string, recipeId: string) => void;
-    onImportShareFragment: (blobHexOrBase64: string, fragmentKey: string) => void;
+    /** Abre el diálogo para importar recetas recibidas (enlace, archivo o código QR). */
+    onOpenImport: () => void;
     onPairWebQr?: (relayUrl: string, qrUri: string, deviceLabel: string) => void;
     onRevokeLinkedBrowser?: (channelId: string) => void;
   }
@@ -25,7 +26,7 @@
     onExportBackup,
     onCreateMailbox,
     onSubmitToMailbox,
-    onImportShareFragment,
+    onOpenImport,
     onPairWebQr,
     onRevokeLinkedBrowser,
   }: Props = $props();
@@ -34,8 +35,6 @@
   let targetInviteInput = $state('');
   let selectedRecipeId = $state('');
   let webdavUrl = $state('https://nextcloud.familia.local/remote.php/dav/files/familia');
-  let shareFragmentKey = $state('');
-  let shareBlobBase64 = $state('');
   let relayPairUrl = $state('https://cocinametu.es');
   let qrPairUriInput = $state('');
   let browserLabelInput = $state('Portátil Familiar · cocinametu.es');
@@ -208,43 +207,22 @@
       </button>
     </section>
 
-    <section class="bento-card nas-card" aria-labelledby="nas-share-heading">
-      <span class="badge-pill badge-tangerine">WebDAV / NAS &amp; Enlaces #key</span>
-      <h2 id="nas-share-heading">Abrir Enlace Familiar `#key` o Configurar NAS</h2>
-
-      <div class="field-group">
-        <label for="share-blob-b64">Paquete cifrado (`base64url` o blob recibido)</label>
-        <textarea
-          id="share-blob-b64"
-          rows="2"
-          bind:value={shareBlobBase64}
-          placeholder="Pega el payload opaco si recibiste un paquete offline"
-        ></textarea>
-      </div>
-
-      <div class="field-group">
-        <label for="share-frag-key">Clave del fragmento `#key`</label>
-        <input
-          id="share-frag-key"
-          type="text"
-          bind:value={shareFragmentKey}
-          placeholder="#base64url_256bit_key"
-        />
-      </div>
-
-      <button
-        type="button"
-        class="btn-pill btn-primary-tangerine"
-        disabled={!shareBlobBase64.trim() || !shareFragmentKey.trim()}
-        onclick={() => onImportShareFragment(shareBlobBase64.trim(), shareFragmentKey.trim())}
-      >
-        Descifrar e Importar en Local
+    <section class="bento-card import-card" aria-labelledby="import-heading">
+      <h2 id="import-heading">Recetas que te han enviado</h2>
+      <p class="small">
+        Abre un enlace, un archivo o un código QR y elige qué recetas guardar.
+      </p>
+      <button type="button" class="btn-pill btn-primary-tangerine" onclick={onOpenImport}>
+        Importar recetas
       </button>
+    </section>
 
-      <hr class="sep" />
+    <section class="bento-card nas-card" aria-labelledby="nas-share-heading">
+      <span class="badge-pill badge-tangerine">WebDAV / NAS</span>
+      <h2 id="nas-share-heading">Configurar NAS</h2>
 
       <div class="field-group">
-        <label for="webdav-endpoint">Servidor propio WebDAV / Nextcloud / S3</label>
+        <label for="webdav-endpoint">Servidor propio WebDAV / Nextcloud</label>
         <input id="webdav-endpoint" type="url" bind:value={webdavUrl} />
       </div>
       <p class="small">
@@ -348,8 +326,7 @@
   }
 
   .field-group input,
-  .field-group select,
-  .field-group textarea {
+  .field-group select {
     border: 1.5px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-canvas);

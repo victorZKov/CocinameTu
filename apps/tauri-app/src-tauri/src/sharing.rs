@@ -1,0 +1,1093 @@
+//! Compartir e importar recetas (Fase 7, `SHARING_SPEC.md`): enlaces en el servidor propio, archivos
+//! `.cocina`, QR directo sin servidor e importación con resolución de conflictos.
+//!
+//! Las funciones que hablan con el servidor siguen el mismo orden: preparar los datos con el estado
+//! bloqueado, soltar el bloqueo, hacer la petición HTTP y volver a bloquear para guardar el resultado.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use recetario_crypto::{
+    cover_data_url_from_bytes, decode_offline_recipe_qr, encode_offline_recipe_qr,
+    export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1, parse_share_link,
+    seal_share_bundle_v1, verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError,
+    ParsedShareLink, SharedPackView, SharedRecipeView, MAX_OFFLINE_QR_BYTES, OFFLINE_QR_PREFIX,
+};
+use recetario_db::{
+    Database, DbError, ImportConflict, ImportOutcome, ImportResolution, ShareLinkRecord,
+    StoredRecipe,
+};
+use recetario_domain::{
+    new_uuid_v7, sanitize_public_hint_title, slugify, ExtractionEngine, RecipeDocV1, ShareBundleV1,
+    SourceType,
+};
+use recetario_nutrition::analyze_recipe_nutrition;
+use recetario_relay_server::{
+    current_unix_seconds, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
+};
+use recetario_sync_backup::export_cocina_file_atomic;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    index_recipe_embedding, map_stored_to_card, prepare_save_input, CoreInner, RecipeCardDto,
+    TauriBoundaryError, TauriCoreState, BASE64_STD,
+};
+
+/// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
+pub const DEFAULT_RELAY_BASE_URL: &str = "https://cocinametu.es";
+/// Tamaño máximo de un envío, igual al límite de subida del servidor (`SHARING_SPEC.md` §4).
+pub const MAX_SHARE_BLOB_BYTES: usize = 5 * 1024 * 1024;
+/// Importaciones abiertas a la vez pendientes de confirmar; al superarlo se descarta la más antigua.
+const MAX_PENDING_IMPORTS: usize = 4;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
+/// Tamaño máximo aceptado para la clave pública de un buzón descargada del servidor.
+const MAX_MAILBOX_PUBKEY_BYTES: usize = 4 * 1024;
+
+const MSG_OFFLINE: &str =
+    "No se pudo conectar con el servidor de CocinameTu. Comprueba tu conexión a internet e inténtalo de nuevo.";
+const MSG_TOO_LARGE: &str =
+    "El envío es demasiado grande. Quita alguna receta o alguna foto e inténtalo de nuevo.";
+const MSG_NOT_A_COCINA_FILE: &str = "Este archivo no es un archivo de recetas de CocinameTu.";
+
+/// Recetas a compartir, con nombre de envío y remitente opcionales.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShareRequestDto {
+    pub recipe_ids: Vec<String>,
+    #[serde(default)]
+    pub bundle_title: Option<String>,
+    #[serde(default)]
+    pub shared_by: Option<String>,
+    /// Fotos ya reducidas por la interfaz (data URL), por `id` de receta.
+    #[serde(default)]
+    pub covers: HashMap<String, String>,
+    /// Solo para enlaces: enviar al servidor un título en claro para la vista previa del chat.
+    #[serde(default)]
+    pub public_preview: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareLinkDto {
+    pub share_id: String,
+    pub share_url: String,
+    pub label: String,
+    pub recipe_ids: Vec<String>,
+    pub recipe_count: usize,
+    pub public_hint_title: Option<String>,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub can_revoke: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CocinaFileExportDto {
+    pub filename: String,
+    pub saved_path: Option<String>,
+    pub bytes_b64: Option<String>,
+    pub byte_length: usize,
+    pub recipe_count: usize,
+    pub password_protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineQrDto {
+    pub fits: bool,
+    pub view_box_size: i32,
+    pub path_d: String,
+    pub byte_length: usize,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImportSourceDto {
+    /// Texto pegado o leído de un QR: un enlace `…/s/{id}#{clave}` o un contenido `COCINA1:`.
+    Text { text: String },
+    CocinaFile {
+        bytes_b64: String,
+        #[serde(default)]
+        passphrase: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPreviewRecipeDto {
+    pub index: usize,
+    pub card: RecipeCardDto,
+    pub conflict: ImportConflict,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportPreviewDto {
+    pub import_token: String,
+    pub bundle_title: Option<String>,
+    pub shared_by: Option<String>,
+    pub recipes: Vec<ImportPreviewRecipeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ImportPreviewOutcomeDto {
+    Ready { preview: ImportPreviewDto },
+    PassphraseRequired,
+    WrongPassphrase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportChoiceDto {
+    Save,
+    SaveAsFamilyVariant,
+    UpdateExisting,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDecisionDto {
+    pub index: usize,
+    pub choice: ImportChoiceDto,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportResultDto {
+    pub saved: Vec<RecipeCardDto>,
+    pub saved_new: u32,
+    pub saved_as_variant: u32,
+    pub updated: u32,
+    pub already_present: u32,
+    pub skipped: u32,
+}
+
+/// Paquete abierto y pendiente de que el usuario decida qué guardar.
+pub(crate) struct PendingImport {
+    token: String,
+    bundle: ShareBundleV1,
+}
+
+/// Envío cifrado listo para subir, con lo necesario para registrar el enlace después.
+struct PreparedShareUpload {
+    relay_base_url: String,
+    bundle_title: Option<String>,
+    shared_by: Option<String>,
+    recipe_ids: Vec<String>,
+    public_hint_title: Option<String>,
+    opaque_blob: Vec<u8>,
+    fragment_key_b64: String,
+    delete_secret_b64: zeroize::Zeroizing<String>,
+    delete_hash_b64: String,
+}
+
+fn sharing_error(code: &str, message: &str) -> TauriBoundaryError {
+    TauriBoundaryError::Sharing {
+        code: code.to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn offline_error() -> TauriBoundaryError {
+    sharing_error("offline", MSG_OFFLINE)
+}
+
+fn http_client() -> Result<reqwest::Client, TauriBoundaryError> {
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
+}
+
+/// Solo se piden datos a servidores `https://`, o `http://` en la propia máquina (pruebas locales).
+fn is_allowed_server_origin(origin: &str) -> bool {
+    let (host, loopback_only) = if let Some(host) = origin.strip_prefix("https://") {
+        (host, false)
+    } else if let Some(host) = origin.strip_prefix("http://") {
+        (host, true)
+    } else {
+        return false;
+    };
+    // Sin ruta, sin usuario (`usuario@host`) y sin espacios: solo `host` o `host:puerto`.
+    if host.is_empty() || host.contains(['/', '@', ' ']) {
+        return false;
+    }
+    if !loopback_only {
+        return true;
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Lee el cuerpo de una respuesta sin aceptar más de `max_bytes`.
+async fn read_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TauriBoundaryError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| offline_error())? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(sharing_error("too_large", MSG_TOO_LARGE));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn download_share_blob(link: &ParsedShareLink) -> Result<Vec<u8>, TauriBoundaryError> {
+    if !is_allowed_server_origin(&link.origin) {
+        return Err(sharing_error(
+            "unsafe_link",
+            "Este enlace no usa una conexión segura (https) y no se puede abrir.",
+        ));
+    }
+    let response = http_client()?
+        .get(format!("{}/v1/share/{}", link.origin, link.share_id))
+        .send()
+        .await
+        .map_err(|_| offline_error())?;
+    match response.status().as_u16() {
+        200 => read_body_bounded(response, MAX_SHARE_BLOB_BYTES + 64 * 1024).await,
+        400 | 404 | 410 => Err(sharing_error(
+            "link_not_found",
+            "Este enlace ya no funciona: ha caducado o lo han anulado.",
+        )),
+        _ => Err(offline_error()),
+    }
+}
+
+fn share_link_label(db: &Database, record: &ShareLinkRecord) -> String {
+    if let Some(title) = record
+        .bundle_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        return title.to_string();
+    }
+    match record.recipe_ids.as_slice() {
+        [only] => db
+            .get_recipe(only)
+            .ok()
+            .flatten()
+            .map_or_else(|| "Receta".to_string(), |stored| stored.doc.title),
+        many => format!("{} recetas", many.len()),
+    }
+}
+
+fn share_link_dto(db: &Database, record: &ShareLinkRecord) -> ShareLinkDto {
+    ShareLinkDto {
+        share_id: record.share_id.clone(),
+        share_url: record.share_url.clone(),
+        label: share_link_label(db, record),
+        recipe_ids: record.recipe_ids.clone(),
+        recipe_count: record.recipe_ids.len(),
+        public_hint_title: record.public_hint_title.clone(),
+        created_at_unix: record.created_at,
+        expires_at_unix: record.expires_at,
+        can_revoke: !record.delete_secret_b64.is_empty(),
+    }
+}
+
+/// Nombre de archivo sin extensión: el nombre del envío o el título de la primera receta.
+fn cocina_file_stem(bundle: &ShareBundleV1) -> String {
+    let base = bundle
+        .bundle_title
+        .clone()
+        .or_else(|| bundle.recipes.first().map(|entry| entry.doc.title.clone()))
+        .unwrap_or_default();
+    // `slugify` devuelve solo ASCII, así que cortar por bytes no parte ningún carácter.
+    let mut stem = slugify(&base);
+    stem.truncate(60);
+    let stem = stem.trim_end_matches('-').to_string();
+    let extra = bundle.recipes.len().saturating_sub(1);
+    if bundle.bundle_title.is_none() && extra > 0 {
+        format!("{stem}-y-{extra}-mas")
+    } else {
+        stem
+    }
+}
+
+/// Primera ruta libre `stem.cocina`, `stem-2.cocina`, … dentro de `dir`.
+fn free_cocina_path(dir: &Path, stem: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.cocina"));
+    if !first.exists() {
+        return first;
+    }
+    (2..100)
+        .map(|n| dir.join(format!("{stem}-{n}.cocina")))
+        .find(|candidate| !candidate.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem}-{}.cocina", new_uuid_v7())))
+}
+
+fn preview_card(
+    inner: &CoreInner,
+    doc: &RecipeDocV1,
+    cover_data_url: Option<String>,
+    shared_by: Option<&str>,
+) -> Result<RecipeCardDto, TauriBoundaryError> {
+    let report = analyze_recipe_nutrition(doc, &inner.catalog_index)
+        .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+    Ok(RecipeCardDto {
+        doc: doc.clone(),
+        slug: doc.slug(),
+        total_minutes: doc.prep_minutes.saturating_add(doc.cook_minutes),
+        dietary_flags: report.dietary_flags,
+        times_cooked: 0,
+        family_rating: None,
+        cover_data_url,
+        shared_by: shared_by.map(str::to_string),
+        variant_of_recipe_id: None,
+    })
+}
+
+/// Separa un enlace de invitación `{origen}/m/{box_id}#{huella}` en sus tres partes.
+fn parse_mailbox_invite(invite_url: &str) -> Option<(String, String, String)> {
+    let (before_fragment, fragment) = invite_url.trim().split_once('#')?;
+    let (origin, box_id) = before_fragment.trim_end_matches('/').rsplit_once("/m/")?;
+    if box_id.is_empty() || box_id.contains('/') || fragment.is_empty() {
+        return None;
+    }
+    Some((origin.to_string(), box_id.to_string(), fragment.to_string()))
+}
+
+impl TauriCoreState {
+    /// Cambia el servidor al que se suben los enlaces y en el que se crean los buzones.
+    pub fn set_relay_base_url(&self, base_url: &str) -> Result<(), TauriBoundaryError> {
+        let clean = base_url.trim().trim_end_matches('/');
+        if !is_allowed_server_origin(clean) {
+            return Err(sharing_error(
+                "invalid_server",
+                "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
+            ));
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.relay_base_url = clean.to_string();
+        Ok(())
+    }
+
+    pub fn relay_base_url(&self) -> Result<String, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        Ok(guard.relay_base_url.clone())
+    }
+
+    /// Construye el paquete a enviar con las recetas pedidas tal como están guardadas ahora.
+    pub fn build_share_bundle(
+        &self,
+        request: &ShareRequestDto,
+    ) -> Result<ShareBundleV1, TauriBoundaryError> {
+        if request.recipe_ids.is_empty() {
+            return Err(sharing_error(
+                "no_recipes",
+                "Elige al menos una receta para compartir.",
+            ));
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+
+        let mut recipes = Vec::with_capacity(request.recipe_ids.len());
+        for recipe_id in &request.recipe_ids {
+            let stored = guard
+                .db
+                .get_recipe(recipe_id)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+                .ok_or_else(|| {
+                    sharing_error(
+                        "recipe_not_found",
+                        "Una de las recetas elegidas ya no existe. Cierra esta ventana y vuelve a intentarlo.",
+                    )
+                })?;
+            recipes.push(SharedRecipeView {
+                doc: stored.doc,
+                cover_data_url: request.covers.get(recipe_id).cloned(),
+            });
+        }
+
+        SharedPackView {
+            bundle_title: request.bundle_title.clone(),
+            shared_by: request.shared_by.clone(),
+            exported_at: current_unix_seconds(),
+            recipes,
+        }
+        .into_bundle()
+        .map_err(|err| match err {
+            CryptoError::InvalidCoverImage(_) => sharing_error(
+                "invalid_photo",
+                "Una de las fotos no se pudo preparar para el envío. Inténtalo de nuevo.",
+            ),
+            other => TauriBoundaryError::CryptoOrBackup(other.to_string()),
+        })
+    }
+
+    fn prepare_share_upload(
+        &self,
+        request: &ShareRequestDto,
+    ) -> Result<PreparedShareUpload, TauriBoundaryError> {
+        let bundle = self.build_share_bundle(request)?;
+        let public_hint_title = if request.public_preview {
+            sanitize_public_hint_title(Some(&bundle.suggested_public_hint_title()))
+                .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?
+        } else {
+            None
+        };
+        let sealed = seal_share_bundle_v1(&bundle)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        if sealed.opaque_blob.len() > MAX_SHARE_BLOB_BYTES {
+            return Err(sharing_error("too_large", MSG_TOO_LARGE));
+        }
+        Ok(PreparedShareUpload {
+            relay_base_url: self.relay_base_url()?,
+            bundle_title: bundle.bundle_title,
+            shared_by: bundle.shared_by,
+            recipe_ids: request.recipe_ids.clone(),
+            public_hint_title,
+            opaque_blob: sealed.opaque_blob,
+            fragment_key_b64: sealed.fragment_key_b64,
+            delete_secret_b64: sealed.delete_secret_b64,
+            delete_hash_b64: sealed.delete_token_hash_b64,
+        })
+    }
+
+    /// Cifra las recetas, sube el paquete al servidor y guarda el enlace para poder anularlo después.
+    ///
+    /// El servidor recibe el paquete cifrado, la huella del secreto de borrado y, solo si
+    /// `public_preview` está activo, un título en claro. La clave va en el fragmento `#` del enlace y
+    /// no sale de este dispositivo.
+    pub async fn create_share_link(
+        &self,
+        request: ShareRequestDto,
+    ) -> Result<ShareLinkDto, TauriBoundaryError> {
+        let upload = self.prepare_share_upload(&request)?;
+        let byte_length = upload.opaque_blob.len();
+
+        let mut query: Vec<(&str, &str)> = vec![("delete_hash", upload.delete_hash_b64.as_str())];
+        if let Some(hint) = upload.public_hint_title.as_deref() {
+            query.push(("public_hint_title", hint));
+        }
+        let response = http_client()?
+            .post(format!("{}/v1/share", upload.relay_base_url))
+            .query(&query)
+            .header("content-type", "application/octet-stream")
+            .body(upload.opaque_blob)
+            .send()
+            .await
+            .map_err(|_| offline_error())?;
+
+        let created: ShareUploadResponse = match response.status().as_u16() {
+            200 | 201 => response.json().await.map_err(|_| offline_error())?,
+            413 => return Err(sharing_error("too_large", MSG_TOO_LARGE)),
+            429 => {
+                return Err(sharing_error(
+                    "too_many_uploads",
+                    "Has creado muchos enlaces seguidos. Espera un minuto e inténtalo de nuevo.",
+                ))
+            }
+            507 => {
+                return Err(sharing_error(
+                    "server_full",
+                    "El servidor no admite más envíos ahora mismo. Inténtalo más tarde o envía la receta como archivo.",
+                ))
+            }
+            _ => return Err(offline_error()),
+        };
+
+        let record = ShareLinkRecord {
+            share_url: format!(
+                "{}/s/{}#{}",
+                upload.relay_base_url, created.id, upload.fragment_key_b64
+            ),
+            share_id: created.id,
+            relay_base_url: upload.relay_base_url,
+            recipe_ids: upload.recipe_ids,
+            bundle_title: upload.bundle_title,
+            shared_by: upload.shared_by,
+            public_hint_title: created.public_hint_title,
+            delete_secret_b64: if created.revocable {
+                upload.delete_secret_b64.to_string()
+            } else {
+                String::new()
+            },
+            byte_length: u64::try_from(byte_length).unwrap_or(u64::MAX),
+            created_at: current_unix_seconds(),
+            expires_at: created.expires_at_unix,
+        };
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard
+            .db
+            .insert_share_link(&record)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(share_link_dto(&guard.db, &record))
+    }
+
+    /// Enlaces creados desde este dispositivo que aún no han caducado.
+    pub fn list_share_links(
+        &self,
+        recipe_id: Option<&str>,
+    ) -> Result<Vec<ShareLinkDto>, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let now = current_unix_seconds();
+        guard
+            .db
+            .purge_expired_share_links(now)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let records = guard
+            .db
+            .list_active_share_links(now, recipe_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(records
+            .iter()
+            .map(|record| share_link_dto(&guard.db, record))
+            .collect())
+    }
+
+    /// Pide al servidor que borre el paquete y, si lo borra o ya no existía, olvida el enlace.
+    pub async fn revoke_share_link(&self, share_id: &str) -> Result<(), TauriBoundaryError> {
+        let record = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard
+                .db
+                .get_share_link(share_id)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+        }
+        .ok_or_else(|| sharing_error("link_unknown", "Este enlace ya estaba anulado."))?;
+
+        if record.delete_secret_b64.is_empty() {
+            return Err(sharing_error(
+                "not_revocable",
+                "Este enlace no se puede anular. Dejará de funcionar solo cuando caduque.",
+            ));
+        }
+
+        let response = http_client()?
+            .delete(format!(
+                "{}/v1/share/{}",
+                record.relay_base_url, record.share_id
+            ))
+            .header(DELETE_SECRET_HEADER, record.delete_secret_b64.as_str())
+            .send()
+            .await
+            .map_err(|_| offline_error())?;
+
+        match response.status().as_u16() {
+            // 404: el servidor ya no lo tiene (caducó o se borró antes); el resultado es el mismo.
+            200 | 204 | 404 => {}
+            403 => {
+                return Err(sharing_error(
+                    "revoke_rejected",
+                    "El servidor no ha aceptado anular este enlace desde este dispositivo.",
+                ))
+            }
+            _ => return Err(offline_error()),
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard
+            .db
+            .delete_share_link(share_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Genera un archivo `.cocina`. Con `dest_dir` lo escribe ahí; si no hay carpeta o no se puede
+    /// escribir, devuelve el contenido para que la interfaz lo ofrezca como descarga.
+    pub fn export_cocina_file(
+        &self,
+        request: &ShareRequestDto,
+        passphrase: Option<&str>,
+        dest_dir: Option<&Path>,
+    ) -> Result<CocinaFileExportDto, TauriBoundaryError> {
+        self.export_cocina_file_with_params(
+            request,
+            passphrase,
+            dest_dir,
+            Argon2BackupParams::default(),
+        )
+    }
+
+    pub fn export_cocina_file_with_params(
+        &self,
+        request: &ShareRequestDto,
+        passphrase: Option<&str>,
+        dest_dir: Option<&Path>,
+        argon2_params: Argon2BackupParams,
+    ) -> Result<CocinaFileExportDto, TauriBoundaryError> {
+        let bundle = self.build_share_bundle(request)?;
+        let passphrase = passphrase.map(str::trim).filter(|p| !p.is_empty());
+        let stem = cocina_file_stem(&bundle);
+        let recipe_count = bundle.recipes.len();
+
+        if let Some(dir) = dest_dir {
+            let path = free_cocina_path(dir, &stem);
+            if let Ok(byte_length) =
+                export_cocina_file_atomic(&bundle, &path, passphrase, argon2_params)
+            {
+                return Ok(CocinaFileExportDto {
+                    filename: path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("{stem}.cocina")),
+                    saved_path: Some(path.to_string_lossy().into_owned()),
+                    bytes_b64: None,
+                    byte_length,
+                    recipe_count,
+                    password_protected: passphrase.is_some(),
+                });
+            }
+        }
+
+        let bytes = export_cocina_bundle(&bundle, passphrase, argon2_params)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        Ok(CocinaFileExportDto {
+            filename: format!("{stem}.cocina"),
+            saved_path: None,
+            byte_length: bytes.len(),
+            bytes_b64: Some(BASE64_STD.encode(&bytes)),
+            recipe_count,
+            password_protected: passphrase.is_some(),
+        })
+    }
+
+    /// Genera el QR que contiene la receta completa. Si no cabe, devuelve `fits: false`.
+    pub fn encode_offline_qr(
+        &self,
+        recipe_id: &str,
+        shared_by: Option<&str>,
+    ) -> Result<OfflineQrDto, TauriBoundaryError> {
+        let stored = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard
+                .db
+                .get_recipe(recipe_id)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+        }
+        .ok_or_else(|| sharing_error("recipe_not_found", "Esta receta ya no existe."))?;
+
+        match encode_offline_recipe_qr(&stored.doc, shared_by) {
+            Ok(encoded) => Ok(OfflineQrDto {
+                fits: true,
+                view_box_size: encoded.view_box_size,
+                path_d: encoded.path_d,
+                byte_length: encoded.byte_length,
+                max_bytes: MAX_OFFLINE_QR_BYTES,
+            }),
+            Err(CryptoError::OfflineQrTooLarge { actual, max_bytes }) => Ok(OfflineQrDto {
+                fits: false,
+                view_box_size: 0,
+                path_d: String::new(),
+                byte_length: actual,
+                max_bytes,
+            }),
+            Err(other) => Err(TauriBoundaryError::CryptoOrBackup(other.to_string())),
+        }
+    }
+
+    /// Abre un enlace, el contenido de un QR o un archivo `.cocina` y prepara la vista previa.
+    pub async fn preview_import(
+        &self,
+        source: ImportSourceDto,
+    ) -> Result<ImportPreviewOutcomeDto, TauriBoundaryError> {
+        let bundle = match source {
+            ImportSourceDto::Text { text } => {
+                let trimmed = text.trim();
+                if trimmed.starts_with(OFFLINE_QR_PREFIX) {
+                    decode_offline_recipe_qr(trimmed).map_err(|_| {
+                        sharing_error(
+                            "invalid_qr",
+                            "No se pudo leer el código. Pide que te lo enseñen de nuevo.",
+                        )
+                    })?
+                } else {
+                    let link = parse_share_link(trimmed).ok_or_else(|| {
+                        sharing_error(
+                            "invalid_link",
+                            "Esto no parece un enlace de CocinameTu. Copia el enlace completo, hasta el final.",
+                        )
+                    })?;
+                    let blob = download_share_blob(&link).await?;
+                    open_share_bundle_v1(&blob, &link.fragment_key_b64).map_err(|_| {
+                        sharing_error(
+                            "invalid_link_key",
+                            "El enlace está incompleto o dañado. Pide que te lo envíen de nuevo.",
+                        )
+                    })?
+                }
+            }
+            ImportSourceDto::CocinaFile {
+                bytes_b64,
+                passphrase,
+            } => {
+                let bytes = BASE64_STD
+                    .decode(bytes_b64.trim())
+                    .map_err(|_| sharing_error("not_a_cocina_file", MSG_NOT_A_COCINA_FILE))?;
+                match import_cocina_bundle(&bytes, passphrase.as_deref()) {
+                    Ok(bundle) => bundle,
+                    Err(CryptoError::CocinaPassphraseRequired) => {
+                        return Ok(ImportPreviewOutcomeDto::PassphraseRequired)
+                    }
+                    Err(CryptoError::AeadAuthenticationFailed) => {
+                        return Ok(ImportPreviewOutcomeDto::WrongPassphrase)
+                    }
+                    Err(CryptoError::InvalidCocinaHeader) => {
+                        return Err(sharing_error("not_a_cocina_file", MSG_NOT_A_COCINA_FILE))
+                    }
+                    Err(_) => {
+                        return Err(sharing_error(
+                            "damaged_file",
+                            "El archivo está dañado y no se puede abrir. Pide que te lo envíen de nuevo.",
+                        ))
+                    }
+                }
+            }
+        };
+
+        self.register_import_preview(bundle)
+            .map(|preview| ImportPreviewOutcomeDto::Ready { preview })
+    }
+
+    /// Compara cada receta del paquete con el recetario local y deja el paquete pendiente de confirmar.
+    pub fn register_import_preview(
+        &self,
+        bundle: ShareBundleV1,
+    ) -> Result<ImportPreviewDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+
+        let mut recipes = Vec::with_capacity(bundle.recipes.len());
+        for (index, entry) in bundle.recipes.iter().enumerate() {
+            let conflict = guard
+                .db
+                .detect_import_conflict(&entry.doc)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            let cover = entry
+                .cover_webp
+                .as_deref()
+                .and_then(cover_data_url_from_bytes);
+            recipes.push(ImportPreviewRecipeDto {
+                index,
+                card: preview_card(&guard, &entry.doc, cover, bundle.shared_by.as_deref())?,
+                conflict,
+            });
+        }
+
+        let preview = ImportPreviewDto {
+            import_token: new_uuid_v7(),
+            bundle_title: bundle.bundle_title.clone(),
+            shared_by: bundle.shared_by.clone(),
+            recipes,
+        };
+        if guard.pending_imports.len() >= MAX_PENDING_IMPORTS {
+            guard.pending_imports.remove(0);
+        }
+        guard.pending_imports.push(PendingImport {
+            token: preview.import_token.clone(),
+            bundle,
+        });
+        Ok(preview)
+    }
+
+    /// Guarda las recetas del paquete pendiente según la decisión tomada para cada una.
+    ///
+    /// Una receta sin decisión no se importa. El conflicto se vuelve a calcular al guardar, de modo que
+    /// si el recetario cambió desde la vista previa no se sobrescribe nada sin una decisión explícita.
+    pub fn apply_import(
+        &self,
+        import_token: &str,
+        decisions: &[ImportDecisionDto],
+    ) -> Result<ImportResultDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref mut cover_images,
+            ref mut pending_imports,
+            ..
+        } = *guard;
+
+        let position = pending_imports
+            .iter()
+            .position(|pending| pending.token == import_token)
+            .ok_or_else(|| {
+                sharing_error(
+                    "import_expired",
+                    "Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.",
+                )
+            })?;
+        let bundle = pending_imports
+            .get(position)
+            .map(|pending| pending.bundle.clone())
+            .ok_or(TauriBoundaryError::StatePoisoned)?;
+
+        let mut result = ImportResultDto::default();
+        for (index, entry) in bundle.recipes.iter().enumerate() {
+            let choice = decisions
+                .iter()
+                .find(|decision| decision.index == index)
+                .map_or(ImportChoiceDto::Skip, |decision| decision.choice);
+            let resolution = match choice {
+                ImportChoiceDto::Skip => {
+                    result.skipped += 1;
+                    continue;
+                }
+                ImportChoiceDto::Save => None,
+                ImportChoiceDto::SaveAsFamilyVariant => Some(ImportResolution::SaveAsFamilyVariant),
+                ImportChoiceDto::UpdateExisting => Some(ImportResolution::UpdateExisting),
+            };
+
+            let mut input = prepare_save_input(
+                catalog_index,
+                entry.doc.clone(),
+                SourceType::Shared,
+                ExtractionEngine::RustHeuristic,
+            )?;
+            input.shared_by = bundle.shared_by.clone();
+
+            let outcome = db
+                .import_shared_recipe(&input, resolution)
+                .map_err(|err| match err {
+                    DbError::ImportConflictUnresolved { existing_title, .. } => sharing_error(
+                        "conflict_unresolved",
+                        &format!("Elige qué hacer con «{existing_title}» antes de guardar."),
+                    ),
+                    other => TauriBoundaryError::Db(other.to_string()),
+                })?;
+
+            let stored: StoredRecipe = match outcome {
+                ImportOutcome::SavedNew(stored) => {
+                    result.saved_new += 1;
+                    stored
+                }
+                ImportOutcome::SavedAsVariant(stored) => {
+                    result.saved_as_variant += 1;
+                    stored
+                }
+                ImportOutcome::UpdatedExisting(stored) => {
+                    result.updated += 1;
+                    stored
+                }
+                ImportOutcome::SkippedIdentical { .. } => {
+                    result.already_present += 1;
+                    continue;
+                }
+                ImportOutcome::Cancelled => {
+                    result.skipped += 1;
+                    continue;
+                }
+            };
+
+            index_recipe_embedding(db, embedder, &stored)?;
+            if let Some(cover) = entry
+                .cover_webp
+                .as_deref()
+                .and_then(cover_data_url_from_bytes)
+            {
+                cover_images.insert(stored.doc.id.clone(), cover);
+            }
+            result.saved.push(map_stored_to_card(stored, cover_images));
+        }
+
+        pending_imports.remove(position);
+        Ok(result)
+    }
+
+    /// Crea un buzón de libro familiar y lo registra en el servidor para que la invitación funcione.
+    pub async fn create_collaborative_mailbox_via_relay(
+        &self,
+        box_id: &str,
+    ) -> Result<String, TauriBoundaryError> {
+        let invite = self.create_collaborative_mailbox(box_id)?;
+        let (base_url, request) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let clean_box = box_id.trim();
+            let keypair = guard
+                .mailboxes
+                .get(clean_box)
+                .ok_or(TauriBoundaryError::StatePoisoned)?;
+            (
+                guard.relay_base_url.clone(),
+                RegisterMailboxRequest {
+                    box_id: clean_box.to_string(),
+                    xwing_pubkey_b64: recetario_crypto::encode_base64url(
+                        keypair.public_key_bytes(),
+                    ),
+                    owner_token_hash_b64: None,
+                },
+            )
+        };
+
+        let registered = match http_client()?
+            .post(format!("{base_url}/v1/mailbox"))
+            .json(&request)
+            .send()
+            .await
+        {
+            Ok(response) => response.status().is_success(),
+            Err(_) => false,
+        };
+        if !registered {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard.mailboxes.remove(box_id.trim());
+            guard.last_mailbox_invite = None;
+            return Err(sharing_error(
+                "mailbox_not_registered",
+                "No se pudo crear el buzón en el servidor. Comprueba tu conexión a internet e inténtalo de nuevo.",
+            ));
+        }
+        Ok(invite)
+    }
+
+    /// Envía una receta al buzón de un libro familiar a partir de su enlace de invitación.
+    ///
+    /// Descarga la clave pública del buzón, comprueba que coincide con la huella del enlace y sube la
+    /// receta cifrada. Devuelve el identificador del buzón y el tamaño del sobre.
+    pub async fn submit_to_mailbox_via_relay(
+        &self,
+        invite_url: &str,
+        recipe: &RecipeDocV1,
+    ) -> Result<(String, usize), TauriBoundaryError> {
+        let invalid_invite = || {
+            sharing_error(
+                "invalid_invite",
+                "Esto no parece un enlace de invitación a un libro familiar. Copia el enlace completo, hasta el final.",
+            )
+        };
+        let (origin, box_id, pk_hash) =
+            parse_mailbox_invite(invite_url).ok_or_else(invalid_invite)?;
+        if !is_allowed_server_origin(&origin) {
+            return Err(invalid_invite());
+        }
+        recipe
+            .validate()
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
+        let recipe_bytes = serde_json::to_vec(recipe)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+        let client = http_client()?;
+        let pubkey_response = client
+            .get(format!("{origin}/v1/mailbox/{box_id}/pubkey"))
+            .send()
+            .await
+            .map_err(|_| offline_error())?;
+        if !pubkey_response.status().is_success() {
+            return Err(sharing_error(
+                "mailbox_not_found",
+                "Este libro familiar ya no admite recetas: la invitación no existe o se ha cerrado.",
+            ));
+        }
+        let pubkey = read_body_bounded(pubkey_response, MAX_MAILBOX_PUBKEY_BYTES).await?;
+
+        let envelope = verify_and_seal_for_mailbox(&pubkey, &pk_hash, &box_id, &recipe_bytes)
+            .map_err(|err| match err {
+                CryptoError::MailboxPublicKeyMitmDetected => sharing_error(
+                    "mailbox_key_mismatch",
+                    "La invitación no coincide con el buzón del servidor. No se ha enviado nada: pide una invitación nueva.",
+                ),
+                other => TauriBoundaryError::CryptoOrBackup(other.to_string()),
+            })?;
+        let envelope_len = envelope.len();
+
+        let submit_response = client
+            .post(format!("{origin}/v1/mailbox/{box_id}/items"))
+            .header("content-type", "application/octet-stream")
+            .body(envelope)
+            .send()
+            .await
+            .map_err(|_| offline_error())?;
+        if !submit_response.status().is_success() {
+            return Err(offline_error());
+        }
+        Ok((box_id, envelope_len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_https_or_loopback_http_servers_are_contacted() {
+        for allowed in [
+            "https://cocinametu.es",
+            "https://recetas.example.org:8443",
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://localhost",
+            "http://[::1]:8787",
+        ] {
+            assert!(is_allowed_server_origin(allowed), "{allowed}");
+        }
+        for rejected in [
+            "",
+            "cocinametu.es",
+            "http://cocinametu.es",
+            "http://192.168.1.21:8787",
+            "http://127.0.0.1.evil.example",
+            "http://localhost:80@evil.example",
+            "http://localhost:8787/ruta",
+            "http://localhost:",
+            "https://",
+            "https://user@cocinametu.es",
+            "https://cocinametu.es/ruta",
+            "ftp://127.0.0.1",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_allowed_server_origin(rejected), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn mailbox_invites_are_split_and_malformed_ones_rejected() {
+        assert_eq!(
+            parse_mailbox_invite(" https://cocinametu.es/m/libro-abuela#huella_1-2 "),
+            Some((
+                "https://cocinametu.es".to_string(),
+                "libro-abuela".to_string(),
+                "huella_1-2".to_string()
+            ))
+        );
+        for rejected in [
+            "https://cocinametu.es/m/libro-abuela",
+            "https://cocinametu.es/m/#huella",
+            "https://cocinametu.es/s/abc#clave",
+            "libro-abuela#huella",
+        ] {
+            assert_eq!(parse_mailbox_invite(rejected), None, "{rejected}");
+        }
+    }
+}

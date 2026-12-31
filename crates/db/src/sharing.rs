@@ -1,0 +1,840 @@
+//! Importación de recetas compartidas con resolución de duplicados y variantes (`SHARING_SPEC.md` §5),
+//! historial de versiones sustituidas y registro local de enlaces web activos (Canal A).
+
+use recetario_domain::{
+    detect_import_conflict, new_uuid_v7, plan_import, ExistingRecipeRef, ImportPlan, RecipeDocV1,
+};
+pub use recetario_domain::{ConflictMatch, ImportConflict, ImportResolution};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+
+use crate::{current_unix_timestamp, Database, DbError, SaveRecipeInput, StoredRecipe};
+
+/// Lo que ocurrió con una receta al importarla.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum ImportOutcome {
+    SavedNew(StoredRecipe),
+    SkippedIdentical { existing_recipe_id: String },
+    SavedAsVariant(StoredRecipe),
+    UpdatedExisting(StoredRecipe),
+    Cancelled,
+}
+
+impl ImportOutcome {
+    /// Receta guardada o actualizada por la importación, si la hubo.
+    pub fn stored_recipe(&self) -> Option<&StoredRecipe> {
+        match self {
+            Self::SavedNew(r) | Self::SavedAsVariant(r) | Self::UpdatedExisting(r) => Some(r),
+            Self::SkippedIdentical { .. } | Self::Cancelled => None,
+        }
+    }
+}
+
+/// Versión anterior de una receta, conservada al actualizarla desde una importación.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeHistoryEntry {
+    pub id: String,
+    pub recipe_id: String,
+    pub doc: RecipeDocV1,
+    pub shared_by: Option<String>,
+    pub reason: String,
+    pub replaced_at: i64,
+}
+
+/// Enlace web cifrado creado en este dispositivo. `delete_secret_b64` no debe salir del dispositivo
+/// salvo en la cabecera `X-Delete-Secret` al anular el enlace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareLinkRecord {
+    pub share_id: String,
+    pub relay_base_url: String,
+    pub share_url: String,
+    pub recipe_ids: Vec<String>,
+    pub bundle_title: Option<String>,
+    pub shared_by: Option<String>,
+    pub public_hint_title: Option<String>,
+    pub delete_secret_b64: String,
+    pub byte_length: u64,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+impl Database {
+    /// Compara una receta entrante con el recetario local (`SHARING_SPEC.md` §5.3).
+    ///
+    /// SQL preselecciona las recetas activas con el mismo `id` o el mismo `slug`, más sus variantes
+    /// familiares; la decisión la toma `recetario_domain::detect_import_conflict`, la misma regla que
+    /// usa el navegador.
+    pub fn detect_import_conflict(
+        &self,
+        incoming: &RecipeDocV1,
+    ) -> Result<ImportConflict, DbError> {
+        let candidates = self.load_conflict_candidates(incoming)?;
+        let refs: Vec<ExistingRecipeRef<'_>> = candidates
+            .iter()
+            .map(|stored| ExistingRecipeRef {
+                doc: &stored.doc,
+                variant_of_recipe_id: stored.variant_of_recipe_id.as_deref(),
+            })
+            .collect();
+        Ok(detect_import_conflict(incoming, &refs))
+    }
+
+    /// Importa una receta recibida por compartición aplicando la resolución elegida.
+    ///
+    /// - Sin conflicto: la guarda tal cual.
+    /// - Contenido idéntico: no escribe nada.
+    /// - Con cambios: exige `resolution`; sin ella devuelve `DbError::ImportConflictUnresolved`.
+    ///
+    /// `input.shared_by` se conserva como atribución en la receta guardada. Cada caso se escribe en
+    /// una única transacción.
+    pub fn import_shared_recipe(
+        &mut self,
+        input: &SaveRecipeInput,
+        resolution: Option<ImportResolution>,
+    ) -> Result<ImportOutcome, DbError> {
+        input.doc.validate()?;
+        let conflict = self.detect_import_conflict(&input.doc)?;
+
+        match plan_import(&input.doc, &conflict, resolution) {
+            ImportPlan::SaveNew { doc } => {
+                let mut to_save = input.clone();
+                to_save.doc = doc;
+                let tx = self.conn.transaction()?;
+                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
+                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
+                tx.commit()?;
+                Ok(ImportOutcome::SavedNew(stored))
+            }
+            ImportPlan::SkipIdentical { existing_recipe_id } => {
+                Ok(ImportOutcome::SkippedIdentical { existing_recipe_id })
+            }
+            ImportPlan::NeedsResolution {
+                existing_recipe_id,
+                existing_title,
+            } => Err(DbError::ImportConflictUnresolved {
+                existing_recipe_id,
+                existing_title,
+            }),
+            ImportPlan::Cancel => Ok(ImportOutcome::Cancelled),
+            ImportPlan::SaveAsVariant {
+                doc,
+                variant_of_recipe_id,
+            } => {
+                let mut to_save = input.clone();
+                to_save.doc = doc;
+                to_save.variant_of_recipe_id = Some(variant_of_recipe_id);
+                let tx = self.conn.transaction()?;
+                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
+                tx.commit()?;
+                Ok(ImportOutcome::SavedAsVariant(stored))
+            }
+            ImportPlan::UpdateExisting {
+                doc,
+                existing_recipe_id,
+            } => {
+                let Some(existing) = self.get_recipe(&existing_recipe_id)? else {
+                    return Err(DbError::ImportConflictUnresolved {
+                        existing_title: input.doc.title.clone(),
+                        existing_recipe_id,
+                    });
+                };
+                let mut to_save = input.clone();
+                to_save.doc = doc;
+                // La valoración y el vínculo de variante son datos locales del usuario: se conservan.
+                to_save.family_rating = input.family_rating.or(existing.family_rating);
+                to_save.variant_of_recipe_id = existing.variant_of_recipe_id.clone();
+
+                let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
+                let tx = self.conn.transaction()?;
+                tx.execute(
+                    "INSERT INTO recipe_history (id, recipe_id, raw_json, shared_by, reason, replaced_at)
+                     VALUES (?1, ?2, ?3, ?4, 'import_update', ?5)",
+                    params![
+                        new_uuid_v7(),
+                        existing_recipe_id,
+                        serde_json::to_string(&existing.doc)?,
+                        existing.shared_by,
+                        now,
+                    ],
+                )?;
+                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
+                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
+                tx.commit()?;
+                Ok(ImportOutcome::UpdatedExisting(stored))
+            }
+        }
+    }
+
+    /// Versiones anteriores de una receta, de la más reciente a la más antigua.
+    pub fn list_recipe_history(&self, recipe_id: &str) -> Result<Vec<RecipeHistoryEntry>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, recipe_id, raw_json, shared_by, reason, replaced_at
+             FROM recipe_history
+             WHERE recipe_id = ?1
+             ORDER BY replaced_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![recipe_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter()
+            .map(
+                |(id, recipe_id, raw_json, shared_by, reason, replaced_at)| {
+                    Ok(RecipeHistoryEntry {
+                        id,
+                        recipe_id,
+                        doc: serde_json::from_str(&raw_json)?,
+                        shared_by,
+                        reason,
+                        replaced_at,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Registra un enlace web cifrado recién creado junto con su secreto de borrado.
+    pub fn insert_share_link(&mut self, link: &ShareLinkRecord) -> Result<(), DbError> {
+        let byte_length =
+            i64::try_from(link.byte_length).map_err(|e| DbError::NumericConversion {
+                column: "byte_length".to_string(),
+                detail: e.to_string(),
+            })?;
+        self.conn.execute(
+            "INSERT INTO share_links (
+                share_id, relay_base_url, share_url, recipe_ids_json, bundle_title, shared_by,
+                public_hint_title, delete_secret_b64, byte_length, created_at, expires_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(share_id) DO UPDATE SET
+                relay_base_url = excluded.relay_base_url,
+                share_url = excluded.share_url,
+                recipe_ids_json = excluded.recipe_ids_json,
+                bundle_title = excluded.bundle_title,
+                shared_by = excluded.shared_by,
+                public_hint_title = excluded.public_hint_title,
+                delete_secret_b64 = excluded.delete_secret_b64,
+                byte_length = excluded.byte_length,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at",
+            params![
+                link.share_id,
+                link.relay_base_url,
+                link.share_url,
+                serde_json::to_string(&link.recipe_ids)?,
+                link.bundle_title,
+                link.shared_by,
+                link.public_hint_title,
+                link.delete_secret_b64,
+                byte_length,
+                link.created_at,
+                link.expires_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Enlaces no caducados en `now_unix`, del más reciente al más antiguo. Con `recipe_id`, solo los
+    /// que incluyen esa receta.
+    pub fn list_active_share_links(
+        &self,
+        now_unix: i64,
+        recipe_id: Option<&str>,
+    ) -> Result<Vec<ShareLinkRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT share_id FROM share_links WHERE expires_at > ?1 ORDER BY created_at DESC, share_id ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![now_unix], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut links = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(link) = self.get_share_link(&id)? {
+                let included = recipe_id.is_none_or(|rid| link.recipe_ids.iter().any(|r| r == rid));
+                if included {
+                    links.push(link);
+                }
+            }
+        }
+        Ok(links)
+    }
+
+    pub fn get_share_link(&self, share_id: &str) -> Result<Option<ShareLinkRecord>, DbError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT share_id, relay_base_url, share_url, recipe_ids_json, bundle_title, shared_by,
+                        public_hint_title, delete_secret_b64, byte_length, created_at, expires_at
+                 FROM share_links WHERE share_id = ?1",
+                params![share_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, i64>(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            share_id,
+            relay_base_url,
+            share_url,
+            recipe_ids_json,
+            bundle_title,
+            shared_by,
+            public_hint_title,
+            delete_secret_b64,
+            byte_length,
+            created_at,
+            expires_at,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        Ok(Some(ShareLinkRecord {
+            share_id,
+            relay_base_url,
+            share_url,
+            recipe_ids: serde_json::from_str(&recipe_ids_json)?,
+            bundle_title,
+            shared_by,
+            public_hint_title,
+            delete_secret_b64,
+            byte_length: u64::try_from(byte_length).map_err(|e| DbError::NumericConversion {
+                column: "byte_length".to_string(),
+                detail: e.to_string(),
+            })?,
+            created_at,
+            expires_at,
+        }))
+    }
+
+    /// Elimina el registro local de un enlace (tras anularlo en el servidor). Devuelve si existía.
+    pub fn delete_share_link(&mut self, share_id: &str) -> Result<bool, DbError> {
+        let affected = self.conn.execute(
+            "DELETE FROM share_links WHERE share_id = ?1",
+            params![share_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Elimina los registros de enlaces ya caducados en `now_unix`. Devuelve cuántos borró.
+    pub fn purge_expired_share_links(&mut self, now_unix: i64) -> Result<usize, DbError> {
+        Ok(self.conn.execute(
+            "DELETE FROM share_links WHERE expires_at <= ?1",
+            params![now_unix],
+        )?)
+    }
+
+    /// Recetas activas que pueden ser la misma que `incoming`: mismo `id`, mismo `slug`, o variante
+    /// familiar de alguna de esas.
+    fn load_conflict_candidates(
+        &self,
+        incoming: &RecipeDocV1,
+    ) -> Result<Vec<StoredRecipe>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM recipes
+             WHERE deleted_at IS NULL
+               AND (
+                    id = ?1
+                 OR slug = ?2
+                 OR variant_of_recipe_id IN (
+                        SELECT id FROM recipes
+                        WHERE deleted_at IS NULL AND (id = ?1 OR slug = ?2)
+                    )
+               )
+             ORDER BY updated_at DESC, id ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![incoming.id, incoming.slug()], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut candidates = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(stored) = self.get_recipe(&id)? {
+                candidates.push(stored);
+            }
+        }
+        Ok(candidates)
+    }
+}
+
+/// `recipe_ingredients.id` es clave primaria global. Un paquete recibido puede traer identificadores de
+/// ingrediente que ya usa otra receta local (por ejemplo, una copia de la misma receta de origen): esos
+/// identificadores se regeneran para que la inserción no falle.
+fn regenerate_colliding_ingredient_ids(
+    tx: &Transaction<'_>,
+    doc: &mut RecipeDocV1,
+) -> Result<(), DbError> {
+    let mut stmt =
+        tx.prepare("SELECT 1 FROM recipe_ingredients WHERE id = ?1 AND recipe_id != ?2 LIMIT 1")?;
+    let recipe_id = doc.id.clone();
+    for ingredient in &mut doc.ingredients {
+        let collides = stmt
+            .query_row(params![ingredient.id, recipe_id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+            .is_some();
+        if collides {
+            ingredient.id = new_uuid_v7();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use recetario_domain::{
+        Difficulty, DishCategory, FlavorProfile, IngredientItem, ScalingMode, SourceType, StepItem,
+    };
+
+    use super::*;
+
+    fn croquetas() -> RecipeDocV1 {
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Croquetas de la Abuela".to_string(),
+            author_note: Some("La bechamel, sin prisa".to_string()),
+            servings_base: 4,
+            prep_minutes: 40,
+            cook_minutes: 15,
+            difficulty: Difficulty::Medium,
+            category: DishCategory::Starter,
+            flavors: FlavorProfile {
+                sweet: 0,
+                salty: 3,
+                sour: 0,
+                bitter: 0,
+                umami: 4,
+                spicy: 0,
+            },
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "500 ml de leche entera".to_string(),
+                    canonical_food_id: Some("leche_entera".to_string()),
+                    quantity_value: Some(500.0),
+                    quantity_unit: Some("ml".to_string()),
+                    normalized_grams: Some(515.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "150 g de jamón serrano picado".to_string(),
+                    canonical_food_id: Some("jamon_serrano".to_string()),
+                    quantity_value: Some(150.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(150.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+            ],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocer la bechamel 20 minutos removiendo.".to_string(),
+                timer_seconds: Some(1200),
+                temperature_celsius: None,
+            }],
+        }
+    }
+
+    fn shared_input(doc: RecipeDocV1, shared_by: &str) -> SaveRecipeInput {
+        let mut input = SaveRecipeInput::from_doc(doc);
+        input.source_type = SourceType::Shared;
+        input.shared_by = Some(shared_by.to_string());
+        input
+    }
+
+    #[test]
+    fn new_recipe_is_saved_with_attribution_and_exact_duplicate_is_skipped() {
+        let mut db = Database::open_in_memory().expect("db");
+        let doc = croquetas();
+
+        assert_eq!(
+            db.detect_import_conflict(&doc).expect("detect"),
+            ImportConflict::New
+        );
+        let outcome = db
+            .import_shared_recipe(&shared_input(doc.clone(), "Abuela Lola"), None)
+            .expect("import new");
+        let ImportOutcome::SavedNew(stored) = outcome else {
+            panic!("se esperaba SavedNew, recibido {outcome:?}");
+        };
+        assert_eq!(stored.doc, doc);
+        assert_eq!(stored.shared_by.as_deref(), Some("Abuela Lola"));
+        assert_eq!(stored.source_type, SourceType::Shared);
+
+        let reloaded = db.get_recipe(&doc.id).expect("get").expect("exists");
+        assert_eq!(reloaded.shared_by.as_deref(), Some("Abuela Lola"));
+        assert_eq!(reloaded.variant_of_recipe_id, None);
+
+        // Segundo intento con el mismo contenido byte a byte: no se escribe nada.
+        assert_eq!(
+            db.detect_import_conflict(&doc).expect("detect"),
+            ImportConflict::Identical {
+                existing_recipe_id: doc.id.clone()
+            }
+        );
+        let again = db
+            .import_shared_recipe(&shared_input(doc.clone(), "Otra persona"), None)
+            .expect("import duplicate");
+        assert_eq!(
+            again,
+            ImportOutcome::SkippedIdentical {
+                existing_recipe_id: doc.id.clone()
+            }
+        );
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+        let untouched = db.get_recipe(&doc.id).expect("get").expect("exists");
+        assert_eq!(untouched.shared_by.as_deref(), Some("Abuela Lola"));
+    }
+
+    #[test]
+    fn changed_recipe_requires_resolution_and_can_be_saved_as_family_variant() {
+        let mut db = Database::open_in_memory().expect("db");
+        let original = croquetas();
+        db.save_recipe(&SaveRecipeInput::from_doc(original.clone()))
+            .expect("save local");
+
+        let mut adjusted = original.clone();
+        adjusted.ingredients[1].quantity_value = Some(200.0);
+        adjusted.ingredients[1].display_text = "200 g de jamón serrano picado".to_string();
+
+        assert_eq!(
+            db.detect_import_conflict(&adjusted).expect("detect"),
+            ImportConflict::Changed {
+                existing_recipe_id: original.id.clone(),
+                existing_title: original.title.clone(),
+                matched_by: ConflictMatch::RecipeId,
+            }
+        );
+
+        // Sin decisión del usuario no se toca nada.
+        let unresolved = db.import_shared_recipe(&shared_input(adjusted.clone(), "Mamá"), None);
+        assert_eq!(
+            unresolved,
+            Err(DbError::ImportConflictUnresolved {
+                existing_recipe_id: original.id.clone(),
+                existing_title: original.title.clone(),
+            })
+        );
+        let cancelled = db
+            .import_shared_recipe(
+                &shared_input(adjusted.clone(), "Mamá"),
+                Some(ImportResolution::Cancel),
+            )
+            .expect("cancel");
+        assert_eq!(cancelled, ImportOutcome::Cancelled);
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+
+        let outcome = db
+            .import_shared_recipe(
+                &shared_input(adjusted.clone(), "Mamá"),
+                Some(ImportResolution::SaveAsFamilyVariant),
+            )
+            .expect("variant");
+        let ImportOutcome::SavedAsVariant(variant) = outcome else {
+            panic!("se esperaba SavedAsVariant, recibido {outcome:?}");
+        };
+        assert_ne!(variant.doc.id, original.id);
+        assert_eq!(
+            variant.variant_of_recipe_id.as_deref(),
+            Some(original.id.as_str())
+        );
+        assert_eq!(variant.shared_by.as_deref(), Some("Mamá"));
+        assert!(variant.doc.has_same_content_ignoring_ids(&adjusted));
+
+        // La receta local queda intacta y sin atribución ajena.
+        let local = db.get_recipe(&original.id).expect("get").expect("exists");
+        assert_eq!(local.doc, original);
+        assert_eq!(local.shared_by, None);
+        assert_eq!(db.list_active_recipes().expect("list").len(), 2);
+        assert!(db
+            .list_recipe_history(&original.id)
+            .expect("history")
+            .is_empty());
+
+        // Reimportar la misma versión ajustada ya no pregunta: coincide con la variante guardada.
+        assert_eq!(
+            db.detect_import_conflict(&adjusted).expect("detect"),
+            ImportConflict::Identical {
+                existing_recipe_id: variant.doc.id.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn update_existing_replaces_in_place_and_keeps_previous_version_in_history() {
+        let mut db = Database::open_in_memory().expect("db");
+        let original = croquetas();
+        let mut local_input = SaveRecipeInput::from_doc(original.clone());
+        local_input.family_rating = Some(5);
+        local_input.timestamp_unix = Some(1_000);
+        db.save_recipe(&local_input).expect("save local");
+        db.connection()
+            .execute(
+                "UPDATE recipes SET times_cooked = 7 WHERE id = ?1",
+                params![original.id],
+            )
+            .expect("times cooked");
+
+        let mut with_note = original.clone();
+        with_note.author_note = Some("Añadir nuez moscada al final".to_string());
+        let mut incoming = shared_input(with_note.clone(), "Tía Carmen");
+        incoming.timestamp_unix = Some(2_000);
+
+        let outcome = db
+            .import_shared_recipe(&incoming, Some(ImportResolution::UpdateExisting))
+            .expect("update");
+        let ImportOutcome::UpdatedExisting(updated) = outcome else {
+            panic!("se esperaba UpdatedExisting, recibido {outcome:?}");
+        };
+        assert_eq!(updated.doc, with_note);
+        assert_eq!(updated.shared_by.as_deref(), Some("Tía Carmen"));
+        assert_eq!(updated.family_rating, Some(5));
+        assert_eq!(updated.times_cooked, 7);
+        assert_eq!(updated.created_at, 1_000);
+        assert_eq!(updated.updated_at, 2_000);
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+
+        let history = db.list_recipe_history(&original.id).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].doc, original);
+        assert_eq!(history[0].shared_by, None);
+        assert_eq!(history[0].reason, "import_update");
+        assert_eq!(history[0].replaced_at, 2_000);
+
+        // Ahora la versión recibida es la local: volver a importarla es un duplicado exacto.
+        assert_eq!(
+            db.detect_import_conflict(&with_note).expect("detect"),
+            ImportConflict::Identical {
+                existing_recipe_id: original.id.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn same_slug_and_title_with_other_id_is_matched_and_updated_under_local_id() {
+        let mut db = Database::open_in_memory().expect("db");
+        let local = croquetas();
+        db.save_recipe(&SaveRecipeInput::from_doc(local.clone()))
+            .expect("save local");
+
+        // Misma receta copiada en otro dispositivo: otros identificadores, mismo contenido.
+        let same_content_other_ids = local.rekeyed_copy();
+        assert_eq!(
+            db.detect_import_conflict(&same_content_other_ids)
+                .expect("detect"),
+            ImportConflict::Identical {
+                existing_recipe_id: local.id.clone()
+            }
+        );
+
+        // Otros identificadores y cantidades ajustadas: conflicto por slug + título.
+        let mut adjusted = local.rekeyed_copy();
+        adjusted.servings_base = 6;
+        assert_eq!(
+            db.detect_import_conflict(&adjusted).expect("detect"),
+            ImportConflict::Changed {
+                existing_recipe_id: local.id.clone(),
+                existing_title: local.title.clone(),
+                matched_by: ConflictMatch::SlugAndTitle,
+            }
+        );
+
+        let outcome = db
+            .import_shared_recipe(
+                &shared_input(adjusted.clone(), "Primo Luis"),
+                Some(ImportResolution::UpdateExisting),
+            )
+            .expect("update by slug");
+        let ImportOutcome::UpdatedExisting(updated) = outcome else {
+            panic!("se esperaba UpdatedExisting, recibido {outcome:?}");
+        };
+        assert_eq!(updated.doc.id, local.id);
+        assert_eq!(updated.doc.servings_base, 6);
+        assert!(updated.doc.has_same_content_ignoring_ids(&adjusted));
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+        assert!(db.get_recipe(&adjusted.id).expect("get").is_none());
+
+        // Un título distinto con el mismo slug no cuenta como la misma receta.
+        let mut other_title = croquetas();
+        other_title.title = "Croquetas de la abuela".to_string();
+        assert_eq!(other_title.slug(), local.slug());
+        assert_eq!(
+            db.detect_import_conflict(&other_title).expect("detect"),
+            ImportConflict::New
+        );
+    }
+
+    #[test]
+    fn new_import_survives_ingredient_ids_already_used_by_another_recipe() {
+        let mut db = Database::open_in_memory().expect("db");
+        let local = croquetas();
+        db.save_recipe(&SaveRecipeInput::from_doc(local.clone()))
+            .expect("save local");
+
+        // Otra receta (otro id y título) que reutiliza los identificadores de ingrediente de la local.
+        let mut incoming = local.clone();
+        incoming.id = new_uuid_v7();
+        incoming.title = "Croquetas de cocido".to_string();
+
+        let outcome = db
+            .import_shared_recipe(&shared_input(incoming.clone(), "Abuela Lola"), None)
+            .expect("import with colliding ingredient ids");
+        let ImportOutcome::SavedNew(stored) = outcome else {
+            panic!("se esperaba SavedNew, recibido {outcome:?}");
+        };
+        assert_eq!(stored.doc.id, incoming.id);
+        assert!(stored.doc.has_same_content_ignoring_ids(&incoming));
+
+        // La receta local conserva sus ingredientes.
+        let reloaded_local = db.get_recipe(&local.id).expect("get").expect("exists");
+        assert_eq!(reloaded_local.doc, local);
+        let reloaded_new = db.get_recipe(&incoming.id).expect("get").expect("exists");
+        assert_eq!(reloaded_new.doc.ingredients.len(), 2);
+    }
+
+    #[test]
+    fn share_links_are_listed_filtered_revoked_and_purged() {
+        let mut db = Database::open_in_memory().expect("db");
+        let link = |share_id: &str, recipe_ids: &[&str], created_at: i64, expires_at: i64| {
+            ShareLinkRecord {
+                share_id: share_id.to_string(),
+                relay_base_url: "https://cocinametu.es".to_string(),
+                share_url: format!("https://cocinametu.es/s/{share_id}#clave"),
+                recipe_ids: recipe_ids.iter().map(ToString::to_string).collect(),
+                bundle_title: None,
+                shared_by: Some("Víctor".to_string()),
+                public_hint_title: None,
+                delete_secret_b64: format!("secreto-{share_id}"),
+                byte_length: 1_234,
+                created_at,
+                expires_at,
+            }
+        };
+
+        db.insert_share_link(&link("aa01", &["r1"], 100, 1_000))
+            .expect("insert");
+        db.insert_share_link(&link("bb02", &["r1", "r2"], 200, 2_000))
+            .expect("insert");
+        db.insert_share_link(&link("cc03", &["r3"], 300, 500))
+            .expect("insert");
+
+        let active = db.list_active_share_links(600, None).expect("list");
+        assert_eq!(
+            active
+                .iter()
+                .map(|l| l.share_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bb02", "aa01"]
+        );
+        let for_r2 = db
+            .list_active_share_links(600, Some("r2"))
+            .expect("list r2");
+        assert_eq!(for_r2.len(), 1);
+        assert_eq!(for_r2[0].share_id, "bb02");
+        assert_eq!(for_r2[0].delete_secret_b64, "secreto-bb02");
+        assert_eq!(for_r2[0].byte_length, 1_234);
+
+        assert!(db.delete_share_link("aa01").expect("delete"));
+        assert!(!db.delete_share_link("aa01").expect("delete again"));
+        assert!(db.get_share_link("aa01").expect("get").is_none());
+
+        assert_eq!(db.purge_expired_share_links(600).expect("purge"), 1);
+        assert!(db.get_share_link("cc03").expect("get").is_none());
+        assert!(db.get_share_link("bb02").expect("get").is_some());
+    }
+
+    #[test]
+    fn database_created_at_schema_v2_is_migrated_to_v3_keeping_recipes() {
+        let dir = std::env::temp_dir().join(format!("cocinametu-db-v3-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let path = dir.join("recetario.sqlite");
+
+        let doc = croquetas();
+        {
+            // Base de datos tal como la dejaba la versión anterior de la app (esquema 2).
+            let conn = rusqlite::Connection::open(&path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+            )
+            .expect("migrations table");
+            conn.execute_batch(include_str!("migrations.sql"))
+                .expect("v1");
+            conn.execute_batch(include_str!("migrations_v2.sql"))
+                .expect("v2");
+            conn.execute_batch(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1), (2, 1);",
+            )
+            .expect("versions");
+            conn.execute(
+                "INSERT INTO recipes (
+                    id, slug, title, author_note, source_type, source_url, extraction_engine,
+                    servings_base, prep_minutes, cook_minutes, difficulty, dish_category,
+                    flavor_profile_json, dietary_flags_json, nutrition_per_serving_json,
+                    times_cooked, family_rating, raw_json, created_at, updated_at, deleted_at
+                 ) VALUES (?1, ?2, ?3, NULL, 'manual', NULL, 'rust_heuristic', 4, 40, 15, 'medium',
+                           'starter', ?4, '[]', NULL, 0, NULL, ?5, 1, 1, NULL)",
+                params![
+                    doc.id,
+                    doc.slug(),
+                    doc.title,
+                    serde_json::to_string(&doc.flavors).expect("flavors"),
+                    serde_json::to_string(&doc).expect("raw"),
+                ],
+            )
+            .expect("legacy recipe row");
+        }
+
+        let db = Database::open(&path).expect("open and migrate");
+        let version: i32 = db
+            .connection()
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .expect("version");
+        assert_eq!(version, 3);
+
+        let migrated = db
+            .get_recipe(&doc.id)
+            .expect("get")
+            .expect("legacy recipe kept");
+        assert_eq!(migrated.doc.title, doc.title);
+        assert_eq!(migrated.shared_by, None);
+        assert_eq!(migrated.variant_of_recipe_id, None);
+        assert!(db
+            .list_active_share_links(0, None)
+            .expect("links")
+            .is_empty());
+
+        // Reabrir no vuelve a aplicar la migración (ALTER TABLE fallaría si lo hiciera).
+        drop(db);
+        Database::open(&path).expect("reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -2,13 +2,14 @@
   import {
     ActiveCookingView,
     CategoryIllustration,
+    ImportBundleModal,
     NutritionRingsCard,
     ServingsStepper,
     type NutritionPerServingView,
     type RecipeCardItem,
     type ScaledRecipe,
   } from '@recetario/ui-shared';
-  import type { WasmPwaBackend } from '../wasmBackend.js';
+  import type { SharedPackCards, WasmPwaBackend } from '../wasmBackend.js';
 
   interface Props {
     backend: WasmPwaBackend;
@@ -28,35 +29,62 @@
 
   let loading = $state(true);
   let errorMessage = $state<string | null>(null);
-  let recipeCard = $state<RecipeCardItem | null>(null);
+  let pack = $state<SharedPackCards | null>(null);
+  let selectedIndex = $state(0);
   let scaled = $state<ScaledRecipe | null>(null);
   let nutrition = $state<NutritionPerServingView | null>(null);
   let cookingMode = $state(false);
-  let statusBanner = $state<string | null>(null);
+  let importOpen = $state(false);
+  let savedSomething = $state(false);
 
-  async function loadSharedRecipe(): Promise<void> {
+  let recipeCard = $derived<RecipeCardItem | null>(pack?.recipes[selectedIndex] ?? null);
+  let recipeCount = $derived(pack?.recipes.length ?? 0);
+  /** La cabecera del envío solo aparece si hay varias recetas o se sabe quién las envía. */
+  let showPackHeader = $derived(recipeCount > 1 || Boolean(pack?.shared_by));
+  /** Enlace completo de esta página: es lo que abre la ventana de guardar. */
+  let pageLink = $derived(
+    typeof window !== 'undefined' ? window.location.href : `/s/${shareId}${fragmentHash}`,
+  );
+
+  /** Número de la última petición de `showRecipe`; descarta respuestas de una receta anterior. */
+  let showRecipeRequest = 0;
+
+  /** Carga cantidades y nutrición de la receta elegida dentro del envío. */
+  async function showRecipe(index: number, current: SharedPackCards): Promise<void> {
+    const card = current.recipes[index];
+    if (!card) return;
+    showRecipeRequest += 1;
+    const request = showRecipeRequest;
+    selectedIndex = index;
+    scaled = null;
+    nutrition = null;
+    const [sc, nut] = await Promise.all([
+      backend.scaleRecipe(card.doc, card.doc.servings_base),
+      backend.analyzeNutrition(card.doc),
+    ]);
+    // No se compara `pack` con `current`: `pack` es un proxy de estado y nunca es el mismo objeto.
+    if (request !== showRecipeRequest) return;
+    scaled = sc;
+    nutrition = nut;
+  }
+
+  async function loadSharedPack(): Promise<void> {
     loading = true;
     errorMessage = null;
+    pack = null;
     try {
       const cleanKey = fragmentHash.replace(/^#/, '').trim();
       if (!cleanKey) {
-        throw new Error(
-          'Falta la clave de descifrado en el fragmento #key de la URL (el servidor nunca recibe la clave).',
-        );
+        throw new Error('A este enlace le falta una parte. Pide que te lo envíen otra vez completo.');
       }
-      const decrypted = await backend.decryptPublicShareRoute(shareId, cleanKey);
-      recipeCard = decrypted;
-      const [sc, nut] = await Promise.all([
-        backend.scaleRecipe(decrypted.doc, decrypted.doc.servings_base),
-        backend.analyzeNutrition(decrypted.doc),
-      ]);
-      scaled = sc;
-      nutrition = nut;
+      const opened = await backend.decryptPublicShareRoute(shareId, cleanKey);
+      pack = opened;
+      await showRecipe(0, opened);
     } catch (err) {
       errorMessage =
-        err instanceof Error
+        err instanceof Error && !err.message.trim().startsWith('{')
           ? err.message
-          : 'No se pudo descifrar el enlace compartido en el navegador.';
+          : 'No se ha podido abrir. Comprueba que el enlace esté completo.';
     } finally {
       loading = false;
     }
@@ -65,7 +93,7 @@
   $effect(() => {
     void shareId;
     void fragmentHash;
-    void loadSharedRecipe();
+    void loadSharedPack();
   });
 
   async function handleServingsChange(nextServings: number): Promise<void> {
@@ -73,24 +101,11 @@
     scaled = await backend.scaleRecipe(recipeCard.doc, nextServings);
   }
 
-  function exportRecipeJson(): void {
-    if (!recipeCard) return;
-    const blob = new Blob([JSON.stringify(recipeCard.doc, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${recipeCard.slug}.recipe.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    statusBanner = `Receta exportada localmente como ${recipeCard.slug}.recipe.json`;
-  }
-
-  async function saveIntoPrivateWorkspace(): Promise<void> {
-    if (!recipeCard) return;
-    await backend.savePublicRecipeToWorkspace(recipeCard);
-    onSavedToPrivateApp();
+  function closeImport(): void {
+    importOpen = false;
+    if (savedSomething) {
+      onSavedToPrivateApp();
+    }
   }
 </script>
 
@@ -105,36 +120,77 @@
 {:else}
   <div class="share-page">
     <header class="share-topbar">
-      <button type="button" class="btn-pill btn-neutral" onclick={onGoHome}>
-        ← Portada cocinametu.es
-      </button>
-      <span class="badge-pill badge-mint">
-        🔐 Descifrado XChaCha20-Poly1305 en tu navegador (`#key` nunca sale del cliente)
-      </span>
+      <button type="button" class="btn-pill btn-neutral" onclick={onGoHome}>← Inicio</button>
+      <span class="badge-pill badge-mint">Privado: solo se puede leer con este enlace</span>
     </header>
-
-    {#if statusBanner}
-      <div class="bento-card bento-mint status-banner" role="status" aria-live="polite">
-        {statusBanner}
-      </div>
-    {/if}
 
     {#if loading}
       <section class="bento-card state-card" aria-live="polite">
-        <h1>Descifrando receta familiar en WebAssembly...</h1>
-        <p>Verificando etiqueta Poly1305 y descomprimiendo en memoria local.</p>
+        <h1>Abriendo…</h1>
+        <p>Un momento, estamos preparando lo que te han enviado.</p>
       </section>
     {:else if errorMessage}
       <section class="bento-card bento-berry state-card" role="alert">
-        <h1>No se pudo abrir el enlace `#key`</h1>
+        <h1>No se ha podido abrir el enlace</h1>
         <p>{errorMessage}</p>
         <div class="actions-row">
           <button type="button" class="btn-pill btn-primary-tangerine" onclick={onGoHome}>
-            Volver a cocinametu.es
+            Ir al inicio
           </button>
         </div>
       </section>
-    {:else if recipeCard}
+    {:else if pack && recipeCard}
+      {#if showPackHeader}
+        <section class="bento-card pack-header" aria-labelledby="pack-title">
+          <div class="pack-heading">
+            <h1 id="pack-title">
+              {#if recipeCount > 1}
+                {pack.bundle_title ?? `${recipeCount} recetas`}
+              {:else}
+                Te han enviado una receta
+              {/if}
+            </h1>
+            <div class="meta-pills">
+              {#if pack.shared_by}
+                <span class="badge-pill badge-berry">De: {pack.shared_by}</span>
+              {/if}
+              {#if recipeCount > 1}
+                <span class="badge-pill badge-saffron">{recipeCount} recetas</span>
+              {/if}
+            </div>
+          </div>
+
+          {#if recipeCount > 1}
+            <ul class="pack-list" aria-label="Recetas de este envío">
+              {#each pack.recipes as entry, index (entry.doc.id)}
+                <li>
+                  <button
+                    type="button"
+                    class="pack-item {index === selectedIndex ? 'is-selected' : ''}"
+                    aria-pressed={index === selectedIndex}
+                    onclick={() => {
+                      if (pack) void showRecipe(index, pack);
+                    }}
+                  >
+                    <span class="pack-thumb bento-saffron">
+                      {#if entry.cover_data_url}
+                        <img src={entry.cover_data_url} alt="" />
+                      {:else}
+                        <CategoryIllustration category={entry.doc.category} size={32} />
+                      {/if}
+                    </span>
+                    <span class="pack-item-text">
+                      <strong>{entry.doc.title}</strong>
+                      <span>{entry.total_minutes} min · {entry.doc.servings_base} raciones</span>
+                    </span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </section>
+      {/if}
+
       <main class="share-grid" id="shared-recipe-main">
         <article class="bento-card recipe-main-card">
           <div class="hero-header">
@@ -147,12 +203,14 @@
             </div>
             <div class="title-col">
               <div class="meta-pills">
-                <span class="badge-pill badge-tangerine">{recipeCard.total_minutes} min totales</span>
+                <span class="badge-pill badge-tangerine">{recipeCard.total_minutes} min</span>
                 <span class="badge-pill badge-saffron">
-                  {recipeCard.doc.servings_base} raciones base
+                  {recipeCard.doc.servings_base} raciones
                 </span>
               </div>
-              <h1>{recipeCard.doc.title}</h1>
+              <svelte:element this={showPackHeader ? 'h2' : 'h1'} class="recipe-title">
+                {recipeCard.doc.title}
+              </svelte:element>
               {#if recipeCard.doc.author_note}
                 <blockquote class="family-note">
                   «{recipeCard.doc.author_note}»
@@ -172,27 +230,28 @@
                 type="button"
                 class="btn-pill btn-primary-tangerine"
                 onclick={() => {
-                  cookingMode = true;
+                  importOpen = true;
                 }}
               >
-                🍳 Modo Cocina (WakeLock)
-              </button>
-              <button type="button" class="btn-pill btn-neutral" onclick={exportRecipeJson}>
-                ⬇ Exportar JSON
+                {recipeCount > 1 ? 'Guardar en mi recetario…' : 'Guardar en mi recetario'}
               </button>
               <button
                 type="button"
-                class="btn-pill btn-soft-mint"
-                onclick={() => void saveIntoPrivateWorkspace()}
+                class="btn-pill btn-neutral"
+                onclick={() => {
+                  cookingMode = true;
+                }}
               >
-                + Guardar en Área Familiar
+                Cocinar paso a paso
               </button>
             </div>
           </div>
 
           <div class="columns-two">
             <section aria-labelledby="share-ing-heading">
-              <h2 id="share-ing-heading">Ingredientes escalados</h2>
+              <svelte:element this={showPackHeader ? 'h3' : 'h2'} id="share-ing-heading">
+                Ingredientes
+              </svelte:element>
               <ul class="ing-list">
                 {#each scaled?.ingredients ?? [] as entry (entry.item.id)}
                   <li>
@@ -208,7 +267,9 @@
             </section>
 
             <section aria-labelledby="share-steps-heading">
-              <h2 id="share-steps-heading">Paso a paso</h2>
+              <svelte:element this={showPackHeader ? 'h3' : 'h2'} id="share-steps-heading">
+                Paso a paso
+              </svelte:element>
               <ol class="steps-list">
                 {#each recipeCard.doc.steps as step (step.step_number)}
                   <li>
@@ -243,6 +304,16 @@
       </main>
     {/if}
   </div>
+
+  <ImportBundleModal
+    {backend}
+    open={importOpen}
+    initialText={pageLink}
+    onClose={closeImport}
+    onImported={(result) => {
+      if (result.saved.length > 0) savedSomething = true;
+    }}
+  />
 {/if}
 
 <style>
@@ -263,9 +334,89 @@
     gap: 0.75rem;
   }
 
-  .status-banner,
   .state-card {
     padding: 1.5rem;
+  }
+
+  .pack-header {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    padding: clamp(1.1rem, 2.2vw, 1.6rem);
+  }
+
+  .pack-heading {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .pack-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 0.6rem;
+  }
+
+  .pack-item {
+    inline-size: 100%;
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    padding: 0.55rem 0.7rem;
+    border: 2px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .pack-item:hover {
+    border-color: var(--color-tangerine);
+  }
+
+  .pack-item:focus-visible {
+    outline: 3px solid var(--color-tangerine);
+    outline-offset: 2px;
+  }
+
+  .pack-item.is-selected {
+    border-color: var(--color-tangerine);
+    background: var(--color-tangerine-soft);
+  }
+
+  .pack-thumb {
+    inline-size: 48px;
+    aspect-ratio: 1 / 1;
+    border-radius: var(--radius-sm);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .pack-thumb img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  .pack-item-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    min-inline-size: 0;
+  }
+
+  .pack-item-text span {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
   }
 
   .share-grid {
@@ -327,7 +478,13 @@
   }
 
   h1 {
+    font-size: clamp(1.4rem, 2.6vw, 1.9rem);
+    margin: 0;
+  }
+
+  .recipe-title {
     font-size: clamp(1.6rem, 3vw, 2.25rem);
+    margin: 0;
   }
 
   .family-note {

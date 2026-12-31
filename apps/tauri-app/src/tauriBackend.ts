@@ -4,16 +4,24 @@ import type {
   BindingType,
   BookChapterView,
   BookPreviewState,
+  CocinaFileExport,
   CompiledBookDownload,
-  DirectShareCreated,
   HybridSearchResponse,
+  ImportDecision,
+  ImportPreviewOutcome,
+  ImportResult,
+  ImportSource,
   LinkedBrowserView,
   NutritionPerServingView,
+  OfflineQrView,
   PrintQuoteView,
   RecetarioBackend,
   RecipeCardItem,
   RecipeDocV1,
   ScaledRecipe,
+  ShareLinkRequest,
+  ShareLinkView,
+  ShareRequest,
   SubstitutionGoal,
   VariantSuggestionItem,
 } from '@recetario/ui-shared';
@@ -138,18 +146,35 @@ export class TauriIpcBackend implements RecetarioBackend {
     );
   }
 
-  async createDirectShareLink(recipe: RecipeDocV1): Promise<DirectShareCreated> {
-    return invoke<DirectShareCreated>('cmd_create_direct_share', { recipe });
+  async createShareLink(request: ShareLinkRequest): Promise<ShareLinkView> {
+    return invoke<ShareLinkView>('cmd_create_share_link', { request });
   }
 
-  async importDirectSharePayload(
-    opaqueBlob: Uint8Array,
-    fragmentKey: string,
-  ): Promise<RecipeCardItem> {
-    return invoke<RecipeCardItem>('cmd_import_direct_share', {
-      opaqueBlob: Array.from(opaqueBlob),
-      fragmentKey,
-    });
+  async listShareLinks(recipeId?: string | null): Promise<ShareLinkView[]> {
+    return invoke<ShareLinkView[]>('cmd_list_share_links', { recipeId: recipeId ?? null });
+  }
+
+  async revokeShareLink(shareId: string): Promise<void> {
+    await invoke<null>('cmd_revoke_share_link', { shareId });
+  }
+
+  async exportCocinaFile(
+    request: ShareRequest,
+    passphrase: string | null,
+  ): Promise<CocinaFileExport> {
+    return invoke<CocinaFileExport>('cmd_export_cocina_file', { request, passphrase });
+  }
+
+  async encodeOfflineQr(recipeId: string, sharedBy: string | null): Promise<OfflineQrView> {
+    return invoke<OfflineQrView>('cmd_encode_offline_qr', { recipeId, sharedBy });
+  }
+
+  async previewImport(source: ImportSource): Promise<ImportPreviewOutcome> {
+    return invoke<ImportPreviewOutcome>('cmd_preview_import', { source });
+  }
+
+  async applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult> {
+    return invoke<ImportResult>('cmd_apply_import', { importToken, decisions });
   }
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {

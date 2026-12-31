@@ -3,12 +3,15 @@
     ActiveCookingView,
     BookStudioView,
     CaptureRecipeDialog,
+    ImportBundleModal,
     NaturalSearchBar,
     RecipeBentoCard,
     RecipeDetailView,
+    ShareSheetBento,
     type BackupStatusView,
     type BookChapterView,
     type BookPreviewState,
+    type ImportResult,
     type NutritionPerServingView,
     type PrintQuoteView,
     type RecipeCardItem,
@@ -24,15 +27,9 @@
     backend: WasmPwaBackend;
     onNavigateLanding: () => void;
     onOpenMailboxRoute: (inviteUrl: string) => void;
-    onOpenShareRoute: (shareUrl: string) => void;
   }
 
-  let {
-    backend,
-    onNavigateLanding,
-    onOpenMailboxRoute,
-    onOpenShareRoute,
-  }: Props = $props();
+  let { backend, onNavigateLanding, onOpenMailboxRoute }: Props = $props();
 
   let recipes = $state<RecipeCardItem[]>([]);
   let visibleRecipes = $state<RecipeCardItem[]>([]);
@@ -45,7 +42,8 @@
   let nutritionView = $state<NutritionPerServingView | null>(null);
   let selectedVariantGoal = $state<SubstitutionGoal | null>(null);
   let variantSuggestions = $state<VariantSuggestionItem[]>([]);
-  let shareLinkUrl = $state<string | null>(null);
+  let shareSheetOpen = $state(false);
+  let importOpen = $state(false);
   let cookingModeActive = $state(false);
 
   let captureOpen = $state(false);
@@ -98,7 +96,6 @@
     selectedRecipe = item;
     selectedVariantGoal = null;
     variantSuggestions = [];
-    shareLinkUrl = null;
     const [sc, nut] = await Promise.all([
       backend.scaleRecipe(item.doc, item.doc.servings_base),
       backend.analyzeNutrition(item.doc),
@@ -189,11 +186,13 @@
     notify('Buzón colaborativo post-cuántico X-Wing listo para compartir.');
   }
 
-  async function handleShareSelected(): Promise<void> {
-    if (!selectedRecipe) return;
-    const created = await backend.createDirectShareLink(selectedRecipe.doc);
-    shareLinkUrl = created.share_url;
-    notify('Enlace cifrado #key generado en cliente.');
+  /** Tras importar: recarga el recetario y abre la primera receta guardada. */
+  async function handleImported(result: ImportResult): Promise<void> {
+    await refreshWorkspace();
+    const first = result.saved[0];
+    if (first) {
+      await selectRecipeItem(first);
+    }
   }
 
   async function handleCaptureOcrOrManual(rawText: string): Promise<void> {
@@ -378,6 +377,15 @@
         <button
           type="button"
           class="btn-pill btn-neutral full-width"
+          onclick={() => {
+            importOpen = true;
+          }}
+        >
+          Importar recetas
+        </button>
+        <button
+          type="button"
+          class="btn-pill btn-neutral full-width"
           onclick={onNavigateLanding}
         >
           ← Portada y QR `/`
@@ -460,28 +468,12 @@
 
       {#if selectedRecipe}
         <section class="detail-container" aria-label="Detalle nutricional y pasos de la receta">
-          {#if shareLinkUrl}
-            <div class="bento-card bento-mint quick-open-share">
-              <span>Enlace público `#key` listo:</span>
-              <button
-                type="button"
-                class="btn-pill btn-neutral"
-                onclick={() => {
-                  if (shareLinkUrl) onOpenShareRoute(shareLinkUrl);
-                }}
-              >
-                Probar visor público `/s/…#key` →
-              </button>
-            </div>
-          {/if}
-
           <RecipeDetailView
             recipeItem={selectedRecipe}
             scaled={scaledRecipe}
             nutrition={nutritionView}
             selectedGoal={selectedVariantGoal}
             suggestions={variantSuggestions}
-            {shareLinkUrl}
             onBack={() => {
               // En layout panorámico de 3 columnas mantenemos visible el maestro-detalle
             }}
@@ -520,7 +512,9 @@
                 await selectRecipeItem(upd);
               });
             }}
-            onShareRecipe={() => void handleShareSelected()}
+            onShareRecipe={() => {
+              shareSheetOpen = true;
+            }}
             onStartCooking={() => {
               cookingModeActive = true;
             }}
@@ -610,6 +604,26 @@
     }}
     onSubmitOcrOrManual={(raw) => void handleCaptureOcrOrManual(raw)}
     onSubmitUrlOrHtml={(raw) => void handleCaptureOcrOrManual(raw)}
+  />
+
+  <ShareSheetBento
+    {backend}
+    open={shareSheetOpen}
+    recipe={selectedRecipe}
+    allRecipes={recipes}
+    onClose={() => {
+      shareSheetOpen = false;
+    }}
+    onNotify={notify}
+  />
+
+  <ImportBundleModal
+    {backend}
+    open={importOpen}
+    onClose={() => {
+      importOpen = false;
+    }}
+    onImported={(result) => void handleImported(result)}
   />
 {/if}
 
@@ -819,15 +833,6 @@
     display: flex;
     flex-direction: column;
     gap: 0.85rem;
-  }
-
-  .quick-open-share {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.65rem;
-    padding: 0.85rem 1.1rem;
   }
 
   .mailbox-generator {

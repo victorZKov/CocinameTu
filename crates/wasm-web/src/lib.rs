@@ -3,6 +3,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod sharing;
+
 use std::str::FromStr;
 use std::sync::Mutex;
 
@@ -43,6 +45,17 @@ pub enum WasmWebError {
 
     #[error("JSON inválido en frontera Wasm: {0}")]
     Json(String),
+
+    #[error("el texto no es un enlace de receta ni el contenido de un código QR de receta")]
+    UnrecognizedImportText,
+
+    #[error("petición de importación no válida: {0}")]
+    InvalidImportRequest(String),
+
+    #[error(
+        "la receta «{existing_title}» ya existe con cambios y falta elegir qué hacer con ella"
+    )]
+    ImportConflictUnresolved { existing_title: String },
 }
 
 impl From<serde_json::Error> for WasmWebError {

@@ -8,7 +8,7 @@ Aplicación multiplataforma (iOS, Android y Web minimalista) para digitalizar, a
 2. **Local-First estricto:** La fuente de verdad es un archivo SQLite local en el dispositivo. La app funciona offline para escaneo, estructuración, búsqueda semántica, cálculo nutricional, sugerencias y generación de PDFs de imprenta.
 3. **Núcleo único en Rust (`core`):** Lógica de negocio, validación, parser heurístico de respaldo, motor de embeddings (`candle`), SQLite, cálculo nutricional, motor de reglas culinarias y maquetación editorial (`typst`) viven en crates de Rust compartidos.
 4. **Degradación elegante en hardware antiguo:** Si un teléfono no dispone de NPU/LLM del sistema operativo (Apple `FoundationModels` o Android `Gemini Nano / AICore`), la app degrada automáticamente al **Parser Determinista de Recetas en Rust** + **Motor de Reglas Culinarias** sin bloquear ninguna funcionalidad.
-5. **Backend reducido a infraestructura ciega ("Dumb Relay"):** El micro-servidor en Rust (`Axum`) no procesa texto ni IA. Solo almacena blobs cifrados opacos en Cloudflare R2/S3 para compartir enlaces familiares y, opcionalmente, tramita pedidos físicos contra una API de impresión bajo demanda (Print-on-Demand).
+5. **Backend reducido a infraestructura ciega ("Dumb Relay"):** El micro-servidor en Rust (`Axum`) no procesa texto ni IA. Solo almacena blobs cifrados opacos en el disco del propio servidor (sin Cloudflare R2 ni S3) para compartir enlaces familiares y, opcionalmente, tramita pedidos físicos contra una API de impresión bajo demanda (Print-on-Demand).
 6. **Privacidad de extremo a extremo Híbrida Post-Cuántica (PQ/T E2EE):** Las recetas compartidas por enlace se comprimen (`zstd`), autentican (`BLAKE3`) y cifran en el cliente con `XChaCha20-Poly1305` (256 bits, cuántico-resistente) enviando la clave en el fragmento `#key` (que por estándar HTTP nunca viaja al servidor). Los buzones familiares colaborativos emplean encapsulación híbrida post-cuántica **`X-Wing`** (`X25519` + `ML-KEM-768` FIPS 203) con verificación anti-MITM del hash `BLAKE3` de la clave pública en el `#fragment`, y los paquetes firmados exigen firmas duales **`Ed25519` + `ML-DSA-65`** (FIPS 204), 100 % en Rust puro compatible con `wasm32-unknown-unknown`, iOS y Android.
 
 ---
@@ -27,8 +27,8 @@ Aplicación multiplataforma (iOS, Android y Web minimalista) para digitalizar, a
   3. **Embeddings Semánticos Universales (`crates/local-embed`):** Inferencia en Rust puro usando **`candle`** (`candle-core` + `candle-transformers`, compilable a nativo y Wasm) ejecutando un modelo multilingüe cuantizado int8/q4 diminuto (~22–30 MB, ej. variante MiniLM/E5 multilingüe con truncado Matryoshka a `256` dimensiones). Esto asegura que los vectores guardados en SQLite sean matemáticamente compatibles al restaurar copias entre iPhone, Android y Web.
 * **Persistencia Local:** `rusqlite` (`bundled`) + **FTS5** (búsqueda léxica) + **`sqlite-vec`** (búsqueda vectorial `FLOAT[256]`).
 * **Motor Editorial / PDF:** **`typst`** + **`typst-pdf`** embebidos en Rust para generar `interior.pdf` y `cover.pdf` en local.
-* **Backups Soberanos:** Snapshots comprimidos `.tar.zst` exportables a iCloud Drive / Google Drive (selector nativo del sistema), **WebDAV** (Nextcloud/NAS local) y **S3 compatible**.
-* **Backend Mínimo ("Blind Relay"):** Rust + `axum` + `tokio` + `rustls` + `aws-sdk-s3` (Cloudflare R2) + `tower-governor`.
+* **Backups Soberanos:** Snapshots comprimidos `.tar.zst` exportables a iCloud Drive / Google Drive (selector nativo del sistema) y **WebDAV** (Nextcloud/NAS local).
+* **Backend Mínimo ("Blind Relay"):** Rust + `axum` + `tokio` + `rustls`, con almacén en disco local (`DATA_DIR` + `index.sqlite`) y limitador de peticiones propio. Sin `aws-sdk-s3`, Cloudflare R2 ni `tower-governor`.
 
 ---
 
@@ -48,9 +48,9 @@ recetario/
 │   ├── importer/               # Parser HTML schema.org/Recipe + limpiador de salida OCR
 │   ├── crypto/                 # E2EE híbrido PQC en Rust puro: XChaCha20-Poly1305, BLAKE3, X-Wing (X25519+ML-KEM-768), Ed25519+ML-DSA-65, Argon2id
 │   ├── book-engine/            # Curador algorítmico/local, plantillas Typst, DPI check y PDF
-│   ├── sync-backup/            # Snapshots .tar.zst, WebDAV, S3 del usuario, buzón familiar cifrado
+│   ├── sync-backup/            # Snapshots .tar.zst, WebDAV, archivos .cocina, buzón familiar cifrado
 │   ├── wasm-web/               # Bindings wasm-bindgen para ejecución 100% local en navegador
-│   └── relay-server/           # Backend mínimo ciego en Axum (solo Share R2 + Print-on-Demand)
+│   └── relay-server/           # Backend mínimo ciego en Axum (enlaces y buzones en disco local + Print-on-Demand)
 ├── apps/
 │   ├── ui-shared/              # Componentes Svelte 5 (Modo Cocina, Editor, Buscador, Estudio Libro)
 │   ├── tauri-app/              # Contenedor Tauri v2 (iOS, Android, Desktop)
@@ -301,12 +301,13 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
 * **Compartición Directa E2EE (`#key`) sobre Almacenamiento Estático:**
   * El cliente comprime `RecipeDocV1` + foto WebP (`zstd`), añade integridad `BLAKE3`, lo cifra con `XChaCha20-Poly1305` usando una clave efímera `K` de 256 bits y sube el blob opaco (`nonce_24 || ciphertext || tag_16`, indistinguible de ruido aleatorio) a `POST /v1/share`.
   * El enlace compartido tiene la forma `https://tu-dominio.app/s/{id}#{base64url(K)}`. La PWA descarga el blob y lo descifra en el navegador con `wasm-web`.
+  * Desde la Fase 7 el contenido es un `ShareBundleV1` (de 1 a N recetas, con nombre de envío y remitente opcionales), el emisor puede anular el enlace y existen dos canales sin servidor: archivo `.cocina` y código QR directo. Formato, contrato HTTP y reglas de importación en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 * **Buzón Familiar Colaborativo Post-Cuántico (`X-Wing` KEM):**
   * El propietario del libro genera un par de claves **`X-Wing`** (`X25519` + `ML-KEM-768` FIPS 203; clave pública de `1.216` bytes) y registra `{box_id, pubkey}` en `POST /v1/mailbox`.
   * Para mantener enlaces cortos y proteger frente a un servidor malicioso (anti-MITM), la invitación tiene la forma `https://tu-dominio.app/m/{box_id}#{base64url(blake3_256(pubkey))}`.
   * Antes de enviar una receta desde la app o `wasm-web`, el cliente descarga `GET /v1/mailbox/{box_id}/pubkey`, **verifica obligatoriamente su hash `BLAKE3` contra el `#fragment`**, encapsula una clave efímera de 256 bits con `X-Wing`, cifra la receta comprimida con `XChaCha20-Poly1305` vinculada a `box_id` como AAD y la deposita en `POST /v1/mailbox/{box_id}/items`.
 * **Copias de Seguridad Soberanas (`.tar.zst` + `Argon2id`):**
-  * Snapshot atómico y consistente de SQLite + carpeta `media/` deduplicada por hash (`BLAKE3`/`SHA-256`), opcionalmente cifrado localmente con clave derivada vía **`Argon2id`** + `XChaCha20-Poly1305` (256 bits), exportable a archivo local (**iCloud Drive** / **Google Drive**), servidor propio **WebDAV** (NAS doméstico / Nextcloud) o bucket **S3 compatible**.
+  * Snapshot atómico y consistente de SQLite + carpeta `media/` deduplicada por hash (`BLAKE3`/`SHA-256`), opcionalmente cifrado localmente con clave derivada vía **`Argon2id`** + `XChaCha20-Poly1305` (256 bits), exportable a archivo local (**iCloud Drive** / **Google Drive**), o servidor propio **WebDAV** (NAS doméstico / Nextcloud).
 
 ### 6.5. Confección e Impresión de Libros de Recetas (`crates/book-engine`)
 1. **Selección y Curaduría Local:**
@@ -366,14 +367,18 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 
 | Método y Ruta | Función | Datos que ve el Servidor |
 |---|---|---|
-| `POST /v1/share` | Guarda un blob cifrado `XChaCha20-Poly1305` (máx. 5 MB, con rate-limit por IP) en S3 / Cloudflare R2 o disco local | Bytes cifrados opacos + tamaño + TTL |
-| `GET /v1/share/{id}` | Devuelve el blob cifrado opaco (servible tras caché CDN) | Bytes cifrados opacos |
+| `POST /v1/share` | Guarda un blob cifrado `XChaCha20-Poly1305` (máx. 5 MB, con límite de subidas por IP) en el disco local del servidor | Bytes cifrados opacos + tamaño + TTL + huella del secreto de borrado + título público si el emisor lo envía |
+| `GET /v1/share/{id}` | Devuelve el blob cifrado opaco (servible tras caché del proxy) | Bytes cifrados opacos |
+| `DELETE /v1/share/{id}` | Borra el blob si `BLAKE3(X-Delete-Secret)` coincide con la huella guardada | Secreto de borrado |
+| `GET /s/{id}` | Sirve la web con etiquetas OpenGraph: título genérico, o el título público si el emisor lo envió | Identificador |
 | `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes) | `box_id` + clave pública `X-Wing` |
 | `GET /v1/mailbox/{box_id}/pubkey` | Entrega la clave pública `X-Wing` (que el cliente valida contra `#blake3_256(pubkey)`) | Clave pública `X-Wing` (`1.216` bytes) |
 | `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar | Sobre cifrado opaco + tamaño |
 | `GET /v1/mailbox/{box_id}/items` | Lista/descarga los sobres cifrados pendientes del buzón para que el dueño los descifre en local | Sobres cifrados opacos |
 | `POST /v1/print/quote` | Consulta coste de impresión + envío a través del trait `PrintProvider` (Lulu/Gelato) según páginas, formato y destino | Metadatos físicos del libro (páginas, tamaño, país) |
 | `POST /v1/print/checkout` | Inicia checkout y entrega el pedido al `PrintProvider` desacoplado | Metadatos de fabricación y URLs temporales |
+| `PUT` / `GET /v1/print/files/{order_id}/{interior\|cover}.pdf` | Guarda 72 horas y sirve los PDF de un pedido de imprenta, verificando su SHA-256 | PDF del libro |
+| `DELETE /v1/mailbox/{box_id}/items/{item_id}` | Borra un sobre ya recogido si el organizador presenta el secreto del buzón | Secreto del buzón |
 
 ---
 
@@ -402,14 +407,16 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
   * Implementar OCR nativo (`VisionKit` / `ML Kit Text`), puente hacia `FoundationModels` (`@Generable` en Swift) y `ML Kit GenAI` (Gemini Nano en Kotlin) con fallback automático a `heuristic-nlp` si el dispositivo no es compatible o excede cuota de batería, más Keychain/Keystore biométrico.
   * *Verificación:* Tests de contrato del trait `OnDeviceAssistant` simulando los tres estados (`Available`, `BatteryQuotaExceeded`, `Unavailable`).
 * **Fase 4 — Cifrado E2EE Híbrido Post-Cuántico, Backups, WebAssembly y Relay Ciego (`crypto`, `sync-backup`, `wasm-web`, `relay-server`):**
-  * Cifrado `XChaCha20-Poly1305` + `BLAKE3` con clave en `#fragment`, buzón colaborativo post-cuántico `X-Wing` (`X25519` + `ML-KEM-768`) con verificación anti-MITM `#pk_hash`, firmas duales `Ed25519` + `ML-DSA-65`, snapshots `.tar.zst` cifrados con `Argon2id` + cliente WebDAV/S3, compilación limpia `wasm32-unknown-unknown` para la PWA y micro-servidor ciego `Axum`.
+  * Cifrado `XChaCha20-Poly1305` + `BLAKE3` con clave en `#fragment`, buzón colaborativo post-cuántico `X-Wing` (`X25519` + `ML-KEM-768`) con verificación anti-MITM `#pk_hash`, firmas duales `Ed25519` + `ML-DSA-65`, snapshots `.tar.zst` cifrados con `Argon2id` + cliente WebDAV (el cliente S3 de esta fase se retiró en la Fase 7), compilación limpia `wasm32-unknown-unknown` para la PWA y micro-servidor ciego `Axum`.
   * *Verificación:* Tests end-to-end de opacidad `#key`, buzón `X-Wing` (incluyendo detección de ataque MITM sobre la clave pública), firmas híbridas PQ/T, backup `.tar.zst` cifrado y compilación de `wasm-web` para `wasm32-unknown-unknown`.
 * **Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst (`ui-shared`, `tauri-app`, `web-pwa`, `book-engine`):**
   * Construir las 4 vistas minimalistas, Modo Cocina con *WakeLock* y temporizadores, motor Typst embebido con auditoría de DPI, cálculo dinámico de lomo (`interior.pdf` + `cover.pdf`) y conector opcional Print-on-Demand.
   * *Verificación:* Generación local en menos de 2 segundos de un libro de prueba de 15–20 recetas verificando dimensiones exactas de sangrado y lomo en los PDFs resultantes.
 * **Fase 6 — Plataforma Web `cocinametu.es` (Web Pública + Área Privada con Emparejamiento QR Post-Cuántico):**
   * Sitio público en español (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`), workspace privado Desktop Bento de 3 columnas (`/app`), autenticación QR efímera híbrida `X-Wing` + firma dual `Ed25519 + ML-DSA-65`, sincronización diferencial cifrada E2EE (`/v1/sync/{channel_id}`), revocación de dispositivos desde el móvil y despliegue unificado en `relay-server` + Docker con cabeceras `CSP`, `COOP/COEP` y `HSTS`.
-* **Fase 7 — Compartición Avanzada Autoalojada y Offline:** especificada en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
+* **Fase 7 — Compartición Avanzada Autoalojada y Offline (`relay-server`, `domain`, `crypto`, `db`, `sync-backup`, `wasm-web`, `ui-shared`, `tauri-app`, `web-pwa`):**
+  * Almacén en disco del propio servidor con cuota, caducidad y purga periódica; enlaces anulables con vista previa opcional; paquete `ShareBundleV1` de 1 a N recetas; archivo `.cocina` con contraseña opcional; código QR directo; importación con detección de duplicados y variantes; componentes `ShareSheetBento` e `ImportBundleModal`. Especificada en [`SHARING_SPEC.md`](./SHARING_SPEC.md), que recoge también las desviaciones y lo pendiente.
+  * *Verificación:* suites `phase7_self_hosted_sharing_suite` (servidor) y `phase7_sharing_live_http_suite` (dos dispositivos contra el servidor en un puerto local, y canales sin servidor), además de tests de `domain`, `db`, `crypto`, `sync-backup` y `wasm-web`.
 * **Fase 8 — Dictado de Recetas por Voz (`tauri-plugin-local-speech`, `heuristic-nlp`, `domain`, `db`, `ui-shared`):**
   * Transcripción en el dispositivo, normalizador de texto dictado, captura guiada de tres preguntas, borrador recuperable y revisión antes de guardar (§6.6).
   * *Verificación:* Suite de al menos 15 transcripciones realistas en español, tests de contrato del plugin simulado y prueba en modo avión en iPhone y Android reales.

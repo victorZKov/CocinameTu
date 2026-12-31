@@ -18,17 +18,20 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use recetario_crypto::{
-    decode_base64url, XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES,
+    decode_base64url, BLAKE3_HASH_BYTES, XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES,
+    XWING_PUBLIC_KEY_BYTES,
 };
-use recetario_domain::new_uuid_v7;
+use recetario_domain::{new_uuid_v7, MAX_PUBLIC_HINT_TITLE_CHARS};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use print::{
-    LocalEstimatorPrintProvider, PrintCheckoutRequest, PrintCheckoutResponse, PrintProvider,
-    PrintProviderError, PrintQuoteRequest, PrintQuoteResponse,
+    print_file_public_path, HostedCheckoutPrintProvider, LocalEstimatorPrintProvider,
+    PrintCheckoutRequest, PrintCheckoutResponse, PrintProvider, PrintProviderError,
+    PrintQuoteRequest, PrintQuoteResponse, PRINT_FILE_TTL_SECONDS,
 };
 pub use qr_sync::{
     ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
@@ -36,14 +39,35 @@ pub use qr_sync::{
     QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, DEFAULT_QR_SESSION_TTL_SECONDS,
 };
 pub use storage::{
-    current_unix_seconds, BlindStorage, FilesystemBlindStorage, InMemoryBlindStorage,
-    MailboxItemWire, S3R2BlindStorage, StorageError, StoredMailboxItem, StoredShareBlob,
+    current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
+    InMemoryBlindStorage, MailboxItemWire, PrintFileKind, PrintOrderRecord, PurgeReport,
+    SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
+    DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
 };
+pub use web_static::{GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME};
 
-/// Límite máximo por blob cifrado según `SPEC.md` §7 (5 MiB).
+/// Límite máximo por blob cifrado según `SPEC.md` §7 y `SHARING_SPEC.md` §3 (5 MiB).
 pub const MAX_ENCRYPTED_BLOB_BYTES: usize = 5 * 1024 * 1024;
-pub const DEFAULT_SHARE_TTL_SECONDS: i64 = 30 * 86_400;
-pub const MAX_SHARE_TTL_SECONDS: i64 = 90 * 86_400;
+/// Caducidad por defecto de enlaces y sobres de buzón: 90 días (`SHARING_SPEC.md` §3 Canal A).
+pub const DEFAULT_SHARE_TTL_SECONDS: i64 = 90 * 86_400;
+/// Caducidad mínima que puede pedir un cliente con `ttl_seconds`.
+pub const MIN_SHARE_TTL_SECONDS: i64 = 60;
+/// Tope al configurar la caducidad del servidor (`SHARE_TTL_DAYS`): 365 días.
+pub const MAX_SHARE_TTL_SECONDS: i64 = 365 * 86_400;
+/// Tamaño máximo por defecto de cada PDF de imprenta temporal (64 MiB).
+pub const DEFAULT_PRINT_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Intervalo de la purga periódica de recursos caducados (6 horas, `SHARING_SPEC.md` §4).
+pub const PURGE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// Cabecera con el secreto de borrado en base64url (`DELETE /v1/share/{id}` y confirmación de buzón).
+pub const DELETE_SECRET_HEADER: &str = "x-delete-secret";
+/// Longitud en bytes del secreto de borrado que genera el cliente.
+pub const DELETE_SECRET_BYTES: usize = 32;
+/// Subidas (enlaces, buzones, sobres y PDF) permitidas por IP y minuto con la configuración por defecto.
+pub const DEFAULT_UPLOADS_PER_MINUTE: u32 = 30;
+
+const PDF_MAGIC: &[u8] = b"%PDF-";
+/// A partir de este número de claves, el limitador descarta las ventanas ya vencidas para no crecer sin límite.
+const RATE_LIMITER_MAX_TRACKED_CLIENTS: usize = 10_000;
 
 /// Limitador de tasa en memoria por clave/IP (ventana fija ligera sin dependencias externas).
 pub struct IpRateLimiter {
@@ -66,6 +90,10 @@ impl IpRateLimiter {
             return false;
         };
         let now = Instant::now();
+        if guard.len() >= RATE_LIMITER_MAX_TRACKED_CLIENTS {
+            let window = self.window;
+            guard.retain(|_, (started, _)| now.duration_since(*started) < window);
+        }
         let entry = guard.entry(client_key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 1);
@@ -88,17 +116,35 @@ pub struct RelayAppState {
     pub max_blob_bytes: usize,
     pub qr_hub: Arc<QrSyncHub>,
     pub static_dir: Option<PathBuf>,
+    /// Caducidad de enlaces y sobres de buzón. Es el valor por defecto y también el máximo que puede
+    /// pedir un cliente con `ttl_seconds` (`SHARE_TTL_DAYS` en el servidor).
+    pub share_ttl_seconds: i64,
+    /// Límite más estricto que `rate_limiter`, aplicado solo a las peticiones que escriben en el almacén.
+    pub upload_rate_limiter: Arc<IpRateLimiter>,
+    /// Tamaño máximo de cada PDF de imprenta temporal.
+    pub print_file_max_bytes: usize,
 }
 
 impl RelayAppState {
     pub fn new_in_memory() -> Self {
+        Self::with_storage(Arc::new(InMemoryBlindStorage::new()))
+    }
+
+    /// Estado con la configuración por defecto sobre el almacén indicado (memoria o disco).
+    pub fn with_storage(storage: Arc<dyn BlindStorage>) -> Self {
         Self {
-            storage: Arc::new(InMemoryBlindStorage::new()),
+            storage,
             print_provider: Arc::new(LocalEstimatorPrintProvider),
             rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
             max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
             qr_hub: Arc::new(QrSyncHub::default()),
             static_dir: None,
+            share_ttl_seconds: DEFAULT_SHARE_TTL_SECONDS,
+            upload_rate_limiter: Arc::new(IpRateLimiter::new(
+                DEFAULT_UPLOADS_PER_MINUTE,
+                Duration::from_secs(60),
+            )),
+            print_file_max_bytes: DEFAULT_PRINT_FILE_MAX_BYTES,
         }
     }
 
@@ -122,9 +168,14 @@ pub(crate) fn json_error(status: StatusCode, error: &str, detail: impl Into<Stri
     (status, Json(body)).into_response()
 }
 
+/// Parámetros opcionales de `POST /v1/share`.
 #[derive(Debug, Deserialize, Default)]
 pub struct ShareUploadQuery {
     pub ttl_seconds: Option<i64>,
+    /// `base64url(BLAKE3(delete_secret))`. Sin él, el enlace no se puede anular antes de caducar.
+    pub delete_hash: Option<String>,
+    /// Título que el emisor acepta mostrar en claro en la vista previa OpenGraph (máx. 70 caracteres).
+    pub public_hint_title: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -132,12 +183,22 @@ pub struct ShareUploadResponse {
     pub id: String,
     pub size_bytes: usize,
     pub expires_at_unix: i64,
+    /// `true` si el enlace se subió con `delete_hash` y admite `DELETE /v1/share/{id}`.
+    #[serde(default)]
+    pub revocable: bool,
+    /// Título en claro guardado para la vista previa, tal como quedó tras normalizarlo.
+    #[serde(default)]
+    pub public_hint_title: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegisterMailboxRequest {
     pub box_id: String,
     pub xwing_pubkey_b64: String,
+    /// `base64url(BLAKE3(owner_token))`. Permite al organizador confirmar la recepción de un sobre con
+    /// `DELETE /v1/mailbox/{box_id}/items/{item_id}` para que el servidor lo borre.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token_hash_b64: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -159,15 +220,29 @@ pub struct ListMailboxItemsResponse {
     pub items: Vec<MailboxItemWire>,
 }
 
-/// Construye el `Router` completo del relay ciego en Axum (`SPEC.md` §7).
+/// Respuesta de `PUT /v1/print/files/{order_id}/{interior|cover}.pdf`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PrintFileUploadResponse {
+    pub order_id: String,
+    pub file_name: String,
+    pub size_bytes: usize,
+    pub expires_at_unix: i64,
+}
+
+/// Construye el `Router` completo del relay ciego en Axum (`SPEC.md` §7, `SHARING_SPEC.md` §3-§4).
 pub fn build_relay_router(state: RelayAppState) -> Router {
     let body_limit = state.max_blob_bytes.saturating_add(65_536);
+    let print_body_limit = state.print_file_max_bytes.saturating_add(65_536);
 
     Router::new()
         .route("/healthz", get(handle_healthz))
+        .route("/s/{id}", get(web_static::handle_share_landing))
         .route("/v1/web/logout", post(web_static::handle_web_logout))
         .route("/v1/share", post(handle_post_share))
-        .route("/v1/share/{id}", get(handle_get_share))
+        .route(
+            "/v1/share/{id}",
+            get(handle_get_share).delete(handle_delete_share),
+        )
         .route("/v1/mailbox", post(handle_register_mailbox))
         .route(
             "/v1/mailbox/{box_id}/pubkey",
@@ -176,6 +251,10 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         .route(
             "/v1/mailbox/{box_id}/items",
             post(handle_post_mailbox_item).get(handle_list_mailbox_items),
+        )
+        .route(
+            "/v1/mailbox/{box_id}/items/{item_id}",
+            delete(handle_delete_mailbox_item),
         )
         .route("/v1/qr/session", post(qr_sync::handle_create_qr_session))
         .route(
@@ -198,6 +277,13 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         )
         .route("/v1/print/quote", post(handle_print_quote))
         .route("/v1/print/checkout", post(handle_print_checkout))
+        .route(
+            "/v1/print/files/{order_id}/{file_name}",
+            // Los PDF de imprenta pesan más que un blob de receta: esta ruta tiene su propio límite de cuerpo.
+            put(handle_put_print_file)
+                .layer(DefaultBodyLimit::max(print_body_limit))
+                .get(handle_get_print_file),
+        )
         .fallback(web_static::handle_static_or_spa_fallback)
         .layer(middleware::from_fn(web_static::security_headers_middleware))
         .layer(middleware::from_fn_with_state(
@@ -208,21 +294,184 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         .with_state(state)
 }
 
+/// Lanza la tarea que purga lo caducado cada `every` (en producción, [`PURGE_INTERVAL`]).
+/// La primera pasada se ejecuta nada más arrancar.
+pub fn spawn_periodic_purge(
+    storage: Arc<dyn BlindStorage>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    // `tokio::time::interval` no admite un periodo de cero.
+    let period = if every.is_zero() {
+        Duration::from_secs(1)
+    } else {
+        every
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let storage = Arc::clone(&storage);
+            let now_unix = current_unix_seconds();
+            match tokio::task::spawn_blocking(move || storage.purge_expired(now_unix)).await {
+                Ok(Ok(report)) => {
+                    if report.removed_anything() || report.failed_removals > 0 {
+                        println!(
+                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} bytes liberados, {} borrados fallidos",
+                            report.shares_removed,
+                            report.mailbox_items_removed,
+                            report.print_orders_removed,
+                            report.stale_temp_files_removed,
+                            report.bytes_freed,
+                            report.failed_removals
+                        );
+                    }
+                }
+                Ok(Err(err)) => eprintln!("Error en la purga de caducados: {err}"),
+                Err(err) => eprintln!("La tarea de purga terminó de forma anómala: {err}"),
+            }
+        }
+    })
+}
+
+/// Ejecuta una operación síncrona del almacén fuera del runtime asíncrono.
+pub(crate) async fn run_storage<T, F>(
+    state: &RelayAppState,
+    operation: F,
+) -> Result<T, StorageError>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn BlindStorage) -> Result<T, StorageError> + Send + 'static,
+{
+    let storage = Arc::clone(&state.storage);
+    match tokio::task::spawn_blocking(move || operation(storage.as_ref())).await {
+        Ok(result) => result,
+        Err(join_err) => Err(StorageError::Task(join_err.to_string())),
+    }
+}
+
+/// Traduce un error del almacén a respuesta HTTP. Los errores internos se registran en stderr y se
+/// devuelven con un detalle genérico para no exponer rutas del servidor.
+fn storage_error_response(err: &StorageError) -> Response {
+    match err {
+        StorageError::QuotaExceeded { .. } => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "storage_quota_exceeded",
+            "el servidor ha alcanzado su cuota de almacenamiento; inténtalo más tarde o comparte con un archivo .cocina",
+        ),
+        StorageError::MailboxAlreadyExists(id) => json_error(
+            StatusCode::CONFLICT,
+            "mailbox_already_exists",
+            format!("el buzón '{id}' ya existe con otra clave pública"),
+        ),
+        StorageError::MailboxNotFound(_) => json_error(
+            StatusCode::NOT_FOUND,
+            "mailbox_not_found",
+            "buzón no encontrado",
+        ),
+        other => {
+            eprintln!("Error del almacén del relay: {other}");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                "error interno del almacén del servidor",
+            )
+        }
+    }
+}
+
+fn client_ip_key(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+}
+
+/// Devuelve `429` si esta IP ha superado el límite de subidas por minuto.
+fn upload_rate_limited(state: &RelayAppState, headers: &HeaderMap) -> Option<Response> {
+    if state
+        .upload_rate_limiter
+        .check_allowed(client_ip_key(headers))
+    {
+        None
+    } else {
+        Some(json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "upload_rate_limit_exceeded",
+            "demasiadas subidas desde esta dirección IP; reintenta en un minuto",
+        ))
+    }
+}
+
+/// Decodifica `base64url(BLAKE3(secreto))` y comprueba que mide 32 bytes.
+fn parse_secret_hash(raw_b64: &str) -> Option<SecretHash> {
+    let raw = decode_base64url(raw_b64).ok()?;
+    if raw.len() != BLAKE3_HASH_BYTES {
+        return None;
+    }
+    SecretHash::try_from(raw.as_slice()).ok()
+}
+
+/// Lee la cabecera `X-Delete-Secret`. Devuelve `(código, detalle)` de error para un `400` si falta o no es
+/// el base64url de 32 bytes.
+fn parse_delete_secret_header(
+    headers: &HeaderMap,
+) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let Some(secret_b64) = headers
+        .get(DELETE_SECRET_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(("missing_delete_secret", "falta la cabecera X-Delete-Secret"));
+    };
+    match decode_base64url(secret_b64) {
+        Ok(raw) if raw.len() == DELETE_SECRET_BYTES => Ok(raw),
+        _ => Err((
+            "invalid_delete_secret_format",
+            "X-Delete-Secret debe ser el base64url de un secreto de 32 bytes",
+        )),
+    }
+}
+
+/// Normaliza el título opcional de la vista previa: recorta espacios, trata el vacío como ausente y
+/// rechaza caracteres de control o más de `MAX_PUBLIC_HINT_TITLE_CHARS` caracteres.
+pub fn normalize_public_hint_title(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().any(char::is_control) {
+        return Err("public_hint_title no puede contener caracteres de control".to_string());
+    }
+    let char_count = trimmed.chars().count();
+    if char_count > MAX_PUBLIC_HINT_TITLE_CHARS {
+        return Err(format!(
+            "public_hint_title admite como máximo {MAX_PUBLIC_HINT_TITLE_CHARS} caracteres (recibidos {char_count})"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Clave canónica de un buzón en el almacén. Los `box_id` no distinguen mayúsculas: así dos buzones no
+/// pueden compartir directorio en sistemas de ficheros que no las distinguen (macOS, Windows).
+fn mailbox_storage_key(box_id: &str) -> String {
+    box_id.to_ascii_lowercase()
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn rate_limit_middleware(
     State(state): State<RelayAppState>,
     headers: HeaderMap,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let client_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local");
-
-    if !state.rate_limiter.check_allowed(client_ip) {
+    if !state.rate_limiter.check_allowed(client_ip_key(&headers)) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_exceeded",
@@ -243,9 +492,13 @@ async fn handle_healthz() -> impl IntoResponse {
 
 async fn handle_post_share(
     State(state): State<RelayAppState>,
+    headers: HeaderMap,
     Query(query): Query<ShareUploadQuery>,
     body: Bytes,
 ) -> Response {
+    if let Some(limited) = upload_rate_limited(&state, &headers) {
+        return limited;
+    }
     // Un blob válido XChaCha20-Poly1305 contiene como mínimo nonce (24B) + tag (16B) + payload
     if body.len() < XCHACHA20_NONCE_BYTES + 16 + 16 {
         return json_error(
@@ -265,34 +518,70 @@ async fn handle_post_share(
         );
     }
 
+    let delete_hash = match query
+        .delete_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match parse_secret_hash(raw) {
+            Some(hash) => Some(hash),
+            None => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_delete_hash",
+                    "delete_hash debe ser el base64url de BLAKE3(delete_secret) (32 bytes)",
+                );
+            }
+        },
+    };
+    let public_hint_title = match normalize_public_hint_title(query.public_hint_title.as_deref()) {
+        Ok(title) => title,
+        Err(detail) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_public_hint_title", detail);
+        }
+    };
+
+    let max_ttl = state.share_ttl_seconds.max(MIN_SHARE_TTL_SECONDS);
     let ttl = query
         .ttl_seconds
-        .unwrap_or(DEFAULT_SHARE_TTL_SECONDS)
-        .clamp(60, MAX_SHARE_TTL_SECONDS);
-    let expires_at_unix = current_unix_seconds().saturating_add(ttl);
-    let share_id = new_uuid_v7();
+        .unwrap_or(max_ttl)
+        .clamp(MIN_SHARE_TTL_SECONDS, max_ttl);
+    let now_unix = current_unix_seconds();
+    let expires_at_unix = now_unix.saturating_add(ttl);
+    let share_id = match generate_opaque_id() {
+        Ok(id) => id,
+        Err(err) => return storage_error_response(&err),
+    };
     let size_bytes = body.len();
+    let revocable = delete_hash.is_some();
 
     let stored = StoredShareBlob {
         ciphertext: body.to_vec(),
         expires_at_unix,
+        delete_hash,
+        public_hint_title: public_hint_title.clone(),
     };
+    let id_for_storage = share_id.clone();
+    let saved = run_storage(&state, move |storage| {
+        storage.put_share(&id_for_storage, stored, now_unix)
+    })
+    .await;
 
-    match state.storage.put_share(&share_id, stored).await {
+    match saved {
         Ok(()) => (
             StatusCode::CREATED,
             Json(ShareUploadResponse {
                 id: share_id,
                 size_bytes,
                 expires_at_unix,
+                revocable,
+                public_hint_title,
             }),
         )
             .into_response(),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
-        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
@@ -308,7 +597,8 @@ async fn handle_get_share(
         );
     }
 
-    match state.storage.get_share(&id, current_unix_seconds()).await {
+    let now_unix = current_unix_seconds();
+    match run_storage(&state, move |storage| storage.get_share(&id, now_unix)).await {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -323,18 +613,52 @@ async fn handle_get_share(
             "not_found",
             "recurso no encontrado o expirado",
         ),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
+        Err(err) => storage_error_response(&err),
+    }
+}
+
+/// `DELETE /v1/share/{id}` — "Anular enlace": borra el blob al instante si `X-Delete-Secret` es correcto.
+async fn handle_delete_share(
+    State(state): State<RelayAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_identifier(&id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "identificador inválido",
+        );
+    }
+    let secret = match parse_delete_secret_header(&headers) {
+        Ok(secret) => secret,
+        Err((code, detail)) => return json_error(StatusCode::BAD_REQUEST, code, detail),
+    };
+
+    match run_storage(&state, move |storage| storage.delete_share(&id, &secret)).await {
+        Ok(DeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(DeleteOutcome::NotFound) => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "recurso no encontrado o expirado",
         ),
+        Ok(DeleteOutcome::Forbidden) => json_error(
+            StatusCode::FORBIDDEN,
+            "invalid_delete_secret",
+            "el secreto de borrado no coincide o el enlace se creó sin delete_hash",
+        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
 async fn handle_register_mailbox(
     State(state): State<RelayAppState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterMailboxRequest>,
 ) -> Response {
+    if let Some(limited) = upload_rate_limited(&state, &headers) {
+        return limited;
+    }
     if !is_safe_identifier(&req.box_id) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -362,7 +686,33 @@ async fn handle_register_mailbox(
         );
     }
 
-    match state.storage.register_mailbox(&req.box_id, pubkey).await {
+    let owner_token_hash = match req
+        .owner_token_hash_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match parse_secret_hash(raw) {
+            Some(hash) => Some(hash),
+            None => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_owner_token_hash",
+                    "owner_token_hash_b64 debe ser el base64url de BLAKE3(owner_token) (32 bytes)",
+                );
+            }
+        },
+    };
+
+    let box_key = mailbox_storage_key(&req.box_id);
+    let now_unix = current_unix_seconds();
+    let registered = run_storage(&state, move |storage| {
+        storage.register_mailbox(&box_key, pubkey, owner_token_hash, now_unix)
+    })
+    .await;
+
+    match registered {
         Ok(()) => (
             StatusCode::CREATED,
             Json(RegisterMailboxResponse {
@@ -371,16 +721,7 @@ async fn handle_register_mailbox(
             }),
         )
             .into_response(),
-        Err(StorageError::MailboxAlreadyExists(id)) => json_error(
-            StatusCode::CONFLICT,
-            "mailbox_already_exists",
-            format!("el buzón '{id}' ya existe con otra clave pública"),
-        ),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
-        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
@@ -392,7 +733,8 @@ async fn handle_get_mailbox_pubkey(
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
     }
 
-    match state.storage.get_mailbox_pubkey(&box_id).await {
+    let box_key = mailbox_storage_key(&box_id);
+    match run_storage(&state, move |storage| storage.get_mailbox_pubkey(&box_key)).await {
         Ok(Some(pk_bytes)) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -404,19 +746,19 @@ async fn handle_get_mailbox_pubkey(
             "mailbox_not_found",
             "buzón no encontrado",
         ),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
-        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
 async fn handle_post_mailbox_item(
     State(state): State<RelayAppState>,
     AxumPath(box_id): AxumPath<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(limited) = upload_rate_limited(&state, &headers) {
+        return limited;
+    }
     if !is_safe_identifier(&box_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
     }
@@ -438,13 +780,22 @@ async fn handle_post_mailbox_item(
 
     let item_id = new_uuid_v7();
     let size_bytes = body.len();
+    let now_unix = current_unix_seconds();
     let item = StoredMailboxItem {
         item_id: item_id.clone(),
         sealed_envelope: body.to_vec(),
-        created_at_unix: current_unix_seconds(),
+        created_at_unix: now_unix,
+        expires_at_unix: now_unix
+            .saturating_add(state.share_ttl_seconds.max(MIN_SHARE_TTL_SECONDS)),
     };
 
-    match state.storage.append_mailbox_item(&box_id, item).await {
+    let box_key = mailbox_storage_key(&box_id);
+    let appended = run_storage(&state, move |storage| {
+        storage.append_mailbox_item(&box_key, item, now_unix)
+    })
+    .await;
+
+    match appended {
         Ok(()) => (
             StatusCode::CREATED,
             Json(PostMailboxItemResponse {
@@ -454,16 +805,7 @@ async fn handle_post_mailbox_item(
             }),
         )
             .into_response(),
-        Err(StorageError::MailboxNotFound(_)) => json_error(
-            StatusCode::NOT_FOUND,
-            "mailbox_not_found",
-            "buzón no encontrado",
-        ),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
-        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
@@ -475,7 +817,14 @@ async fn handle_list_mailbox_items(
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
     }
 
-    match state.storage.list_mailbox_items(&box_id).await {
+    let box_key = mailbox_storage_key(&box_id);
+    let now_unix = current_unix_seconds();
+    let listed = run_storage(&state, move |storage| {
+        storage.list_mailbox_items(&box_key, now_unix)
+    })
+    .await;
+
+    match listed {
         Ok(items) => {
             let wire: Vec<MailboxItemWire> = items.iter().map(MailboxItemWire::from).collect();
             (
@@ -487,16 +836,48 @@ async fn handle_list_mailbox_items(
             )
                 .into_response()
         }
-        Err(StorageError::MailboxNotFound(_)) => json_error(
+        Err(err) => storage_error_response(&err),
+    }
+}
+
+/// `DELETE /v1/mailbox/{box_id}/items/{item_id}` — Confirmación de recepción del organizador: el sobre ya
+/// está descargado y descifrado en su móvil, así que el servidor lo borra.
+async fn handle_delete_mailbox_item(
+    State(state): State<RelayAppState>,
+    AxumPath((box_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_identifier(&box_id) || !is_safe_identifier(&item_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "box_id o item_id inválido",
+        );
+    }
+    let secret = match parse_delete_secret_header(&headers) {
+        Ok(secret) => secret,
+        Err((code, detail)) => return json_error(StatusCode::BAD_REQUEST, code, detail),
+    };
+
+    let box_key = mailbox_storage_key(&box_id);
+    let deleted = run_storage(&state, move |storage| {
+        storage.delete_mailbox_item(&box_key, &item_id, &secret)
+    })
+    .await;
+
+    match deleted {
+        Ok(DeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(DeleteOutcome::NotFound) => json_error(
             StatusCode::NOT_FOUND,
-            "mailbox_not_found",
-            "buzón no encontrado",
+            "not_found",
+            "buzón o sobre no encontrado",
         ),
-        Err(err) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "storage_error",
-            err.to_string(),
+        Ok(DeleteOutcome::Forbidden) => json_error(
+            StatusCode::FORBIDDEN,
+            "invalid_delete_secret",
+            "el secreto del organizador no coincide o el buzón se registró sin owner_token_hash_b64",
         ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
@@ -515,18 +896,185 @@ async fn handle_print_quote(
     }
 }
 
+/// `POST /v1/print/checkout` — Crea el pedido temporal y devuelve la URL de checkout del proveedor.
+/// El servidor solo guarda los hashes SHA-256 declarados de los dos PDF y la caducidad del pedido.
 async fn handle_print_checkout(
     State(state): State<RelayAppState>,
     Json(req): Json<PrintCheckoutRequest>,
 ) -> Response {
-    match state.print_provider.create_checkout(&req) {
-        Ok(checkout) => (StatusCode::CREATED, Json(checkout)).into_response(),
+    let checkout = match state.print_provider.create_checkout(&req) {
+        Ok(checkout) => checkout,
         Err(PrintProviderError::InvalidSpec(msg)) => {
-            json_error(StatusCode::BAD_REQUEST, "invalid_checkout_spec", msg)
+            return json_error(StatusCode::BAD_REQUEST, "invalid_checkout_spec", msg);
         }
         Err(PrintProviderError::Upstream(msg)) => {
-            json_error(StatusCode::BAD_GATEWAY, "print_provider_error", msg)
+            return json_error(StatusCode::BAD_GATEWAY, "print_provider_error", msg);
         }
+    };
+
+    if !is_sha256_hex(&req.interior_pdf_sha256) || !is_sha256_hex(&req.cover_pdf_sha256) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_checkout_spec",
+            "los hashes SHA-256 de interior.pdf y cover.pdf deben ser 64 caracteres hexadecimales",
+        );
+    }
+    if !is_safe_identifier(&checkout.order_id) {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            "print_provider_error",
+            "el proveedor de impresión devolvió un identificador de pedido no válido",
+        );
+    }
+
+    let record = PrintOrderRecord {
+        order_id: checkout.order_id.clone(),
+        interior_sha256_hex: req.interior_pdf_sha256.to_ascii_lowercase(),
+        cover_sha256_hex: req.cover_pdf_sha256.to_ascii_lowercase(),
+        expires_at_unix: current_unix_seconds()
+            .saturating_add(i64::from(checkout.pdf_upload_ttl_seconds)),
+    };
+    match run_storage(&state, move |storage| storage.register_print_order(record)).await {
+        Ok(()) => (StatusCode::CREATED, Json(checkout)).into_response(),
+        Err(err) => storage_error_response(&err),
+    }
+}
+
+enum PrintUploadOutcome {
+    Stored { expires_at_unix: i64 },
+    OrderNotFound,
+    HashMismatch,
+}
+
+/// `PUT /v1/print/files/{order_id}/{interior|cover}.pdf` — Sube un PDF temporal de un pedido ya creado.
+/// Solo se acepta si su SHA-256 coincide con el declarado en `POST /v1/print/checkout`.
+async fn handle_put_print_file(
+    State(state): State<RelayAppState>,
+    AxumPath((order_id, file_name)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(limited) = upload_rate_limited(&state, &headers) {
+        return limited;
+    }
+    if !is_safe_identifier(&order_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_order_id",
+            "order_id inválido",
+        );
+    }
+    let Some(kind) = PrintFileKind::from_file_name(&file_name) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "print_file_not_found",
+            "solo existen interior.pdf y cover.pdf",
+        );
+    };
+    if body.len() > state.print_file_max_bytes {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "pdf_too_large",
+            format!(
+                "el PDF supera el límite máximo de {} bytes",
+                state.print_file_max_bytes
+            ),
+        );
+    }
+    if !body.starts_with(PDF_MAGIC) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_pdf",
+            "el cuerpo no empieza por la cabecera %PDF-",
+        );
+    }
+
+    let size_bytes = body.len();
+    let now_unix = current_unix_seconds();
+    let order_id_for_storage = order_id.clone();
+    let outcome = run_storage(&state, move |storage| {
+        let Some(order) = storage.get_print_order(&order_id_for_storage, now_unix)? else {
+            return Ok(PrintUploadOutcome::OrderNotFound);
+        };
+        let expected_sha256 = match kind {
+            PrintFileKind::Interior => &order.interior_sha256_hex,
+            PrintFileKind::Cover => &order.cover_sha256_hex,
+        };
+        let actual_sha256 = storage::hex_lower(&Sha256::digest(&body));
+        if &actual_sha256 != expected_sha256 {
+            return Ok(PrintUploadOutcome::HashMismatch);
+        }
+        if storage.put_print_file(&order_id_for_storage, kind, Vec::from(body), now_unix)? {
+            Ok(PrintUploadOutcome::Stored {
+                expires_at_unix: order.expires_at_unix,
+            })
+        } else {
+            Ok(PrintUploadOutcome::OrderNotFound)
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(PrintUploadOutcome::Stored { expires_at_unix }) => (
+            StatusCode::CREATED,
+            Json(PrintFileUploadResponse {
+                order_id,
+                file_name: kind.file_name().to_string(),
+                size_bytes,
+                expires_at_unix,
+            }),
+        )
+            .into_response(),
+        Ok(PrintUploadOutcome::OrderNotFound) => json_error(
+            StatusCode::NOT_FOUND,
+            "print_order_not_found",
+            "pedido de imprenta no encontrado o caducado",
+        ),
+        Ok(PrintUploadOutcome::HashMismatch) => json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pdf_hash_mismatch",
+            "el SHA-256 del PDF no coincide con el declarado al crear el pedido",
+        ),
+        Err(err) => storage_error_response(&err),
+    }
+}
+
+/// `GET /v1/print/files/{order_id}/{interior|cover}.pdf` — URL temporal que descarga el proveedor de impresión.
+async fn handle_get_print_file(
+    State(state): State<RelayAppState>,
+    AxumPath((order_id, file_name)): AxumPath<(String, String)>,
+) -> Response {
+    let kind = PrintFileKind::from_file_name(&file_name);
+    let (true, Some(kind)) = (is_safe_identifier(&order_id), kind) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "print_file_not_found",
+            "PDF de imprenta no encontrado o caducado",
+        );
+    };
+
+    let now_unix = current_unix_seconds();
+    let fetched = run_storage(&state, move |storage| {
+        storage.get_print_file(&order_id, kind, now_unix)
+    })
+    .await;
+
+    match fetched {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/pdf"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "print_file_not_found",
+            "PDF de imprenta no encontrado o caducado",
+        ),
+        Err(err) => storage_error_response(&err),
     }
 }
 
@@ -535,4 +1083,76 @@ pub(crate) fn is_safe_identifier(s: &str) -> bool {
     (3..=64).contains(&len)
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_hint_title_is_trimmed_and_bounded_to_70_chars() {
+        assert_eq!(normalize_public_hint_title(None), Ok(None));
+        assert_eq!(normalize_public_hint_title(Some("   ")), Ok(None));
+        assert_eq!(
+            normalize_public_hint_title(Some("  Croquetas de la Abuela — 4 raciones  ")),
+            Ok(Some("Croquetas de la Abuela — 4 raciones".to_string()))
+        );
+        // El límite se mide en caracteres, no en bytes.
+        assert!(normalize_public_hint_title(Some(&"ñ".repeat(70))).is_ok());
+        assert!(normalize_public_hint_title(Some(&"ñ".repeat(71))).is_err());
+        assert!(normalize_public_hint_title(Some("dos\nlíneas")).is_err());
+        assert!(normalize_public_hint_title(Some("tab\tulado")).is_err());
+    }
+
+    #[test]
+    fn delete_secret_header_must_be_base64url_of_32_bytes() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            parse_delete_secret_header(&headers).map_err(|(code, _)| code),
+            Err("missing_delete_secret")
+        );
+
+        let valid = recetario_crypto::encode_base64url(&[5_u8; DELETE_SECRET_BYTES]);
+        headers.insert(
+            DELETE_SECRET_HEADER,
+            valid.parse().expect("valor de cabecera"),
+        );
+        assert_eq!(
+            parse_delete_secret_header(&headers).map_err(|(code, _)| code),
+            Ok(vec![5_u8; DELETE_SECRET_BYTES])
+        );
+
+        let short = recetario_crypto::encode_base64url(&[5_u8; 31]);
+        headers.insert(
+            DELETE_SECRET_HEADER,
+            short.parse().expect("valor de cabecera"),
+        );
+        assert_eq!(
+            parse_delete_secret_header(&headers).map_err(|(code, _)| code),
+            Err("invalid_delete_secret_format")
+        );
+    }
+
+    #[test]
+    fn rate_limiter_blocks_after_limit_and_forgets_stale_clients() {
+        let limiter = IpRateLimiter::new(2, Duration::from_millis(20));
+        assert!(limiter.check_allowed("203.0.113.1"));
+        assert!(limiter.check_allowed("203.0.113.1"));
+        assert!(!limiter.check_allowed("203.0.113.1"));
+        assert!(limiter.check_allowed("203.0.113.2"));
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(limiter.check_allowed("203.0.113.1"));
+    }
+
+    #[test]
+    fn mailbox_ids_are_case_insensitive_and_sha256_hex_is_validated() {
+        assert_eq!(
+            mailbox_storage_key("Libro-Navidad_2026"),
+            "libro-navidad_2026"
+        );
+        assert!(is_sha256_hex(&"a1".repeat(32)));
+        assert!(!is_sha256_hex(&"g1".repeat(32)));
+        assert!(!is_sha256_hex(&"a1".repeat(31)));
+    }
 }

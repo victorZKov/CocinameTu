@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "license": "MIT OR Apache-2.0",
+  "packageManager": "pnpm@10.33.0",
   "scripts": {
     "check": "pnpm --filter @recetario/ui-shared check && pnpm --filter @recetario/web-pwa check && pnpm --filter @recetario/tauri-app check",
     "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build"

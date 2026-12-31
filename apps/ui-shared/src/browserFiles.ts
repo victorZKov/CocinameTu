@@ -1,0 +1,43 @@
+// Utilidades de archivos del navegador que usan varias pantallas: pasar base64 a bytes, descargar un
+// archivo generado y leer un archivo elegido por el usuario.
+
+/** Decodifica base64 estándar o base64url, con o sin relleno. */
+export function decodeBase64ToBytes(b64: string): Uint8Array {
+  const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+/** Ofrece `bytes` al usuario como descarga con el nombre indicado. */
+export function triggerBrowserDownload(filename: string, bytes: Uint8Array, mimeType: string): void {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy.buffer], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/** Lee un archivo elegido por el usuario y devuelve su contenido en base64 estándar. */
+export function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo'));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      // `readAsDataURL` devuelve "data:<tipo>;base64,<contenido>".
+      resolve(result.slice(result.indexOf(',') + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+}

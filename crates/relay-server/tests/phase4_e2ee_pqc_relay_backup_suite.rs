@@ -21,8 +21,8 @@ use recetario_relay_server::{
     RelayAppState, ShareUploadResponse, MAX_ENCRYPTED_BLOB_BYTES,
 };
 use recetario_sync_backup::{
-    export_snapshot_atomic, restore_snapshot_file_atomic, sign_aws_sigv4, BackupError,
-    BackupProtection, S3CompatibleConfig, WebDavBackupClient, WebDavConfig,
+    export_snapshot_atomic, restore_snapshot_file_atomic, BackupError, BackupProtection,
+    WebDavBackupClient, WebDavConfig,
 };
 use tower::ServiceExt;
 use wasm_web::{
@@ -168,6 +168,7 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
     let reg_body = serde_json::to_vec(&RegisterMailboxRequest {
         box_id: box_id.to_string(),
         xwing_pubkey_b64: encode_base64url(owner_kp.public_key_bytes()),
+        owner_token_hash_b64: None,
     })
     .expect("reg json");
 
@@ -569,26 +570,6 @@ async fn e2e_encrypted_tar_zst_argon2id_snapshot_dedup_restore_and_webdav_roundt
         fs::read(restored_media_dir.join("manuscrito.webp")).expect("r3"),
         distinct_photo
     );
-
-    // Verificar firma determinista SigV4 para conector S3/R2
-    let sigv4 = sign_aws_sigv4(
-        "PUT",
-        "/recetario-backups/snap.tar.zst.enc",
-        "s3.eu-west-1.amazonaws.com",
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "20261231T150000Z",
-        &S3CompatibleConfig {
-            endpoint_url: "https://s3.eu-west-1.amazonaws.com".to_string(),
-            region: "eu-west-1".to_string(),
-            bucket: "recetario-backups".to_string(),
-            access_key_id: "S3TESTKEYID00EXAMPLE".to_string(),
-            secret_access_key: "test-s3-secret-key-for-sigv4-unit-test".to_string(),
-        },
-    )
-    .expect("sigv4");
-    assert!(sigv4.starts_with(
-        "AWS4-HMAC-SHA256 Credential=S3TESTKEYID00EXAMPLE/20261231/eu-west-1/s3/aws4_request"
-    ));
 
     let _ = fs::remove_dir_all(&temp_root);
 }

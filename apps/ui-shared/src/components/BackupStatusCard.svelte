@@ -21,7 +21,7 @@
 <section class="bento-card sovereignty-card" aria-labelledby="backup-card-heading">
   <div class="sov-head">
     <div>
-      <span class="badge-pill badge-mint">iCloud · Google Drive · WebDAV · S3 · .tar.zst</span>
+      <span class="badge-pill badge-mint">iCloud · Google Drive · WebDAV · .tar.zst</span>
       <h3 id="backup-card-heading">Soberanía de Datos y Copias Cifradas</h3>
     </div>
     {#if status}

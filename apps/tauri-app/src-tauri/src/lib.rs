@@ -3,6 +3,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod sharing;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -17,9 +19,9 @@ use recetario_book_engine::{
     BookTemplateStyle, CuratableRecipe, TrimSize,
 };
 use recetario_crypto::{
-    approve_qr_session_from_mobile, encode_base64url, open_recipe_bundle, parse_qr_pairing_uri,
-    seal_recipe_bundle, seal_sync_delta, verify_and_seal_for_mailbox, Argon2BackupParams,
-    HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
+    approve_qr_session_from_mobile, encode_base64url, parse_qr_pairing_uri, seal_sync_delta,
+    verify_and_seal_for_mailbox, Argon2BackupParams, HybridSigningKeypair, MailboxKeypair,
+    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_db::{Database, SaveRecipeInput, StoredRecipe};
 use recetario_domain::{
@@ -40,6 +42,12 @@ use seed_builder::{default_culinary_substitutions, default_food_catalog};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use sharing::{
+    CocinaFileExportDto, ImportChoiceDto, ImportDecisionDto, ImportPreviewDto,
+    ImportPreviewOutcomeDto, ImportPreviewRecipeDto, ImportResultDto, ImportSourceDto,
+    OfflineQrDto, ShareLinkDto, ShareRequestDto, DEFAULT_RELAY_BASE_URL, MAX_SHARE_BLOB_BYTES,
+};
+
 /// Error tipado y serializable en la frontera IPC de Tauri (`AGENTS.md` Guardarraíl #2).
 #[derive(Debug, Clone, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
@@ -58,6 +66,10 @@ pub enum TauriBoundaryError {
     CryptoOrBackup(String),
     #[error("bloqueo interno de estado concurrente")]
     StatePoisoned,
+    /// Fallo al compartir o importar. `message` es una frase en castellano pensada para mostrarla tal
+    /// cual al usuario; `code` identifica el caso para pruebas y registros.
+    #[error("{message}")]
+    Sharing { code: String, message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +81,12 @@ pub struct RecipeCardDto {
     pub times_cooked: u32,
     pub family_rating: Option<u8>,
     pub cover_data_url: Option<String>,
+    /// Nombre de quien compartió la receta, si llegó de otra persona.
+    #[serde(default)]
+    pub shared_by: Option<String>,
+    /// `id` de la receta de la que esta es variante familiar, si lo es.
+    #[serde(default)]
+    pub variant_of_recipe_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,14 +213,6 @@ pub struct ExportedBackupDto {
     pub unique_blobs: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DirectShareCreatedDto {
-    pub share_url: String,
-    pub opaque_blob_b64: String,
-    pub fragment_key: String,
-    pub byte_length: usize,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedBrowserDto {
     pub channel_id: String,
@@ -238,6 +248,10 @@ struct CoreInner {
     last_backup_iso: Option<String>,
     mailboxes: HashMap<String, MailboxKeypair>,
     last_mailbox_invite: Option<String>,
+    /// Servidor al que se suben los enlaces compartidos y en el que se crean los buzones.
+    relay_base_url: String,
+    /// Paquetes abiertos en la vista previa de importación, a la espera de la decisión del usuario.
+    pending_imports: Vec<sharing::PendingImport>,
 }
 
 impl TauriCoreState {
@@ -317,6 +331,8 @@ impl TauriCoreState {
                 last_backup_iso: None,
                 mailboxes: HashMap::new(),
                 last_mailbox_invite: None,
+                relay_base_url: DEFAULT_RELAY_BASE_URL.to_string(),
+                pending_imports: Vec::new(),
             }),
         })
     }
@@ -823,63 +839,15 @@ impl TauriCoreState {
         })
     }
 
-    pub fn create_direct_share_link(
-        &self,
-        recipe: RecipeDocV1,
-    ) -> Result<DirectShareCreatedDto, TauriBoundaryError> {
-        let bundle = SharedRecipeBundle {
-            recipe,
-            cover_webp: None,
-        };
-        let (opaque, frag_key) = seal_recipe_bundle(&bundle)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        let share_id = new_uuid_v7();
-        Ok(DirectShareCreatedDto {
-            share_url: format!("https://cocinametu.es/s/{share_id}#{frag_key}"),
-            opaque_blob_b64: encode_base64url(&opaque),
-            fragment_key: frag_key,
-            byte_length: opaque.len(),
-        })
-    }
-
-    pub fn import_direct_share_payload(
-        &self,
-        opaque_blob: &[u8],
-        fragment_key: &str,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        let bundle = open_recipe_bundle(opaque_blob, fragment_key)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let CoreInner {
-            ref mut db,
-            ref catalog_index,
-            ref embedder,
-            ref cover_images,
-            ..
-        } = *guard;
-        let stored = save_and_index_recipe(
-            db,
-            catalog_index,
-            embedder,
-            bundle.recipe,
-            SourceType::Shared,
-            ExtractionEngine::RustHeuristic,
-        )?;
-        Ok(map_stored_to_card(stored, cover_images))
-    }
-
     pub fn create_collaborative_mailbox(&self, box_id: &str) -> Result<String, TauriBoundaryError> {
         let clean_box = box_id.trim();
         let kp = MailboxKeypair::generate()
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        let invite = kp.build_invite_link("https://cocinametu.es", clean_box);
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let invite = kp.build_invite_link(&guard.relay_base_url, clean_box);
         guard.mailboxes.insert(clean_box.to_string(), kp);
         guard.last_mailbox_invite = Some(invite.clone());
         Ok(invite)
@@ -1168,6 +1136,21 @@ fn save_and_index_recipe(
     source_type: SourceType,
     extraction_engine: ExtractionEngine,
 ) -> Result<StoredRecipe, TauriBoundaryError> {
+    let input = prepare_save_input(catalog_index, doc, source_type, extraction_engine)?;
+    let stored = db
+        .save_recipe(&input)
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+    index_recipe_embedding(db, embedder, &stored)?;
+    Ok(stored)
+}
+
+/// Calcula la nutrición y las etiquetas dietéticas de una receta y prepara su escritura en SQLite.
+fn prepare_save_input(
+    catalog_index: &FoodCatalogIndex,
+    doc: RecipeDocV1,
+    source_type: SourceType,
+    extraction_engine: ExtractionEngine,
+) -> Result<SaveRecipeInput, TauriBoundaryError> {
     let report = analyze_recipe_nutrition(&doc, catalog_index)
         .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
     let nutrition_json = serde_json::to_string(&report.per_serving)
@@ -1178,17 +1161,21 @@ fn save_and_index_recipe(
     input.extraction_engine = extraction_engine;
     input.dietary_flags = report.dietary_flags;
     input.nutrition_per_serving_json = Some(nutrition_json);
+    Ok(input)
+}
 
-    let stored = db
-        .save_recipe(&input)
-        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+/// Calcula y guarda el vector de búsqueda semántica de una receta ya almacenada.
+fn index_recipe_embedding(
+    db: &mut Database,
+    embedder: &DeterministicEmbedder,
+    stored: &StoredRecipe,
+) -> Result<(), TauriBoundaryError> {
     let passage = format_recipe_for_embedding(&stored.doc);
     let vec256 = embedder
         .embed_passage(&passage)
         .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
     db.upsert_recipe_embedding(&stored.doc.id, &vec256)
-        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-    Ok(stored)
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))
 }
 
 fn map_stored_to_card(
@@ -1204,6 +1191,8 @@ fn map_stored_to_card(
         times_cooked: stored.times_cooked,
         family_rating: stored.family_rating,
         cover_data_url,
+        shared_by: stored.shared_by,
+        variant_of_recipe_id: stored.variant_of_recipe_id,
     }
 }
 
@@ -1437,13 +1426,15 @@ fn starter_family_recipes() -> Vec<RecipeDocV1> {
 // ============================================================================
 
 pub mod commands {
-    use tauri::State;
+    use tauri::{Manager, Runtime, State};
 
     use super::{
         BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
-        CompiledBookDownloadDto, DirectShareCreatedDto, ExportedBackupDto, HybridSearchResponseDto,
-        LinkedBrowserDto, NutritionPerServingDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1,
-        ScaledRecipe, TauriBoundaryError, TauriCoreState, VariantSuggestionDto,
+        CocinaFileExportDto, CompiledBookDownloadDto, ExportedBackupDto, HybridSearchResponseDto,
+        ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
+        LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto, PrintQuoteDto, RecipeCardDto,
+        RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, TauriBoundaryError,
+        TauriCoreState, VariantSuggestionDto,
     };
 
     #[tauri::command]
@@ -1574,37 +1565,85 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_create_direct_share(
+    pub async fn cmd_create_share_link(
         state: State<'_, TauriCoreState>,
-        recipe: RecipeDocV1,
-    ) -> Result<DirectShareCreatedDto, TauriBoundaryError> {
-        state.create_direct_share_link(recipe)
+        request: ShareRequestDto,
+    ) -> Result<ShareLinkDto, TauriBoundaryError> {
+        state.create_share_link(request).await
     }
 
     #[tauri::command]
-    pub fn cmd_import_direct_share(
+    pub fn cmd_list_share_links(
         state: State<'_, TauriCoreState>,
-        opaque_blob: Vec<u8>,
-        fragment_key: String,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.import_direct_share_payload(&opaque_blob, &fragment_key)
+        recipe_id: Option<String>,
+    ) -> Result<Vec<ShareLinkDto>, TauriBoundaryError> {
+        state.list_share_links(recipe_id.as_deref())
     }
 
     #[tauri::command]
-    pub fn cmd_create_mailbox(
+    pub async fn cmd_revoke_share_link(
+        state: State<'_, TauriCoreState>,
+        share_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.revoke_share_link(&share_id).await
+    }
+
+    /// Guarda el archivo en la carpeta de descargas del sistema. Es `async` para que la derivación de
+    /// la clave de la contraseña no bloquee la interfaz.
+    #[tauri::command]
+    pub async fn cmd_export_cocina_file<R: Runtime>(
+        app: tauri::AppHandle<R>,
+        state: State<'_, TauriCoreState>,
+        request: ShareRequestDto,
+        passphrase: Option<String>,
+    ) -> Result<CocinaFileExportDto, TauriBoundaryError> {
+        let download_dir = app.path().download_dir().ok();
+        state.export_cocina_file(&request, passphrase.as_deref(), download_dir.as_deref())
+    }
+
+    #[tauri::command]
+    pub fn cmd_encode_offline_qr(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+        shared_by: Option<String>,
+    ) -> Result<OfflineQrDto, TauriBoundaryError> {
+        state.encode_offline_qr(&recipe_id, shared_by.as_deref())
+    }
+
+    #[tauri::command]
+    pub async fn cmd_preview_import(
+        state: State<'_, TauriCoreState>,
+        source: ImportSourceDto,
+    ) -> Result<ImportPreviewOutcomeDto, TauriBoundaryError> {
+        state.preview_import(source).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_apply_import(
+        state: State<'_, TauriCoreState>,
+        import_token: String,
+        decisions: Vec<ImportDecisionDto>,
+    ) -> Result<ImportResultDto, TauriBoundaryError> {
+        state.apply_import(&import_token, &decisions)
+    }
+
+    #[tauri::command]
+    pub async fn cmd_create_mailbox(
         state: State<'_, TauriCoreState>,
         box_id: String,
     ) -> Result<String, TauriBoundaryError> {
-        state.create_collaborative_mailbox(&box_id)
+        state.create_collaborative_mailbox_via_relay(&box_id).await
     }
 
     #[tauri::command]
-    pub fn cmd_submit_to_mailbox(
+    pub async fn cmd_submit_to_mailbox(
         state: State<'_, TauriCoreState>,
         invite_url: String,
         recipe: RecipeDocV1,
     ) -> Result<(String, usize), TauriBoundaryError> {
-        state.submit_to_collaborative_mailbox(&invite_url, &recipe)
+        state
+            .submit_to_mailbox_via_relay(&invite_url, &recipe)
+            .await
     }
 
     #[tauri::command]
@@ -1638,7 +1677,6 @@ pub mod commands {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use recetario_crypto::decode_base64url;
 
     #[test]
     fn full_tauri_core_commands_pipeline_runs_end_to_end_offline() {
@@ -1702,15 +1740,6 @@ mod tests {
             .export_encrypted_backup(Some("clave-tauri-familiar".to_string()))
             .expect("backup");
         assert_eq!(snap.filename, "cocinametu_backup.tar.zst.enc");
-
-        let share = state
-            .create_direct_share_link(captured.doc.clone())
-            .expect("share");
-        let raw_opaque = decode_base64url(&share.opaque_blob_b64).expect("b64");
-        let reimported = state
-            .import_direct_share_payload(&raw_opaque, &share.fragment_key)
-            .expect("reimport");
-        assert_eq!(reimported.doc.title, captured.doc.title);
 
         let invite = state
             .create_collaborative_mailbox("libro-tauri")

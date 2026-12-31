@@ -1,11 +1,21 @@
 use std::path::{Component, Path, PathBuf};
 
-use axum::extract::{Request, State};
+use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::{json_error, RelayAppState};
+use crate::{current_unix_seconds, is_safe_identifier, json_error, run_storage, RelayAppState};
+
+/// Título OpenGraph genérico de un enlace compartido (`SHARING_SPEC.md` §3 Canal A). Es el que ven
+/// WhatsApp o Telegram salvo que el emisor haya activado `public_hint_title`.
+pub const GENERIC_SHARE_OG_TITLE: &str =
+    "Te han compartido una receta familiar privada en CocinameTu.es";
+/// Descripción OpenGraph genérica; nunca contiene datos de la receta.
+pub const GENERIC_SHARE_OG_DESCRIPTION: &str =
+    "El contenido viaja cifrado de extremo a extremo: solo quien tiene el enlace completo puede leerlo.";
+/// Valor de `og:site_name`.
+pub const SHARE_OG_SITE_NAME: &str = "CocinameTu";
 
 /// Cabeceras estrictas de seguridad para servir `cocinametu.es` (`CSP`, `COOP/COEP`, `CORP`, `HSTS`, `nosniff`, `DENY`).
 pub async fn security_headers_middleware(request: Request, next: Next) -> Response {
@@ -60,8 +70,128 @@ pub async fn handle_web_logout() -> Response {
         .into_response()
 }
 
+/// `GET /s/{id}` — Página de aterrizaje de un enlace compartido con etiquetas OpenGraph.
+///
+/// Sirve el `index.html` de la SPA (o un HTML mínimo si no hay `static_dir`) con las etiquetas inyectadas
+/// en `<head>`. `og:title` solo muestra el nombre del plato si el emisor envió `public_hint_title` al subir
+/// el enlace; en cualquier otro caso (sin hint, id inexistente, enlace caducado o error del almacén) se usa
+/// [`GENERIC_SHARE_OG_TITLE`], de modo que la respuesta no revela si un id existe.
+pub async fn handle_share_landing(
+    State(state): State<RelayAppState>,
+    AxumPath(share_id): AxumPath<String>,
+) -> Response {
+    let hint_title = if is_safe_identifier(&share_id) {
+        let now_unix = current_unix_seconds();
+        run_storage(&state, move |storage| {
+            storage.get_share_meta(&share_id, now_unix)
+        })
+        .await
+        .ok()
+        .flatten()
+        .and_then(|meta| meta.public_hint_title)
+    } else {
+        None
+    };
+
+    let tags = build_open_graph_tags(hint_title.as_deref().unwrap_or(GENERIC_SHARE_OG_TITLE));
+    let index_html = match state.static_dir {
+        Some(ref root_dir) => tokio::fs::read_to_string(root_dir.join("index.html"))
+            .await
+            .ok(),
+        None => None,
+    };
+    let html = match index_html {
+        Some(index) => inject_into_head(&index, &tags),
+        None => minimal_share_landing_html(&tags),
+    };
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+/// Construye las etiquetas OpenGraph de un enlace compartido con el título ya escapado para HTML.
+pub fn build_open_graph_tags(og_title: &str) -> String {
+    format!(
+        concat!(
+            "<meta property=\"og:type\" content=\"website\">",
+            "<meta property=\"og:site_name\" content=\"{site}\">",
+            "<meta property=\"og:title\" content=\"{title}\">",
+            "<meta property=\"og:description\" content=\"{description}\">",
+            "<meta name=\"twitter:card\" content=\"summary\">",
+        ),
+        site = escape_html_attribute(SHARE_OG_SITE_NAME),
+        title = escape_html_attribute(og_title),
+        description = escape_html_attribute(GENERIC_SHARE_OG_DESCRIPTION),
+    )
+}
+
+/// Escapa un texto para usarlo dentro de un atributo HTML entre comillas dobles.
+pub fn escape_html_attribute(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Inserta `tags` justo después de la etiqueta de apertura `<head>` para que precedan a cualquier otra
+/// etiqueta OpenGraph que traiga el documento. Si el documento no tiene `<head>`, las inserta antes de
+/// `</head>`, después de `<html …>` o, como último recurso, al principio.
+fn inject_into_head(html: &str, tags: &str) -> String {
+    // `to_ascii_lowercase` no cambia la longitud en bytes, así que los índices valen para `html`.
+    let lower = html.to_ascii_lowercase();
+    let insert_at = lower
+        .find("<head>")
+        .map(|pos| pos + "<head>".len())
+        .or_else(|| {
+            lower
+                .find("<head ")
+                .and_then(|start| lower[start..].find('>').map(|end| start + end + 1))
+        })
+        .or_else(|| lower.find("</head>"))
+        .or_else(|| {
+            lower
+                .find("<html")
+                .and_then(|start| lower[start..].find('>').map(|end| start + end + 1))
+        })
+        .unwrap_or(0);
+
+    let mut out = String::with_capacity(html.len() + tags.len());
+    out.push_str(&html[..insert_at]);
+    out.push_str(tags);
+    out.push_str(&html[insert_at..]);
+    out
+}
+
+fn minimal_share_landing_html(tags: &str) -> String {
+    format!(
+        concat!(
+            "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "<title>CocinameTu</title>{tags}</head>",
+            "<body><p>Abre este enlace completo en CocinameTu para ver la receta. ",
+            "El servidor solo guarda datos cifrados y no puede leerla.</p></body></html>",
+        ),
+        tags = tags
+    )
+}
+
 /// Sirve el bundle estático de `apps/web-pwa/dist` (si `static_dir` está configurado) con fallback SPA seguro
-/// para `/`, `/app`, `/s/{id}` y `/m/{box_id}`.
+/// para `/`, `/app` y `/m/{box_id}` (`/s/{id}` lo atiende [`handle_share_landing`]).
 pub async fn handle_static_or_spa_fallback(
     State(state): State<RelayAppState>,
     request: Request,
@@ -169,5 +299,54 @@ fn guess_mime_type(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "ico" => "image/x-icon",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAGS: &str = "<meta property=\"og:title\" content=\"x\">";
+
+    #[test]
+    fn tags_go_right_after_the_opening_head_tag() {
+        assert_eq!(
+            inject_into_head("<html><head><title>t</title></head></html>", TAGS),
+            format!("<html><head>{TAGS}<title>t</title></head></html>")
+        );
+        // Etiqueta con atributos y en mayúsculas.
+        assert_eq!(
+            inject_into_head("<HTML><HEAD prefix=\"og: https://ogp.me/ns#\"><TITLE>t</TITLE></HEAD></HTML>", TAGS),
+            format!("<HTML><HEAD prefix=\"og: https://ogp.me/ns#\">{TAGS}<TITLE>t</TITLE></HEAD></HTML>")
+        );
+        // `<header>` del cuerpo no se confunde con `<head>`.
+        assert_eq!(
+            inject_into_head(
+                "<html><head></head><body><header>h</header></body></html>",
+                TAGS
+            ),
+            format!("<html><head>{TAGS}</head><body><header>h</header></body></html>")
+        );
+    }
+
+    #[test]
+    fn documents_without_head_still_get_the_tags() {
+        assert_eq!(
+            inject_into_head(
+                "<!doctype html><html lang=\"es\"><title>t</title></html>",
+                TAGS
+            ),
+            format!("<!doctype html><html lang=\"es\">{TAGS}<title>t</title></html>")
+        );
+        assert_eq!(inject_into_head("ñandú", TAGS), format!("{TAGS}ñandú"));
+    }
+
+    #[test]
+    fn og_title_is_escaped_for_html_attributes() {
+        let tags = build_open_graph_tags("Tarta \"de\" <b>casa</b> & 'co'");
+        assert!(tags.contains(
+            "<meta property=\"og:title\" content=\"Tarta &quot;de&quot; &lt;b&gt;casa&lt;/b&gt; &amp; &#39;co&#39;\">"
+        ));
+        assert!(!tags.contains("<b>"));
     }
 }

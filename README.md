@@ -62,9 +62,9 @@ CocinameTu/
     ├── importer/               # Extractor HTML schema.org/Recipe (JSON-LD/@graph) + limpiador espacial OCR
     ├── crypto/                 # E2EE Híbrido Post-Cuántico (#key, X-Wing, QR Auth PQC, Ed25519+ML-DSA-65, Argon2id)
     ├── book-engine/            # Curador local, auditoría >= 220 DPI y compilador Typst (interior.pdf + cover.pdf)
-    ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV / S3
+    ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV + archivos .cocina
     ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown): QR X-Wing, sync E2EE y bóveda OPFS
-    ├── relay-server/           # Servidor ciego Axum (/v1/qr, /v1/sync, /v1/share, /v1/mailbox + SPA estática CSP/COOP/COEP)
+    ├── relay-server/           # Servidor ciego Axum con almacén en disco local (/v1/qr, /v1/sync, /v1/share, /v1/mailbox, /v1/print + SPA estática CSP/COOP/COEP)
     └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite, CSV BEDCA/USDA y paquete Wasm PWA
 ```
 
@@ -116,9 +116,17 @@ cd apps/tauri-app && pnpm dlx @tauri-apps/cli ios init
 cd apps/tauri-app && pnpm dlx @tauri-apps/cli android init
 ```
 
+La app de escritorio crea y abre los enlaces de recetas en `https://cocinametu.es`. Para probar compartir e importar en local, arranca el servidor del apartado 4 y pásale su dirección a la app con `COCINAMETU_RELAY_URL`. Solo se aceptan direcciones `https://` o `http://` de la propia máquina (`127.0.0.1`, `localhost`):
+
+```bash
+cd apps/tauri-app && COCINAMETU_RELAY_URL=http://127.0.0.1:8787 pnpm dlx @tauri-apps/cli dev -- --features desktop-wry
+```
+
+El archivo `.cocina` y el código QR directo funcionan sin servidor.
+
 ### 4. Despliegue Unificado de `cocinametu.es` (`crates/relay-server` + `apps/web-pwa`)
 
-El binario `recetario-relay-server` puede servir tanto la API ciega post-cuántica (`/v1/qr/*`, `/v1/sync/*`, `/v1/share/*`, `/v1/mailbox/*`) como el bundle estático de `apps/web-pwa/dist` (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`, `/app`) con cabeceras `CSP`, `COOP/COEP`, `CORP` y `HSTS`:
+El binario `recetario-relay-server` puede servir tanto la API ciega post-cuántica (`/v1/qr/*`, `/v1/sync/*`, `/v1/share/*`, `/v1/mailbox/*`, `/v1/print/*`) como el bundle estático de `apps/web-pwa/dist` (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`, `/app`) con cabeceras `CSP`, `COOP/COEP`, `CORP` y `HSTS`:
 
 ```bash
 # Ejecución directa local sirviendo estáticos compilados y datos ciegos en disco
@@ -128,6 +136,18 @@ RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BI
 # O despliegue contenedorizado endurecido (read-only rootfs, usuario no-root)
 docker compose up --build -d
 ```
+
+El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su propio disco (`RELAY_DATA_DIR`, con `index.sqlite`) y no usa Cloudflare R2, S3 ni ningún otro almacenamiento externo. Sin `RELAY_DATA_DIR` guarda todo en memoria y lo pierde al parar. Variables principales:
+
+| Variable | Por defecto | Efecto |
+|---|---|---|
+| `RELAY_DATA_DIR` (alias `DATA_DIR`) | sin valor: memoria | Carpeta del almacén en disco |
+| `MAX_STORAGE_GB` | `20` | Cuota total de disco; al agotarse las subidas reciben `507` |
+| `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de los enlaces (1 a 365 días) |
+| `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
+| `PRINT_CHECKOUT_BASE_URL` | — | Activa el checkout alojado de imprenta |
+
+El servidor debe estar detrás de un proxy inverso que fije `X-Forwarded-For`, porque el límite de peticiones se aplica por esa IP. La lista completa de variables, el contrato HTTP y lo pendiente están en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 
 ---
 
@@ -139,10 +159,10 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 1:** Dominio (`RecipeDocV1`), escalado no lineal, SQLite + FTS5 sin tildes, catálogo nutricional español/mediterráneo, motor nutricional determinista y parser OCR `heuristic-nlp` validado contra 20 recetas caseras reales.
 - [x] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `recipes_vec` + fusión RRF) e importador Web `schema.org/Recipe` + limpiador OCR.
 - [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
-- [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV / S3, `wasm-web` y `relay-server` ciego en Axum.
+- [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV, `wasm-web` y `relay-server` ciego en Axum. El cliente S3 de esta fase se retiró en la Fase 7.
 - [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
 - [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
-- [ ] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
+- [x] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
 - [ ] **Fase 8:** Dictado de recetas por voz con transcripción en el dispositivo y ordenación con el motor local, pensado para personas mayores.
 
 ---

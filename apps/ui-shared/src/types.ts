@@ -65,6 +65,10 @@ export interface RecipeCardItem {
   times_cooked: number;
   family_rating: number | null;
   cover_data_url: string | null;
+  /** Nombre de quien compartió la receta, si llegó de otra persona. */
+  shared_by?: string | null;
+  /** `id` de la receta de la que esta es variante familiar, si lo es. */
+  variant_of_recipe_id?: string | null;
 }
 
 export interface ScaledIngredient {
@@ -176,10 +180,119 @@ export interface BackupStatusView {
   mailbox_invite_url: string | null;
 }
 
-export interface DirectShareCreated {
+// --- Compartir e importar recetas (Fase 7, `SHARING_SPEC.md`) ---
+
+/** Qué se comparte: una o varias recetas, con nombre de envío y remitente opcionales. */
+export interface ShareRequest {
+  recipe_ids: string[];
+  /** Nombre del envío cuando lleva varias recetas ("Navidad en casa"). */
+  bundle_title: string | null;
+  /** Nombre que verá quien lo reciba ("De: Abuela Carmen"). */
+  shared_by: string | null;
+  /** Fotos ya reducidas para compartir (data URL), por `id` de receta. Sin entrada, la receta va sin foto. */
+  covers: Record<string, string>;
+}
+
+export interface ShareLinkRequest extends ShareRequest {
+  /** Si es `true`, el servidor recibe en claro un título para la vista previa del chat. */
+  public_preview: boolean;
+}
+
+/** Enlace activo creado desde este dispositivo. */
+export interface ShareLinkView {
+  share_id: string;
+  /** Enlace completo, con la clave detrás de `#`. */
   share_url: string;
-  fragment_key: string;
+  /** Texto para identificarlo en la lista: título de la receta, nombre del envío o "N recetas". */
+  label: string;
+  recipe_ids: string[];
+  recipe_count: number;
+  /** Título que el servidor muestra en la vista previa del chat; `null` si no se envió ninguno. */
+  public_hint_title: string | null;
+  created_at_unix: number;
+  expires_at_unix: number;
+  can_revoke: boolean;
+}
+
+/** Archivo `.cocina` generado. */
+export interface CocinaFileExport {
+  filename: string;
+  /** Ruta donde la app nativa lo ha guardado; `null` en navegador. */
+  saved_path: string | null;
+  /** Contenido en base64 para descargarlo desde el navegador; `null` si ya está guardado en disco. */
+  bytes_b64: string | null;
   byte_length: number;
+  recipe_count: number;
+  password_protected: boolean;
+}
+
+/** Código QR que contiene la receta completa, sin pasar por ningún servidor. */
+export interface OfflineQrView {
+  /** `false` si la receta es demasiado larga para un QR; entonces `path_d` va vacío. */
+  fits: boolean;
+  view_box_size: number;
+  path_d: string;
+  byte_length: number;
+  max_bytes: number;
+}
+
+/** Origen de una importación: texto pegado (enlace o contenido de un QR) o un archivo `.cocina`. */
+export type ImportSource =
+  | { kind: 'text'; text: string }
+  | { kind: 'cocina_file'; bytes_b64: string; passphrase: string | null };
+
+export type ImportConflictView =
+  | { kind: 'new' }
+  | { kind: 'identical'; existing_recipe_id: string }
+  | {
+      kind: 'changed';
+      existing_recipe_id: string;
+      existing_title: string;
+      matched_by: 'recipe_id' | 'slug_and_title';
+    };
+
+export interface ImportPreviewRecipe {
+  /** Posición de la receta dentro del envío; identifica la decisión en `applyImport`. */
+  index: number;
+  card: RecipeCardItem;
+  conflict: ImportConflictView;
+}
+
+export interface ImportPreview {
+  import_token: string;
+  bundle_title: string | null;
+  shared_by: string | null;
+  recipes: ImportPreviewRecipe[];
+}
+
+export type ImportPreviewOutcome =
+  | { status: 'ready'; preview: ImportPreview }
+  | { status: 'passphrase_required' }
+  | { status: 'wrong_passphrase' };
+
+/**
+ * Qué hacer con cada receta de un envío:
+ * - `save`: guardarla (receta nueva; si ya existe idéntica no se duplica).
+ * - `save_as_family_variant`: conservar la local y guardar la recibida como variante.
+ * - `update_existing`: sustituir la local; la versión anterior queda en el historial.
+ * - `skip`: no importarla.
+ */
+export type ImportChoice = 'save' | 'save_as_family_variant' | 'update_existing' | 'skip';
+
+export interface ImportDecision {
+  index: number;
+  choice: ImportChoice;
+}
+
+export interface ImportResult {
+  /** Recetas escritas en el recetario (nuevas, variantes y actualizadas). */
+  saved: RecipeCardItem[];
+  saved_new: number;
+  saved_as_variant: number;
+  updated: number;
+  /** Recetas que ya estaban con el mismo contenido y no se han duplicado. */
+  already_present: number;
+  skipped: number;
 }
 
 export interface LinkedBrowserView {
@@ -224,8 +337,20 @@ export interface RecetarioBackend {
   quotePrintOrder(pageCount: number, bindingType: BindingType, copies: number): Promise<PrintQuoteView>;
   getBackupStatus(): Promise<BackupStatusView>;
   exportEncryptedBackup(passphrase: string | null): Promise<{ filename: string; bytes_b64: string; unique_blobs: number }>;
-  createDirectShareLink(recipe: RecipeDocV1): Promise<DirectShareCreated>;
-  importDirectSharePayload(opaqueBlob: Uint8Array, fragmentKey: string): Promise<RecipeCardItem>;
+  /** Cifra las recetas, sube el paquete al servidor y devuelve el enlace para enviar. */
+  createShareLink(request: ShareLinkRequest): Promise<ShareLinkView>;
+  /** Enlaces activos creados desde este dispositivo; con `recipeId`, solo los que incluyen esa receta. */
+  listShareLinks(recipeId?: string | null): Promise<ShareLinkView[]>;
+  /** Borra el paquete del servidor: el enlace deja de funcionar. */
+  revokeShareLink(shareId: string): Promise<void>;
+  /** Genera un archivo `.cocina`; con contraseña, solo se abre con ella. */
+  exportCocinaFile(request: ShareRequest, passphrase: string | null): Promise<CocinaFileExport>;
+  /** Genera el QR que contiene la receta completa (una sola receta, sin foto). */
+  encodeOfflineQr(recipeId: string, sharedBy: string | null): Promise<OfflineQrView>;
+  /** Abre un enlace, un QR o un archivo `.cocina` y compara cada receta con el recetario local. */
+  previewImport(source: ImportSource): Promise<ImportPreviewOutcome>;
+  /** Guarda las recetas elegidas. Las recetas sin decisión no se importan. */
+  applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult>;
   createCollaborativeMailbox(boxId: string): Promise<string>;
   submitToCollaborativeMailbox(
     inviteUrl: string,

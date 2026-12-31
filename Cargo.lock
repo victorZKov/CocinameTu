@@ -2362,15 +2362,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4554,13 +4545,17 @@ name = "recetario-relay-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blake3",
  "futures-util",
+ "getrandom 0.3.4",
  "recetario-crypto",
  "recetario-db",
  "recetario-domain",
  "recetario-sync-backup",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.28",
  "tokio",
  "tower",
@@ -4573,7 +4568,6 @@ name = "recetario-sync-backup"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "hmac",
  "recetario-crypto",
  "recetario-db",
  "recetario-domain",
@@ -4607,6 +4601,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tauri",
+ "tauri-build",
  "tauri-plugin-local-ai",
  "tauri-plugin-local-ocr",
  "tauri-plugin-mobile-security",
@@ -7232,6 +7227,7 @@ dependencies = [
 name = "wasm-web"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.4",

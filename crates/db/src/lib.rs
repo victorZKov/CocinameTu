@@ -4,6 +4,7 @@
 )]
 
 pub mod hybrid_search;
+pub mod sharing;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,13 +23,23 @@ use recetario_domain::{
     RECIPE_SCHEMA_VERSION_V1,
 };
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+pub use sharing::{
+    ConflictMatch, ImportConflict, ImportOutcome, ImportResolution, RecipeHistoryEntry,
+    ShareLinkRecord,
+};
 use thiserror::Error;
 
 const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
 const MIGRATION_V2_SQL: &str = include_str!("migrations_v2.sql");
-const CURRENT_SCHEMA_VERSION: i32 = 2;
+const MIGRATION_V3_SQL: &str = include_str!("migrations_v3.sql");
+/// Migraciones en orden; cada una se aplica una sola vez dentro de su propia transacción.
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, MIGRATION_V1_SQL),
+    (2, MIGRATION_V2_SQL),
+    (3, MIGRATION_V3_SQL),
+];
 
 const FTS_STOPWORDS_ES: &[&str] = &[
     "a", "al", "con", "de", "del", "el", "en", "la", "las", "lo", "los", "o", "para", "por", "sin",
@@ -56,6 +67,12 @@ pub enum DbError {
 
     #[error("dimensión de vector inválida: se esperaban {expected} bytes, recibidos {actual}")]
     InvalidVectorBlob { expected: usize, actual: usize },
+
+    #[error("la receta importada entra en conflicto con «{existing_title}» y falta elegir cómo resolverlo")]
+    ImportConflictUnresolved {
+        existing_recipe_id: String,
+        existing_title: String,
+    },
 }
 
 impl From<rusqlite::Error> for DbError {
@@ -82,6 +99,12 @@ pub struct SaveRecipeInput {
     pub family_rating: Option<u8>,
     pub tags: Vec<String>,
     pub timestamp_unix: Option<i64>,
+    /// Atribución familiar de quien compartió la receta (`SHARING_SPEC.md` §5), si llegó por compartición.
+    #[serde(default)]
+    pub shared_by: Option<String>,
+    /// `id` de la receta local de la que esta es variante familiar, si se guardó como tal.
+    #[serde(default)]
+    pub variant_of_recipe_id: Option<String>,
 }
 
 impl SaveRecipeInput {
@@ -96,6 +119,8 @@ impl SaveRecipeInput {
             family_rating: None,
             tags: Vec::new(),
             timestamp_unix: None,
+            shared_by: None,
+            variant_of_recipe_id: None,
         }
     }
 }
@@ -115,6 +140,10 @@ pub struct StoredRecipe {
     pub family_rating: Option<u8>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub shared_by: Option<String>,
+    #[serde(default)]
+    pub variant_of_recipe_id: Option<String>,
 }
 
 /// Resultado de búsqueda léxica FTS5 ordenado por relevancia BM25.
@@ -183,24 +212,16 @@ impl Database {
             |row| row.get(0),
         )?;
 
-        if current_version < 1 {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(MIGRATION_V1_SQL)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![1_i32, current_unix_timestamp()],
-            )?;
-            tx.commit()?;
-        }
-
-        if current_version < CURRENT_SCHEMA_VERSION {
-            let tx = self.conn.transaction()?;
-            tx.execute_batch(MIGRATION_V2_SQL)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, current_unix_timestamp()],
-            )?;
-            tx.commit()?;
+        for (version, sql) in MIGRATIONS {
+            if current_version < *version {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![*version, current_unix_timestamp()],
+                )?;
+                tx.commit()?;
+            }
         }
 
         Ok(())
@@ -388,6 +409,18 @@ impl Database {
     /// Guarda o actualiza una receta completa (`recipes`, `recipe_ingredients`, `recipe_steps`, `recipes_fts`)
     /// en una única transacción atómica.
     pub fn save_recipe(&mut self, input: &SaveRecipeInput) -> Result<StoredRecipe, DbError> {
+        let tx = self.conn.transaction()?;
+        let stored = Self::save_recipe_in_tx(&tx, input)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Igual que [`Database::save_recipe`] pero dentro de una transacción ya abierta, para poder
+    /// combinarlo de forma atómica con otras escrituras (p. ej. archivar la versión anterior al importar).
+    pub(crate) fn save_recipe_in_tx(
+        tx: &Transaction<'_>,
+        input: &SaveRecipeInput,
+    ) -> Result<StoredRecipe, DbError> {
         input.doc.validate()?;
         if let Some(rating) = input.family_rating {
             if !(1..=5).contains(&rating) {
@@ -400,8 +433,6 @@ impl Database {
         let flavor_json = serde_json::to_string(&input.doc.flavors)?;
         let dietary_json = serde_json::to_string(&input.dietary_flags)?;
         let raw_json = serde_json::to_string(&input.doc)?;
-
-        let tx = self.conn.transaction()?;
 
         let existing_meta: Option<(i64, u32)> = tx
             .query_row(
@@ -422,12 +453,14 @@ impl Database {
                 id, slug, title, author_note, source_type, source_url, extraction_engine,
                 servings_base, prep_minutes, cook_minutes, difficulty, dish_category,
                 flavor_profile_json, dietary_flags_json, nutrition_per_serving_json,
-                times_cooked, family_rating, raw_json, created_at, updated_at, deleted_at
+                times_cooked, family_rating, raw_json, created_at, updated_at, deleted_at,
+                shared_by, variant_of_recipe_id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20, NULL
+                ?16, ?17, ?18, ?19, ?20, NULL,
+                ?21, ?22
              )
              ON CONFLICT(id) DO UPDATE SET
                 slug = excluded.slug,
@@ -447,7 +480,9 @@ impl Database {
                 family_rating = excluded.family_rating,
                 raw_json = excluded.raw_json,
                 updated_at = excluded.updated_at,
-                deleted_at = NULL",
+                deleted_at = NULL,
+                shared_by = excluded.shared_by,
+                variant_of_recipe_id = excluded.variant_of_recipe_id",
             params![
                 input.doc.id,
                 slug,
@@ -469,6 +504,8 @@ impl Database {
                 raw_json,
                 created_at,
                 now,
+                input.shared_by,
+                input.variant_of_recipe_id,
             ],
         )?;
 
@@ -555,8 +592,6 @@ impl Database {
             ],
         )?;
 
-        tx.commit()?;
-
         let total_minutes = input
             .doc
             .prep_minutes
@@ -574,6 +609,8 @@ impl Database {
             family_rating: input.family_rating,
             created_at,
             updated_at: now,
+            shared_by: input.shared_by.clone(),
+            variant_of_recipe_id: input.variant_of_recipe_id.clone(),
         })
     }
 
@@ -584,7 +621,7 @@ impl Database {
                     servings_base, prep_minutes, cook_minutes, total_minutes, difficulty,
                     dish_category, flavor_profile_json, dietary_flags_json,
                     nutrition_per_serving_json, times_cooked, family_rating,
-                    created_at, updated_at
+                    created_at, updated_at, shared_by, variant_of_recipe_id
              FROM recipes
              WHERE id = ?1 AND deleted_at IS NULL",
         )?;
@@ -614,6 +651,8 @@ impl Database {
         let family_rating_i64: Option<i64> = row.get(17)?;
         let created_at: i64 = row.get(18)?;
         let updated_at: i64 = row.get(19)?;
+        let shared_by: Option<String> = row.get(20)?;
+        let variant_of_recipe_id: Option<String> = row.get(21)?;
 
         let ingredients = self.load_recipe_ingredients(&id)?;
         let steps = self.load_recipe_steps(&id)?;
@@ -678,6 +717,8 @@ impl Database {
             family_rating,
             created_at,
             updated_at,
+            shared_by,
+            variant_of_recipe_id,
         }))
     }
 

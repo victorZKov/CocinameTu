@@ -7,77 +7,193 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, BlindStorage, FilesystemBlindStorage, InMemoryBlindStorage, IpRateLimiter,
-    LocalEstimatorPrintProvider, QrSyncHub, RelayAppState, S3R2BlindStorage,
-    MAX_ENCRYPTED_BLOB_BYTES,
+    build_relay_router, spawn_periodic_purge, BlindStorage, FilesystemBlindStorage,
+    HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider,
+    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, DEFAULT_PRINT_FILE_MAX_BYTES,
+    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
 };
-use recetario_sync_backup::S3CompatibleConfig;
+
+const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
+const DEFAULT_SHARE_TTL_DAYS: u32 = 90;
+const DEFAULT_PUBLIC_BASE_URL: &str = "https://cocinametu.es";
+const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+const BYTES_PER_MIB: usize = 1024 * 1024;
+
+/// Configuración del relay leída de variables de entorno.
+struct RelayConfig {
+    bind_addr: SocketAddr,
+    data_dir: Option<PathBuf>,
+    static_dir: Option<PathBuf>,
+    max_storage_bytes: u64,
+    share_ttl_seconds: i64,
+    print_file_max_bytes: usize,
+    print_checkout_base_url: Option<String>,
+    print_checkout_merchant_id: Option<String>,
+    public_base_url: String,
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Lee una variable de entorno opcional y la convierte; un valor presente pero ilegible es un error de
+/// configuración, no un motivo para usar el valor por defecto en silencio.
+fn parse_env<T: FromStr>(name: &str) -> Result<Option<T>, String> {
+    match non_empty_env(name) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("valor no válido en {name}: '{raw}'")),
+    }
+}
+
+fn load_config() -> Result<RelayConfig, String> {
+    let bind_addr = parse_env::<SocketAddr>("RELAY_BIND_ADDR")?
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787)));
+
+    // `DATA_DIR` es el nombre que usa `SHARING_SPEC.md`; `RELAY_DATA_DIR` es el de fases anteriores.
+    let data_dir = non_empty_env("RELAY_DATA_DIR")
+        .or_else(|| non_empty_env("DATA_DIR"))
+        .map(PathBuf::from);
+
+    let max_storage_gb = parse_env::<f64>("MAX_STORAGE_GB")?.unwrap_or(DEFAULT_MAX_STORAGE_GB);
+    if !max_storage_gb.is_finite() || max_storage_gb <= 0.0 {
+        return Err(format!(
+            "MAX_STORAGE_GB debe ser un número positivo (recibido {max_storage_gb})"
+        ));
+    }
+    let max_storage_bytes = (max_storage_gb * BYTES_PER_GIB) as u64;
+
+    let share_ttl_days = parse_env::<u32>("SHARE_TTL_DAYS")?.unwrap_or(DEFAULT_SHARE_TTL_DAYS);
+    let share_ttl_seconds = i64::from(share_ttl_days) * 86_400;
+    if share_ttl_days == 0 || share_ttl_seconds > MAX_SHARE_TTL_SECONDS {
+        return Err(format!(
+            "SHARE_TTL_DAYS debe estar entre 1 y {} días (recibido {share_ttl_days})",
+            MAX_SHARE_TTL_SECONDS / 86_400
+        ));
+    }
+
+    let print_file_max_bytes = match parse_env::<usize>("PRINT_MAX_PDF_MB")? {
+        None => DEFAULT_PRINT_FILE_MAX_BYTES,
+        Some(0) => return Err("PRINT_MAX_PDF_MB debe ser mayor que 0".to_string()),
+        Some(megabytes) => megabytes.saturating_mul(BYTES_PER_MIB),
+    };
+
+    Ok(RelayConfig {
+        bind_addr,
+        data_dir,
+        static_dir: non_empty_env("RELAY_STATIC_DIR").map(PathBuf::from),
+        max_storage_bytes,
+        share_ttl_seconds,
+        print_file_max_bytes,
+        print_checkout_base_url: non_empty_env("PRINT_CHECKOUT_BASE_URL"),
+        print_checkout_merchant_id: non_empty_env("PRINT_CHECKOUT_MERCHANT_ID"),
+        public_base_url: non_empty_env("RELAY_PUBLIC_BASE_URL")
+            .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
+    })
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let bind_addr: SocketAddr = env::var("RELAY_BIND_ADDR")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787)));
-
-    let storage: Arc<dyn BlindStorage> =
-        if let (Ok(endpoint_url), Ok(bucket), Ok(access_key_id), Ok(secret_access_key)) = (
-            env::var("RELAY_S3_ENDPOINT"),
-            env::var("RELAY_S3_BUCKET"),
-            env::var("RELAY_S3_ACCESS_KEY_ID"),
-            env::var("RELAY_S3_SECRET_ACCESS_KEY"),
-        ) {
-            let region = env::var("RELAY_S3_REGION").unwrap_or_else(|_| "auto".to_string());
-            match S3R2BlindStorage::new(S3CompatibleConfig {
-                endpoint_url,
-                region,
-                bucket,
-                access_key_id,
-                secret_access_key,
-            }) {
-                Ok(s3) => Arc::new(s3),
-                Err(err) => {
-                    eprintln!("Error inicializando backend S3/R2: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-        } else if let Ok(data_dir) = env::var("RELAY_DATA_DIR") {
-            match FilesystemBlindStorage::new(PathBuf::from(data_dir)) {
-                Ok(fs_store) => Arc::new(fs_store),
-                Err(err) => {
-                    eprintln!("Error inicializando backend en disco: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-        } else {
-            Arc::new(InMemoryBlindStorage::new())
-        };
-
-    let static_dir = env::var("RELAY_STATIC_DIR").ok().map(PathBuf::from);
-
-    let state = RelayAppState {
-        storage,
-        print_provider: Arc::new(LocalEstimatorPrintProvider),
-        rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
-        max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
-        qr_hub: Arc::new(QrSyncHub::default()),
-        static_dir,
-    };
-
-    let app = build_relay_router(state);
-    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
-        Ok(l) => l,
+    let config = match load_config() {
+        Ok(config) => config,
         Err(err) => {
-            eprintln!("Error abriendo puerto {bind_addr}: {err}");
+            eprintln!("Configuración del relay no válida: {err}");
             return ExitCode::from(1);
         }
     };
 
-    println!("Relay ciego PQC escuchando en http://{bind_addr}");
+    let storage: Arc<dyn BlindStorage> = match config.data_dir {
+        Some(ref data_dir) => {
+            match FilesystemBlindStorage::with_max_total_bytes(data_dir, config.max_storage_bytes) {
+                Ok(fs_store) => {
+                    println!(
+                        "Almacén en disco local: {} (cuota {} bytes)",
+                        data_dir.display(),
+                        config.max_storage_bytes
+                    );
+                    Arc::new(fs_store)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Error inicializando el almacén en disco {}: {err}",
+                        data_dir.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        None => {
+            println!(
+                "Sin RELAY_DATA_DIR/DATA_DIR: almacén en memoria (los datos se pierden al reiniciar)"
+            );
+            Arc::new(InMemoryBlindStorage::new())
+        }
+    };
+
+    let print_provider: Arc<dyn PrintProvider> = match config.print_checkout_base_url {
+        Some(ref checkout_base_url) => {
+            match HostedCheckoutPrintProvider::new(checkout_base_url, &config.public_base_url) {
+                Ok(provider) => {
+                    println!("Imprenta: checkout alojado en {checkout_base_url}");
+                    Arc::new(provider.with_merchant_id(config.print_checkout_merchant_id.clone()))
+                }
+                Err(err) => {
+                    // Se muestra solo el detalle: el texto de `Display` habla de las medidas del libro
+                    // y aquí el fallo está en una URL de configuración.
+                    let detail = match err {
+                        PrintProviderError::InvalidSpec(msg)
+                        | PrintProviderError::Upstream(msg) => msg,
+                    };
+                    eprintln!("Configuración de imprenta no válida: {detail}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        None => Arc::new(LocalEstimatorPrintProvider),
+    };
+
+    // Purga de caducados: una pasada al arrancar y después cada 6 horas.
+    let _purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
+
+    let state = RelayAppState {
+        storage,
+        print_provider,
+        rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
+        max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
+        qr_hub: Arc::new(QrSyncHub::default()),
+        static_dir: config.static_dir,
+        share_ttl_seconds: config.share_ttl_seconds,
+        upload_rate_limiter: Arc::new(IpRateLimiter::new(
+            DEFAULT_UPLOADS_PER_MINUTE,
+            Duration::from_secs(60),
+        )),
+        print_file_max_bytes: config.print_file_max_bytes,
+    };
+
+    let app = build_relay_router(state);
+    let listener = match tokio::net::TcpListener::bind(config.bind_addr).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("Error abriendo puerto {}: {err}", config.bind_addr);
+            return ExitCode::from(1);
+        }
+    };
+
+    println!(
+        "Relay ciego PQC escuchando en http://{} (caducidad de enlaces: {} días)",
+        config.bind_addr,
+        config.share_ttl_seconds / 86_400
+    );
     if let Err(err) = axum::serve(listener, app).await {
         eprintln!("Error en servidor Axum: {err}");
         return ExitCode::from(1);

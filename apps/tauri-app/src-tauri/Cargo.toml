@@ -38,6 +38,9 @@ tauri-plugin-mobile-security.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
+[build-dependencies]
+tauri-build.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 tokio.workspace = true

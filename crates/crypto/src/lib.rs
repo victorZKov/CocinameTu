@@ -4,6 +4,7 @@
 )]
 
 pub mod qr_pairing;
+pub mod sharing;
 pub mod zstd_codec;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -36,8 +37,19 @@ pub use qr_pairing::{
     MobileQrApprovalBundle, ParsedQrPairingUri, QrSvgGeometry, QrWebEphemeralSession,
     SyncChannelKey, SyncDeltaPayloadV1, VerifiedWebSyncChannel, QR_PAIRING_URI_PREFIX,
 };
+pub use recetario_domain::{ShareBundleV1, SharedRecipeEntry, SHARE_BUNDLE_VERSION_V1};
+pub use sharing::{
+    cover_bytes_from_data_url, cover_data_url_from_bytes, cover_image_mime_type,
+    decode_offline_recipe_qr, encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle,
+    is_cocina_bundle_encrypted, open_share_bundle_v1, parse_share_link, seal_share_bundle_v1,
+    OfflineQrEncoded, ParsedShareLink, SealedShareBundleV1, SharedPackView, SharedRecipeView,
+    COCINA_ENCRYPTED_MAGIC, COCINA_MIME_TYPE, COCINA_PLAIN_MAGIC, MAX_OFFLINE_QR_BYTES,
+    OFFLINE_QR_PREFIX,
+};
 pub use zstd_codec::{
-    compress_zstd, decompress_zstd_bounded, encode_rfc8878_raw_frame, MAX_DECOMPRESSED_SHARE_BYTES,
+    compress_zstd, compress_zstd_pure_rust, compress_zstd_with_level, decompress_zstd_bounded,
+    encode_rfc8878_raw_frame, DEFAULT_ZSTD_LEVEL, MAX_DECOMPRESSED_SHARE_BYTES,
+    OFFLINE_QR_ZSTD_LEVEL,
 };
 
 /// Tamaños canónicos de primitivas criptográficas post-cuánticas y simétricas.
@@ -110,6 +122,21 @@ pub enum CryptoError {
 
     #[error("cabecera de archivo de backup cifrado inválida o versión no soportada")]
     InvalidBackupHeader,
+
+    #[error("cabecera de archivo .cocina inválida o versión no reconocida")]
+    InvalidCocinaHeader,
+
+    #[error("este archivo .cocina está cifrado y requiere contraseña para abrirse")]
+    CocinaPassphraseRequired,
+
+    #[error("la receta comprimida ({actual} bytes) supera el límite de QR offline ({max_bytes} bytes); usa un archivo .cocina")]
+    OfflineQrTooLarge { actual: usize, max_bytes: usize },
+
+    #[error("payload de código QR offline COCINA1: inválido: {0}")]
+    InvalidOfflineQrPayload(String),
+
+    #[error("foto de portada no válida para compartir: {0}")]
+    InvalidCoverImage(String),
 
     #[error("error de serialización JSON del paquete cifrado: {0}")]
     Serialization(String),

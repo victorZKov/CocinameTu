@@ -3,11 +3,16 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod import;
 pub mod local_ai;
 
 use std::fmt;
 use std::str::FromStr;
 
+pub use import::{
+    detect_import_conflict, plan_import, ConflictMatch, ExistingRecipeRef, ImportConflict,
+    ImportPlan, ImportResolution,
+};
 pub use local_ai::{
     BookChapterPlan, BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant,
     MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
@@ -17,9 +22,12 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const RECIPE_SCHEMA_VERSION_V1: u8 = 1;
+pub const SHARE_BUNDLE_VERSION_V1: u8 = 1;
 pub const MAX_SERVINGS: u8 = 100;
 pub const MAX_FLAVOR_SCORE: u8 = 5;
 pub const MAX_TEMPERATURE_CELSIUS: u16 = 500;
+pub const MAX_COVER_WEBP_BYTES: usize = 220 * 1024;
+pub const MAX_PUBLIC_HINT_TITLE_CHARS: usize = 70;
 
 /// Errores tipados y serializables del dominio (aptos para frontera Tauri / Wasm).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
@@ -27,6 +35,18 @@ pub const MAX_TEMPERATURE_CELSIUS: u16 = 500;
 pub enum DomainError {
     #[error("versión de esquema no soportada: {0} (se esperaba 1)")]
     UnsupportedSchemaVersion(u8),
+
+    #[error("versión de paquete ShareBundle no soportada: {0} (se esperaba 1)")]
+    UnsupportedBundleVersion(u8),
+
+    #[error("el paquete de compartición debe incluir al menos una receta")]
+    EmptyShareBundle,
+
+    #[error("la portada WebP optimizada ({actual} bytes) supera el límite de {max_bytes} bytes")]
+    CoverWebpTooLarge { actual: usize, max_bytes: usize },
+
+    #[error("el título público de vista previa supera {max_chars} caracteres o contiene caracteres de control")]
+    InvalidPublicHintTitle { max_chars: usize },
 
     #[error("el identificador de la receta no puede estar vacío")]
     EmptyRecipeId,
@@ -692,6 +712,41 @@ impl RecipeDocV1 {
     pub fn slug(&self) -> String {
         slugify(&self.title)
     }
+
+    /// Compara el contenido de dos recetas ignorando los identificadores de receta e ingredientes.
+    /// Sirve para detectar duplicados al importar (`SHARING_SPEC.md` §5) cuando la misma receta llega
+    /// con otro `id` (por ejemplo, una variante familiar guardada antes).
+    pub fn has_same_content_ignoring_ids(&self, other: &Self) -> bool {
+        self.without_ids() == other.without_ids()
+    }
+
+    /// Copia de la receta con identificadores nuevos (receta e ingredientes), para guardarla como
+    /// variante sin colisionar con la original en las claves primarias de SQLite.
+    pub fn rekeyed_copy(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = new_uuid_v7();
+        for ingredient in &mut copy.ingredients {
+            ingredient.id = new_uuid_v7();
+        }
+        copy
+    }
+
+    /// Copia de la receta con el contenido intacto pero bajo otro `id` de receta y con identificadores
+    /// de ingrediente nuevos. Se usa al actualizar una receta local con la versión recibida.
+    pub fn rekeyed_as(&self, recipe_id: &str) -> Self {
+        let mut copy = self.rekeyed_copy();
+        copy.id = recipe_id.to_string();
+        copy
+    }
+
+    fn without_ids(&self) -> Self {
+        let mut copy = self.clone();
+        copy.id = String::new();
+        for ingredient in &mut copy.ingredients {
+            ingredient.id = String::new();
+        }
+        copy
+    }
 }
 
 /// Entrada del catálogo nutricional `food_catalog` (por 100g de porción comestible).
@@ -790,6 +845,130 @@ pub fn slugify(title: &str) -> String {
     } else {
         normalized.replace(' ', "-")
     }
+}
+
+/// Entrada individual dentro de un paquete `ShareBundleV1` (`SHARING_SPEC.md` §2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedRecipeEntry {
+    pub doc: RecipeDocV1,
+    /// Foto optimizada en cliente (máx. 1000px lado mayor, WebP q=75, `<= 220 KB`).
+    pub cover_webp: Option<Vec<u8>>,
+}
+
+/// Formato unificado de paquete familiar (`1..N` recetas) para enlaces `/s/{id}#key` y archivos `.cocina`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareBundleV1 {
+    pub bundle_version: u8,
+    pub bundle_title: Option<String>,
+    pub shared_by: Option<String>,
+    pub exported_at: i64,
+    pub recipes: Vec<SharedRecipeEntry>,
+}
+
+impl ShareBundleV1 {
+    /// Construye un paquete con una única receta.
+    pub fn single(
+        doc: RecipeDocV1,
+        cover_webp: Option<Vec<u8>>,
+        shared_by: Option<String>,
+        exported_at: i64,
+    ) -> Self {
+        let clean_author = shared_by
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            bundle_version: SHARE_BUNDLE_VERSION_V1,
+            bundle_title: None,
+            shared_by: clean_author,
+            exported_at,
+            recipes: vec![SharedRecipeEntry { doc, cover_webp }],
+        }
+    }
+
+    /// Construye un pack de múltiples recetas (`1..N`) con título opcional y atribución familiar.
+    pub fn pack(
+        bundle_title: Option<String>,
+        shared_by: Option<String>,
+        recipes: Vec<SharedRecipeEntry>,
+        exported_at: i64,
+    ) -> Self {
+        Self {
+            bundle_version: SHARE_BUNDLE_VERSION_V1,
+            bundle_title: bundle_title
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            shared_by: shared_by
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            exported_at,
+            recipes,
+        }
+    }
+
+    /// Título sugerido para la vista previa pública opcional de WhatsApp/Telegram (`public_hint_title`):
+    /// el título del pack si existe; si es una receta suelta, `"<título> — N raciones"`; si no, el recuento.
+    /// Siempre respeta `MAX_PUBLIC_HINT_TITLE_CHARS`.
+    pub fn suggested_public_hint_title(&self) -> String {
+        let raw = match (&self.bundle_title, self.recipes.as_slice()) {
+            (Some(title), _) => title.clone(),
+            (None, [only]) => format!(
+                "{} — {} raciones",
+                only.doc.title.trim(),
+                only.doc.servings_base
+            ),
+            (None, many) => format!("{} recetas familiares", many.len()),
+        };
+        truncate_chars(raw.trim(), MAX_PUBLIC_HINT_TITLE_CHARS)
+    }
+
+    /// Valida el paquete completo y todas sus recetas internas.
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.bundle_version != SHARE_BUNDLE_VERSION_V1 {
+            return Err(DomainError::UnsupportedBundleVersion(self.bundle_version));
+        }
+        if self.recipes.is_empty() {
+            return Err(DomainError::EmptyShareBundle);
+        }
+        for entry in &self.recipes {
+            entry.doc.validate()?;
+            if let Some(ref webp) = entry.cover_webp {
+                if webp.len() > MAX_COVER_WEBP_BYTES {
+                    return Err(DomainError::CoverWebpTooLarge {
+                        actual: webp.len(),
+                        max_bytes: MAX_COVER_WEBP_BYTES,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Normaliza el `public_hint_title` opcional que el emisor decide enviar en claro al servidor:
+/// recorta espacios, trata el vacío como ausente y rechaza más de `MAX_PUBLIC_HINT_TITLE_CHARS`
+/// caracteres o caracteres de control.
+pub fn sanitize_public_hint_title(raw: Option<&str>) -> Result<Option<String>, DomainError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.chars().count() > MAX_PUBLIC_HINT_TITLE_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(DomainError::InvalidPublicHintTitle {
+            max_chars: MAX_PUBLIC_HINT_TITLE_CHARS,
+        });
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Recorta una cadena a `max_chars` caracteres Unicode; si recorta, termina en `…`.
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -926,5 +1105,326 @@ mod tests {
         assert_eq!(scaled.ingredients[3].item.quantity_value, Some(250.0));
         assert!(scaled.ingredients[3].culinary_notice.is_some());
         assert_eq!(scaled.notices.len(), 1);
+    }
+
+    #[test]
+    fn share_bundle_validates_version_content_and_cover_size() {
+        let single =
+            ShareBundleV1::single(sample_recipe(), None, Some("  Abuela Lola ".into()), 10);
+        assert_eq!(single.shared_by.as_deref(), Some("Abuela Lola"));
+        assert!(single.validate().is_ok());
+
+        let empty = ShareBundleV1::pack(Some("Vacío".into()), None, Vec::new(), 10);
+        assert_eq!(empty.validate(), Err(DomainError::EmptyShareBundle));
+
+        let mut wrong_version = single.clone();
+        wrong_version.bundle_version = 9;
+        assert_eq!(
+            wrong_version.validate(),
+            Err(DomainError::UnsupportedBundleVersion(9))
+        );
+
+        let oversized = ShareBundleV1::single(
+            sample_recipe(),
+            Some(vec![0_u8; MAX_COVER_WEBP_BYTES + 1]),
+            None,
+            10,
+        );
+        assert_eq!(
+            oversized.validate(),
+            Err(DomainError::CoverWebpTooLarge {
+                actual: MAX_COVER_WEBP_BYTES + 1,
+                max_bytes: MAX_COVER_WEBP_BYTES,
+            })
+        );
+
+        let blank_names = ShareBundleV1::pack(Some("   ".into()), Some("".into()), Vec::new(), 0);
+        assert_eq!(blank_names.bundle_title, None);
+        assert_eq!(blank_names.shared_by, None);
+    }
+
+    #[test]
+    fn public_hint_title_is_trimmed_limited_and_rejects_control_chars() {
+        assert_eq!(sanitize_public_hint_title(None), Ok(None));
+        assert_eq!(sanitize_public_hint_title(Some("   ")), Ok(None));
+        assert_eq!(
+            sanitize_public_hint_title(Some("  Croquetas de la Abuela — 4 raciones ")),
+            Ok(Some("Croquetas de la Abuela — 4 raciones".to_string()))
+        );
+        let exactly_max = "ñ".repeat(MAX_PUBLIC_HINT_TITLE_CHARS);
+        assert_eq!(
+            sanitize_public_hint_title(Some(&exactly_max)),
+            Ok(Some(exactly_max.clone()))
+        );
+        let too_long = "ñ".repeat(MAX_PUBLIC_HINT_TITLE_CHARS + 1);
+        assert_eq!(
+            sanitize_public_hint_title(Some(&too_long)),
+            Err(DomainError::InvalidPublicHintTitle {
+                max_chars: MAX_PUBLIC_HINT_TITLE_CHARS
+            })
+        );
+        assert!(sanitize_public_hint_title(Some("Croquetas\nde casa")).is_err());
+    }
+
+    #[test]
+    fn suggested_public_hint_title_covers_single_pack_and_long_titles() {
+        let single = ShareBundleV1::single(sample_recipe(), None, None, 0);
+        assert_eq!(
+            single.suggested_public_hint_title(),
+            "Tortilla de patatas con pimentón — 4 raciones"
+        );
+
+        let entries = vec![
+            SharedRecipeEntry {
+                doc: sample_recipe(),
+                cover_webp: None,
+            },
+            SharedRecipeEntry {
+                doc: sample_recipe(),
+                cover_webp: None,
+            },
+        ];
+        let untitled_pack = ShareBundleV1::pack(None, None, entries.clone(), 0);
+        assert_eq!(
+            untitled_pack.suggested_public_hint_title(),
+            "2 recetas familiares"
+        );
+
+        let long_title = "Tápers ".repeat(30);
+        let titled_pack = ShareBundleV1::pack(Some(long_title), None, entries, 0);
+        let hint = titled_pack.suggested_public_hint_title();
+        assert_eq!(hint.chars().count(), MAX_PUBLIC_HINT_TITLE_CHARS);
+        assert!(hint.ends_with('…'));
+        assert!(sanitize_public_hint_title(Some(&hint)).is_ok());
+    }
+
+    #[test]
+    fn import_content_comparison_ignores_ids_but_detects_real_changes() {
+        let original = sample_recipe();
+
+        let rekeyed = original.rekeyed_copy();
+        assert_ne!(rekeyed.id, original.id);
+        assert!(rekeyed
+            .ingredients
+            .iter()
+            .zip(&original.ingredients)
+            .all(|(a, b)| a.id != b.id));
+        assert_ne!(rekeyed, original);
+        assert!(rekeyed.has_same_content_ignoring_ids(&original));
+        assert!(rekeyed.validate().is_ok());
+
+        let as_other = original.rekeyed_as("receta-local-1");
+        assert_eq!(as_other.id, "receta-local-1");
+        assert!(as_other.has_same_content_ignoring_ids(&original));
+
+        let mut adjusted = original.clone();
+        adjusted.ingredients[0].quantity_value = Some(650.0);
+        assert!(!adjusted.has_same_content_ignoring_ids(&original));
+
+        let mut new_note = original.clone();
+        new_note.author_note = Some("Con cebolla, siempre".to_string());
+        assert!(!new_note.has_same_content_ignoring_ids(&original));
+    }
+
+    #[test]
+    fn import_conflict_detection_covers_new_identical_changed_and_variants() {
+        let local = sample_recipe();
+        let unrelated = {
+            let mut other = sample_recipe();
+            other.title = "Gazpacho andaluz".to_string();
+            other
+        };
+        let existing = [
+            ExistingRecipeRef {
+                doc: &unrelated,
+                variant_of_recipe_id: None,
+            },
+            ExistingRecipeRef {
+                doc: &local,
+                variant_of_recipe_id: None,
+            },
+        ];
+
+        // Receta que no está en casa.
+        let mut brand_new = sample_recipe();
+        brand_new.title = "Flan de huevo".to_string();
+        assert_eq!(
+            detect_import_conflict(&brand_new, &existing),
+            ImportConflict::New
+        );
+        assert_eq!(detect_import_conflict(&local, &[]), ImportConflict::New);
+
+        // Mismo contenido: con el mismo id o con otros identificadores.
+        assert_eq!(
+            detect_import_conflict(&local, &existing),
+            ImportConflict::Identical {
+                existing_recipe_id: local.id.clone()
+            }
+        );
+        assert_eq!(
+            detect_import_conflict(&local.rekeyed_copy(), &existing),
+            ImportConflict::Identical {
+                existing_recipe_id: local.id.clone()
+            }
+        );
+
+        // Mismo id con cambios.
+        let mut adjusted = local.clone();
+        adjusted.servings_base = 6;
+        assert_eq!(
+            detect_import_conflict(&adjusted, &existing),
+            ImportConflict::Changed {
+                existing_recipe_id: local.id.clone(),
+                existing_title: local.title.clone(),
+                matched_by: ConflictMatch::RecipeId,
+            }
+        );
+
+        // Otro id, mismo título, con cambios.
+        let adjusted_other_id = adjusted.rekeyed_copy();
+        assert_eq!(
+            detect_import_conflict(&adjusted_other_id, &existing),
+            ImportConflict::Changed {
+                existing_recipe_id: local.id.clone(),
+                existing_title: local.title.clone(),
+                matched_by: ConflictMatch::SlugAndTitle,
+            }
+        );
+
+        // Con la variante ya guardada, la misma versión ajustada es un duplicado de la variante,
+        // y una tercera versión se compara contra la receta original, no contra la variante.
+        let saved_variant = adjusted.rekeyed_copy();
+        let with_variant = [
+            ExistingRecipeRef {
+                doc: &saved_variant,
+                variant_of_recipe_id: Some(local.id.as_str()),
+            },
+            ExistingRecipeRef {
+                doc: &local,
+                variant_of_recipe_id: None,
+            },
+        ];
+        assert_eq!(
+            detect_import_conflict(&adjusted, &with_variant),
+            ImportConflict::Identical {
+                existing_recipe_id: saved_variant.id.clone()
+            }
+        );
+        let mut third_version = local.rekeyed_copy();
+        third_version.cook_minutes = 35;
+        assert_eq!(
+            detect_import_conflict(&third_version, &with_variant),
+            ImportConflict::Changed {
+                existing_recipe_id: local.id.clone(),
+                existing_title: local.title.clone(),
+                matched_by: ConflictMatch::SlugAndTitle,
+            }
+        );
+
+        // Una variante renombrada sigue contando como candidata de su receta original.
+        let mut renamed_variant = adjusted.rekeyed_copy();
+        renamed_variant.title = "Tortilla versión de Mamá".to_string();
+        let mut incoming_same_as_renamed = renamed_variant.rekeyed_copy();
+        incoming_same_as_renamed.id = local.id.clone();
+        let with_renamed = [
+            ExistingRecipeRef {
+                doc: &local,
+                variant_of_recipe_id: None,
+            },
+            ExistingRecipeRef {
+                doc: &renamed_variant,
+                variant_of_recipe_id: Some(local.id.as_str()),
+            },
+        ];
+        assert_eq!(
+            detect_import_conflict(&incoming_same_as_renamed, &with_renamed),
+            ImportConflict::Identical {
+                existing_recipe_id: renamed_variant.id.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn import_plan_applies_the_three_user_options() {
+        let local = sample_recipe();
+        let mut incoming = local.clone();
+        incoming.servings_base = 8;
+
+        assert_eq!(
+            plan_import(&incoming, &ImportConflict::New, None),
+            ImportPlan::SaveNew {
+                doc: incoming.clone()
+            }
+        );
+        assert_eq!(
+            plan_import(
+                &incoming,
+                &ImportConflict::Identical {
+                    existing_recipe_id: "x".to_string()
+                },
+                Some(ImportResolution::UpdateExisting)
+            ),
+            ImportPlan::SkipIdentical {
+                existing_recipe_id: "x".to_string()
+            }
+        );
+
+        let changed = ImportConflict::Changed {
+            existing_recipe_id: local.id.clone(),
+            existing_title: local.title.clone(),
+            matched_by: ConflictMatch::RecipeId,
+        };
+        assert_eq!(
+            plan_import(&incoming, &changed, None),
+            ImportPlan::NeedsResolution {
+                existing_recipe_id: local.id.clone(),
+                existing_title: local.title.clone(),
+            }
+        );
+        assert_eq!(
+            plan_import(&incoming, &changed, Some(ImportResolution::Cancel)),
+            ImportPlan::Cancel
+        );
+
+        match plan_import(
+            &incoming,
+            &changed,
+            Some(ImportResolution::SaveAsFamilyVariant),
+        ) {
+            ImportPlan::SaveAsVariant {
+                doc,
+                variant_of_recipe_id,
+            } => {
+                assert_eq!(variant_of_recipe_id, local.id);
+                assert_ne!(doc.id, local.id);
+                assert!(doc.has_same_content_ignoring_ids(&incoming));
+            }
+            other => panic!("se esperaba SaveAsVariant, recibido {other:?}"),
+        }
+
+        // Mismo id: la receta entrante se guarda sin tocar. Otro id: se guarda bajo el id local.
+        assert_eq!(
+            plan_import(&incoming, &changed, Some(ImportResolution::UpdateExisting)),
+            ImportPlan::UpdateExisting {
+                doc: incoming.clone(),
+                existing_recipe_id: local.id.clone(),
+            }
+        );
+        let from_other_device = incoming.rekeyed_copy();
+        match plan_import(
+            &from_other_device,
+            &changed,
+            Some(ImportResolution::UpdateExisting),
+        ) {
+            ImportPlan::UpdateExisting {
+                doc,
+                existing_recipe_id,
+            } => {
+                assert_eq!(existing_recipe_id, local.id);
+                assert_eq!(doc.id, local.id);
+                assert!(doc.has_same_content_ignoring_ids(&incoming));
+            }
+            other => panic!("se esperaba UpdateExisting, recibido {other:?}"),
+        }
     }
 }

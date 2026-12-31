@@ -34,6 +34,8 @@ pub struct SharedRecipeEntry {
 }
 ```
 
+**Portadas.** La interfaz reduce la foto con `canvas` antes de enviarla (`apps/ui-shared/src/sharePhoto.ts`): lado mayor de 1000 px y calidad 0,75; si aún supera 220 KB, baja calidad y tamaño. Sale en WebP donde el motor web sabe codificarlo y en JPEG en WebKit (macOS e iOS), que no codifica WebP desde `canvas`. Rust decide el formato por la firma de los bytes, no por el tipo declarado, y solo acepta WebP o JPEG de hasta 220 KB (`cover_bytes_from_data_url`). Un paquete recibido con otro contenido en `cover_webp` se muestra sin foto.
+
 ---
 
 ## 3. Los 4 Canales de Compartición
@@ -49,6 +51,17 @@ pub struct SharedRecipeEntry {
 * **Caducidad y Revocación:**
   * `TTL` por defecto: **90 días** (configurable por el servidor, máx. 5 MB por paquete).
   * El emisor puede pulsar **"Anular enlace"** en su móvil en cualquier momento: la app envía `DELETE /v1/share/{id}` con la cabecera `X-Delete-Secret` -> el servidor verifica `BLAKE3(secret)` y borra el archivo del disco al instante.
+* **Contrato HTTP (`crates/relay-server`):**
+
+  | Petición | Respuesta |
+  |---|---|
+  | `POST /v1/share?delete_hash=&public_hint_title=&ttl_seconds=` (cuerpo: paquete cifrado) | `201 { id, size_bytes, expires_at_unix, revocable, public_hint_title }`. Errores: `400`, `413` (más de 5 MB), `429` (más de 30 subidas por minuto desde una IP) y `507` (cuota de disco agotada) |
+  | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: public, max-age=86400, immutable`; `404` si no existe o caducó |
+  | `DELETE /v1/share/{id}` con `X-Delete-Secret` | `204`; `403` si el secreto no coincide o el enlace se creó sin `delete_hash`; `404` |
+  | `GET /s/{id}` | HTML de la web con las etiquetas OpenGraph. Nunca responde `404`, para no revelar si un identificador existe |
+
+  * `id` son 128 bits aleatorios en hexadecimal (32 caracteres). `delete_hash` y `X-Delete-Secret` van en `base64url`. Todos los parámetros son opcionales; `ttl_seconds` se recorta al intervalo entre 60 segundos y `SHARE_TTL_DAYS`.
+  * El cliente guarda cada enlace creado en la tabla `share_links` de su SQLite (identificador, enlace completo, recetas incluidas, secreto de borrado y caducidad) para listarlo y anularlo después.
 
 ### Canal B: Archivo Offline `.cocina` (AirDrop, WhatsApp adjunto, Email, USB)
 * Exporta el `ShareBundleV1` comprimido con `zstd` (en claro para máxima compatibilidad futura, o protegido con contraseña opcional vía `Argon2id` + `XChaCha20-Poly1305`) con extensión **`.cocina`** y MIME `application/vnd.cocinametu.bundle`.
@@ -56,12 +69,29 @@ pub struct SharedRecipeEntry {
 
 ### Canal C: Código QR Directo Offline (Pantalla a Pantalla en la Cocina)
 * Para compartir una receta al instante en una comida familiar sin cobertura ni Wi-Fi:
-  * Toma `RecipeDocV1` (sin imagen binaria, solo texto estructurado), lo comprime con `zstd` y lo codifica en Base45/Base64url con prefijo `COCINA1:`.
-  * Si el resultado es `<= 1.200 bytes` (cubre la gran mayoría de recetas completas), muestra el QR directamente en pantalla para que el otro móvil lo escanee con la cámara integrada de la app y la guarde offline al vuelo.
+  * Toma `RecipeDocV1` (solo texto, sin foto), lo escribe en un formato posicional compacto, lo comprime con `zstd` y lo codifica en `base64url` con prefijo `COCINA1:`.
+  * Si el resultado es `<= 1.200 bytes`, muestra el QR en pantalla para que el otro dispositivo lo lea con la cámara desde «Importar recetas» y guarde la receta sin conexión. Si no cabe, la interfaz ofrece el enlace o el archivo.
+* **Formato posicional (versión 1).** JSON de arrays sin nombres de campo: `[versión, título, nota, raciones, min_preparación, min_cocción, dificultad, categoría, [6 sabores], [ingredientes], [pasos], remitente]`. Cada ingrediente es `[texto, alimento_canónico, cantidad, unidad, gramos, modo_escalado, opcional]` y cada paso `[instrucción, segundos_temporizador, temperatura]`. Los enumerados viajan como números.
+* **Sin identificadores.** El QR no lleva `id` de receta ni de ingredientes, porque un UUID apenas se comprime. El receptor genera identificadores nuevos y reconoce la receta por `slug` + título y por contenido (§5), de modo que leer dos veces el mismo código no duplica la receta.
+* **Capacidad medida** con las recetas de prueba de `crates/crypto` (texto completo del QR, con remitente):
+
+  | Ingredientes / pasos | App nativa (`zstd` nivel 19) | Navegador (`ruzstd`) |
+  |---|---|---|
+  | 4 / 3 | 652 bytes | 968 bytes |
+  | 6 / 4 | 814 bytes | 1.192 bytes |
+  | 8 / 5 | 922 bytes | 1.400 bytes, no cabe |
+  | 10 / 6 | 1.063 bytes | 1.590 bytes, no cabe |
+  | 12 / 8 | 1.284 bytes, no cabe | 1.488 bytes, no cabe |
+
+  Con el formato inicial (JSON con nombres de campo e identificadores) la receta de 6 ingredientes y 4 pasos no cabía ni en la app nativa.
+* **Limitaciones.**
+  * En el navegador el paquete se comprime con el codificador `zstd` en Rust puro (`ruzstd`), que comprime menos: desde la web cabe como mucho una receta de unos 6 ingredientes y 4 pasos. La app nativa lee los códigos creados en el navegador y al revés.
+  * La lectura con cámara usa la API `BarcodeDetector` del motor web. Donde no existe (WebKit en iOS y macOS) el botón «Escanear un código» no se muestra; el lector nativo queda pendiente junto con las apps móviles.
 
 ### Canal D: Buzón Familiar Colaborativo (`https://cocinametu.es/m/{box_id}#{pk_hash}`)
 * Usa encapsulación híbrida post-cuántica **`X-Wing` (`X25519 + ML-KEM-768`)** verificando `BLAKE3(pubkey) == pk_hash`.
-* Los envíos recibidos se guardan como archivos individuales en `DATA_DIR/mailboxes/{box_id}/{item_id}.bin` hasta que el móvil organizador los descarga, los descifra localmente y confirma su recepción para limpiar el buzón del servidor.
+* Los envíos recibidos se guardan como archivos individuales en `DATA_DIR/mailboxes/{box_id}/items/{item_id}.bin` hasta que el móvil organizador los descarga, los descifra localmente y confirma su recepción para limpiar el buzón del servidor.
+* **Estado tras la Fase 7.** El servidor guarda los sobres en disco y acepta `DELETE /v1/mailbox/{box_id}/items/{item_id}` con `X-Delete-Secret` para confirmar la recepción (el buzón debe haberse registrado con `owner_token_hash_b64`). Las apps crean buzones y envían recetas a ellos. Falta la parte del organizador: descargar los sobres, descifrarlos y confirmarlos. Además, la clave privada del buzón solo vive en memoria y se pierde al cerrar la app, así que hoy un sobre enviado no se puede leer después de reiniciar.
 
 ---
 
@@ -75,17 +105,35 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   ├── index.sqlite           # Solo metadatos opacos: id, tamaño, expires_at, delete_hash, og_title opcional
   ├── shares/
   │   └── ab/ab83f9...bin    # Sharding por 2 primeros caracteres para rendimiento en ext4/xfs
-  └── mailboxes/
-      └── {box_id}/
-          ├── pubkey.bin     # Clave pública X-Wing (1.216 bytes)
-          └── items/*.bin    # Recetas cifradas pendientes de recoger
+  ├── mailboxes/
+  │   └── {box_id}/
+  │       ├── pubkey.bin     # Clave pública X-Wing (1.216 bytes)
+  │       └── items/*.bin    # Recetas cifradas pendientes de recoger
+  └── print/
+      └── {order_id}/        # interior.pdf y cover.pdf de un pedido de imprenta, 72 horas
   ```
 * **Protección del servidor propio (Anti-abuso):**
   * Límite estricto de cuerpo HTTP (`DefaultBodyLimit::max(5 * 1024 * 1024)` en `Axum`).
-  * Cuota máxima total de disco configurable por variable de entorno (`MAX_STORAGE_GB=20`); si se alcanza, rechaza nuevas subidas o purga los enlaces más próximos a expirar.
-  * Rate-limiting por IP (`tower-governor`) en endpoints `POST` para evitar que un bot llene el disco.
+  * Cuota máxima total de disco configurable por variable de entorno (`MAX_STORAGE_GB=20`); si se alcanza, el servidor rechaza las subidas nuevas con `507` y no borra nada que no haya caducado.
+  * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP sale de `X-Forwarded-For`, por lo que el servidor debe estar detrás de un proxy inverso que fije esa cabecera.
   * Tarea periódica (`tokio::time::interval` cada 6 horas) que elimina de disco y de `index.sqlite` todo registro con `expires_at < now`.
   * Cabeceras HTTP `Cache-Control: public, max-age=86400, immutable` en `GET /v1/share/{id}` para que el propio Nginx/Caddy sirva descargas repetidas de un grupo familiar grande sin carga.
+* **Variables de entorno del servidor:**
+
+  | Variable | Por defecto | Efecto |
+  |---|---|---|
+  | `RELAY_DATA_DIR` (alias `DATA_DIR`) | sin valor: almacén en memoria | Raíz del almacén en disco |
+  | `MAX_STORAGE_GB` | `20` | Cuota total de disco; admite decimales |
+  | `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de enlaces y sobres, de 1 a 365 días |
+  | `RELAY_BIND_ADDR` | `127.0.0.1:8787` | Dirección de escucha |
+  | `RELAY_STATIC_DIR` | — | Carpeta con la web compilada (`apps/web-pwa/dist`) |
+  | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
+  | `PRINT_CHECKOUT_BASE_URL` | — | Si está definida, activa el checkout alojado de imprenta (§7) |
+  | `PRINT_CHECKOUT_MERCHANT_ID` | — | Identificador de comercio que se añade a la URL de checkout |
+  | `PRINT_MAX_PDF_MB` | `64` | Tamaño máximo de cada PDF de imprenta |
+
+  Un valor presente pero no válido detiene el arranque con un mensaje de error.
+* **Sin migración del formato anterior.** Un `DATA_DIR` creado antes de la Fase 7 (`shares/{id}.json`) no se lee.
 
 ---
 
@@ -95,11 +143,16 @@ Al abrir un enlace `/s/{id}#key`, escanear un QR `COCINA1:` o abrir un archivo `
 1. Muestra vista previa limpia del plato o lista de selección si es un pack de varias recetas (con botón *"Guardar todas"* o selección individual).
 2. Si existe `shared_by`, añade automáticamente la atribución familiar (ej. insignia *"De: Abuela Lola"*).
 3. **Resolución de conflictos (si `recipe.id` o un `slug + título` idéntico ya existe en el SQLite local):**
-   * Si el contenido es idéntico byte a byte: ignora silenciosamente (*"Ya tienes esta receta al día"*).
+   * Si el contenido es idéntico: ignora silenciosamente (*"Ya tienes esta receta al día"*). La comparación ignora los identificadores de receta y de ingredientes, porque el QR no los transporta y una variante guardada los cambia.
    * Si tiene cambios (ej. alguien ajustó cantidades o añadió una nota nueva): muestra 3 opciones claras en un toque:
      1. **Guardar como variante familiar** (conserva tu receta intacta y añade la nueva vinculada).
      2. **Actualizar mi receta** (sustituye guardando copia previa en historial).
      3. **Cancelar**.
+4. **Reglas implementadas (`crates/domain/src/import.rs`, usadas por SQLite nativo y por el navegador):**
+   * Son candidatas las recetas locales con el mismo `id`, las de mismo `slug` y título, y las variantes familiares de cualquiera de ellas.
+   * Si alguna candidata tiene el mismo contenido, la receta ya está; si hay candidatas pero ninguna coincide, hay conflicto con cambios respecto a la candidata principal (primero la de mismo `id`; después una receta que no sea variante).
+   * "Guardar como variante familiar" guarda la receta recibida con identificadores nuevos y `variant_of_recipe_id` apuntando a la local. "Actualizar mi receta" conserva el `id`, la valoración, las veces cocinada y la fecha de alta de la local, y archiva la versión anterior en la tabla `recipe_history`.
+   * El conflicto se vuelve a calcular al guardar: si el recetario cambió desde la vista previa, no se sobrescribe nada sin una decisión explícita.
 
 ---
 
@@ -115,3 +168,23 @@ Al abrir un enlace `/s/{id}#key`, escanear un QR `COCINA1:` o abrir un archivo `
    * Lista compacta debajo si la receta ya tiene enlaces activos con botón *"Anular enlace"*.
 2. **`ImportBundleModal.svelte`:**
    * Tarjeta de bienvenida festiva al recibir recetas: *"¡Te han pasado 3 recetas de Mamá!"*, previsualización de fotos/anillos nutricionales y selector de conflicto amigable si alguna ya estaba en casa.
+3. **Tal como se han construido (Fase 7):**
+   * Los textos evitan nombres de algoritmos y términos técnicos. Cada pantalla tiene una acción principal.
+   * `ShareSheetBento`: primero pide el nombre de quien comparte (opcional, se recuerda) y ofrece añadir más recetas al mismo envío; después la rejilla 2x2. Al elegir un canal se muestra solo ese canal, con un enlace para volver. El interruptor de la vista previa del chat está dentro del canal «Enlace». Con varias recetas, el canal QR se desactiva.
+   * `ImportBundleModal`: admite un enlace pegado, un archivo `.cocina` (pide la contraseña si la tiene) y, donde el motor web lo permite, la lectura de un código con la cámara. Muestra foto, tiempo, raciones y calorías por ración de cada receta en lugar de los anillos nutricionales, para no cargar la lista. Las recetas nuevas vienen marcadas para guardar; ante un conflicto con cambios viene preseleccionada "Guardar como variante familiar", que no modifica nada de lo que ya hay.
+   * Entradas: botón «Compartir» en la ficha de la receta; «Importar recetas» en la cabecera de inicio y en Ajustes.
+4. **Diferencias de la versión web (`apps/web-pwa`):**
+   * La página `/s/{id}#{clave}` muestra el envío completo (todas sus recetas) y abre `ImportBundleModal` con el enlace de la propia página para guardarlas.
+   * La lista de enlaces activos vive en la memoria de la pestaña: al recargar se pierde y esos enlaces ya no se pueden anular desde la web. En la app de escritorio se guardan en SQLite.
+   * "Actualizar mi receta" no guarda historial de la versión anterior en la web; conserva la valoración, las veces cocinada y la foto local si la recibida no trae.
+   * Si la web se sirve sin el servidor de enlaces (`POST /v1/share` responde `404` o `405`), el enlace solo se puede abrir en ese mismo navegador y la interfaz lo indica. Si falla la red no se crea ningún enlace.
+   * Un enlace de otro servidor se descarga de su origen y depende de que ese servidor permita la petición desde el navegador (CORS).
+   * El texto pegado debe ser el enlace solo; un enlace dentro de una frase no se reconoce (vale para las dos apps).
+
+---
+
+## 7. Checkout de Imprenta Alojado (`PrintProvider`)
+
+* `HostedCheckoutPrintProvider` (`crates/relay-server/src/print.rs`) se activa con `PRINT_CHECKOUT_BASE_URL`. `POST /v1/print/checkout` registra el pedido con los SHA-256 declarados de los dos PDF y devuelve la URL de checkout del proveedor, que recibe las URL temporales de los PDF y los datos físicos del libro (páginas, encuadernación, formato, copias y país). El servidor no guarda direcciones ni datos de pago.
+* `PUT /v1/print/files/{order_id}/{interior|cover}.pdf` acepta cada PDF solo si empieza por `%PDF-` y su SHA-256 coincide con el declarado; `GET` de la misma ruta lo sirve durante 72 horas.
+* **Pendiente.** Los nombres de los parámetros de la URL de checkout son genéricos y no están contrastados con la API de ningún proveedor real. La app todavía muestra el presupuesto del estimador local; conectar el botón «Enviar a imprimir» con este flujo requiere elegir proveedor y verificar su contrato. La descarga gratuita de los PDF de imprenta sigue siendo el primer botón del Estudio del Libro.

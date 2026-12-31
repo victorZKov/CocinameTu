@@ -17,7 +17,10 @@ RUN apt-get update \
 WORKDIR /build
 
 COPY Cargo.toml Cargo.lock ./
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# `.cargo/config.toml` fija `getrandom_backend="wasm_js"` para wasm32; sin él `wasm-web` no compila.
+COPY .cargo ./.cargo
+# `apps/web-pwa` y `apps/ui-shared` extienden `../../tsconfig.base.json`.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY assets ./assets
 COPY crates ./crates
 COPY apps ./apps
@@ -47,9 +50,20 @@ COPY --from=builder --chown=cocinametu:cocinametu /build/apps/web-pwa/dist /srv/
 USER cocinametu
 WORKDIR /var/lib/cocinametu
 
+# Almacén ciego en disco local (SHARING_SPEC §4): `index.sqlite`, `shares/`, `mailboxes/` y `print/`
+# cuelgan de RELAY_DATA_DIR (alias: DATA_DIR). No hay almacenamiento de objetos externo.
+#   MAX_STORAGE_GB  cuota total del almacén; al superarla se purga lo caducado y, si no basta, se responde 507.
+#   SHARE_TTL_DAYS  caducidad por defecto y máxima de los enlaces compartidos (1-365).
+# Opcionales, sin valor por defecto en la imagen:
+#   PRINT_CHECKOUT_BASE_URL     URL del checkout alojado de la imprenta; sin ella se usa el estimador local.
+#   PRINT_CHECKOUT_MERCHANT_ID  identificador de comercio que se añade a la URL del checkout.
+#   RELAY_PUBLIC_BASE_URL       origen público con el que se construyen las URL de los PDF (https://cocinametu.es).
+#   PRINT_MAX_PDF_MB            tamaño máximo de cada PDF temporal de impresión (64).
 ENV RELAY_BIND_ADDR=0.0.0.0:8787 \
     RELAY_STATIC_DIR=/srv/www \
-    RELAY_DATA_DIR=/var/lib/cocinametu
+    RELAY_DATA_DIR=/var/lib/cocinametu \
+    MAX_STORAGE_GB=20 \
+    SHARE_TTL_DAYS=90
 
 EXPOSE 8787
 

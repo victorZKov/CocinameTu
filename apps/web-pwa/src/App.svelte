@@ -52,7 +52,7 @@
     } else if (current.kind === 'app') {
       document.title = 'Área Familiar · cocinametu.es/app';
     } else if (current.kind === 'share') {
-      document.title = 'Receta Familiar Cifrada (#key) · cocinametu.es';
+      document.title = 'Receta compartida · cocinametu.es';
     } else if (current.kind === 'mailbox') {
       document.title = `Buzón Familiar (${current.boxId}) · cocinametu.es`;
     }
@@ -93,7 +93,6 @@
     {backend}
     onNavigateLanding={() => navigateToUrl('/')}
     onOpenMailboxRoute={(inviteUrl) => navigateToUrl(inviteUrl)}
-    onOpenShareRoute={(shareUrl) => navigateToUrl(shareUrl)}
   />
 {:else if route.kind === 'share'}
   <PublicShareViewerView

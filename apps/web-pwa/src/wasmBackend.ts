@@ -3,16 +3,25 @@ import type {
   BindingType,
   BookChapterView,
   BookPreviewState,
+  CocinaFileExport,
   CompiledBookDownload,
-  DirectShareCreated,
   DishCategory,
   HybridSearchResponse,
+  ImportDecision,
+  ImportPreview,
+  ImportPreviewOutcome,
+  ImportResult,
+  ImportSource,
   NutritionPerServingView,
+  OfflineQrView,
   PrintQuoteView,
   RecetarioBackend,
   RecipeCardItem,
   RecipeDocV1,
   ScaledRecipe,
+  ShareLinkRequest,
+  ShareLinkView,
+  ShareRequest,
   SubstitutionGoal,
   VariantSuggestionItem,
 } from '@recetario/ui-shared';
@@ -28,23 +37,30 @@ import {
 import seedData from './generated/catalog_seed.json';
 import initWasm, {
   wasm_analyze_nutrition,
+  wasm_apply_import,
   wasm_begin_qr_web_session,
   wasm_build_variant_recipe,
+  wasm_classify_import_text,
   wasm_complete_qr_web_session,
   wasm_compute_book_metrics,
   wasm_decode_base64url,
   wasm_destroy_web_session,
+  wasm_encode_offline_qr,
+  wasm_export_cocina_file,
   wasm_generate_mailbox_invite,
+  wasm_import_cocina_file,
   wasm_open_active_sync_delta,
   wasm_open_device_vault,
-  wasm_open_shared_recipe,
+  wasm_open_share_link,
   wasm_parse_ocr_recipe,
+  wasm_preview_import,
   wasm_scale_recipe_json,
   wasm_search_recipes_json,
   wasm_seal_active_sync_delta,
   wasm_seal_device_vault,
   wasm_seal_recipe_for_mailbox,
-  wasm_seal_shared_recipe,
+  wasm_seal_share_link,
+  wasm_share_pack_cards,
   wasm_suggest_variants,
   wasm_validate_recipe_json,
 } from './wasm-pkg/wasm_web.js';
@@ -87,6 +103,124 @@ interface RawNutritionReport {
   confidence_coverage: number;
 }
 
+/** Envío de recetas tal como lo intercambian TypeScript y `wasm-web` (`SharedPackView` en Rust). */
+interface SharedPackJson {
+  bundle_title: string | null;
+  shared_by: string | null;
+  exported_at: number;
+  recipes: Array<{ doc: RecipeDocV1; cover_data_url: string | null }>;
+}
+
+/** Envío abierto desde un enlace, con una tarjeta por receta, para el visor público. */
+export interface SharedPackCards {
+  bundle_title: string | null;
+  shared_by: string | null;
+  recipes: RecipeCardItem[];
+}
+
+/** Salida de `wasm_seal_share_link`. */
+interface SealedShareLink {
+  opaque_blob_b64: string;
+  fragment_key_b64: string;
+  delete_secret_b64: string;
+  delete_hash_b64: string;
+  byte_length: number;
+  public_hint_title: string | null;
+  label: string;
+  recipe_ids: string[];
+  recipe_count: number;
+}
+
+/** Enlace creado en esta sesión, con lo necesario para anularlo. */
+interface StoredShareLink {
+  view: ShareLinkView;
+  deleteSecret: string;
+  /** `true` si no había servidor al crearlo: solo se puede abrir en esta misma sesión. */
+  sessionOnly: boolean;
+}
+
+type ClassifiedImportText =
+  | { kind: 'offline_qr'; pack: SharedPackJson }
+  | { kind: 'share_link'; origin: string; share_id: string; fragment_key: string };
+
+type CocinaImportOutcome =
+  | { status: 'ready'; pack: SharedPackJson }
+  | { status: 'passphrase_required' }
+  | { status: 'wrong_passphrase' };
+
+/** Salida de `wasm_apply_import`: escrituras que hay que hacer sobre la lista de recetas. */
+interface AppliedImport {
+  writes: Array<{
+    action: 'add' | 'replace';
+    replaces_recipe_id: string | null;
+    card: RecipeCardItem;
+  }>;
+  saved_new: number;
+  saved_as_variant: number;
+  updated: number;
+  already_present: number;
+  skipped: number;
+}
+
+const DEFAULT_SHARE_TTL_SECONDS = 90 * 24 * 60 * 60;
+const MAX_PENDING_IMPORTS = 4;
+
+/** Error que lanzan las funciones `wasm_*`: JSON `{ kind, detail }` de `WasmWebError`. */
+interface WasmErrorShape {
+  kind?: string;
+  detail?: { kind?: string; existing_title?: string } | string;
+}
+
+function readWasmError(err: unknown): WasmErrorShape | null {
+  if (typeof err !== 'string') return null;
+  try {
+    return JSON.parse(err) as WasmErrorShape;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Convierte un fallo de `wasm-web` en un `Error` con una frase para el usuario. Los fallos que el
+ * usuario puede entender tienen frase propia; para los demás se usa `fallback`.
+ */
+function wasmFailure(err: unknown, fallback: string): Error {
+  if (err instanceof Error) return err;
+  const parsed = readWasmError(err);
+  const detail = typeof parsed?.detail === 'object' ? parsed.detail : null;
+
+  if (parsed?.kind === 'unrecognized_import_text') {
+    return new Error(
+      'Ese texto no es un enlace de receta. Pega el enlace completo, tal como te lo enviaron.',
+    );
+  }
+  if (parsed?.kind === 'import_conflict_unresolved' && detail?.existing_title) {
+    return new Error(`Falta elegir qué hacer con «${detail.existing_title}».`);
+  }
+  if (parsed?.kind === 'crypto') {
+    switch (detail?.kind) {
+      case 'invalid_cocina_header':
+        return new Error('Ese archivo no es un archivo de recetas de CocinameTu.');
+      case 'invalid_offline_qr_payload':
+        return new Error('Ese código no contiene una receta de CocinameTu.');
+      case 'aead_authentication_failed':
+      case 'integrity_hash_mismatch':
+      case 'invalid_base64_url':
+      case 'invalid_length':
+        return new Error(
+          'El enlace está incompleto o no es correcto. Pide que te lo envíen otra vez.',
+        );
+      case 'invalid_cover_image':
+        return new Error(
+          'No se ha podido preparar una de las fotos. Prueba a compartir las recetas sin foto.',
+        );
+      default:
+        break;
+    }
+  }
+  return new Error(fallback);
+}
+
 interface RawSubstitutionSuggestion {
   rule_id: string;
   target_goal: SubstitutionGoal;
@@ -105,7 +239,12 @@ const STARTER_OCR_TEXTS = [
 export class WasmPwaBackend implements RecetarioBackend {
   readonly runtimeKind = 'wasm-pwa' as const;
   private recipes: RecipeCardItem[] = [];
+  /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
+  /** Enlaces creados en esta sesión, el más reciente primero. No se guardan al cerrar la página. */
+  private shareLinks: StoredShareLink[] = [];
+  /** Envíos abiertos y pendientes de guardar, por `import_token`. */
+  private pendingImports = new Map<string, string>();
   private localMailboxes = new Map<string, Uint8Array>();
   private lastMailboxUrl: string | null = null;
   private wakeLockSentinel: WakeLockSentinel | null = null;
@@ -381,6 +520,9 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.linkedDeviceLabel = null;
     this.lastSyncedSeq = 0;
     this.recipes = [];
+    this.localShares.clear();
+    this.shareLinks = [];
+    this.pendingImports.clear();
     this.initialized = false;
     this.persistenceMode = 'ephemeral_ram';
     await wipeEncryptedDeviceStorage();
@@ -673,80 +815,355 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
   }
 
-  async createDirectShareLink(recipe: RecipeDocV1): Promise<DirectShareCreated> {
-    await this.ensureSeeded();
-    const sealed = JSON.parse(
-      wasm_seal_shared_recipe(JSON.stringify({ recipe, cover_webp: null })),
-    ) as {
-      opaque_blob_b64: string;
-      fragment_key_b64: string;
-      byte_length: number;
-    };
-    const rawOpaque = wasm_decode_base64url(sealed.opaque_blob_b64);
-    let shareId = recipe.id;
+  // --- Compartir e importar recetas (Fase 7) ---
 
+  private currentOrigin(): string {
+    return typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
+  }
+
+  /** Reúne las recetas pedidas en el formato de envío. Las fotos llegan ya reducidas en `covers`. */
+  private buildSharePack(request: ShareRequest): SharedPackJson {
+    if (request.recipe_ids.length === 0) {
+      throw new Error('Elige al menos una receta para compartir.');
+    }
+    const recipes = request.recipe_ids.map((id) => {
+      const found = this.recipes.find((r) => r.doc.id === id);
+      if (!found) {
+        throw new Error(
+          'Una de las recetas ya no está en tu recetario. Cierra esta ventana y vuelve a abrirla.',
+        );
+      }
+      return { doc: found.doc, cover_data_url: request.covers[id] ?? null };
+    });
+    return {
+      bundle_title: request.bundle_title,
+      shared_by: request.shared_by,
+      exported_at: Math.floor(Date.now() / 1000),
+      recipes,
+    };
+  }
+
+  /** Recetas locales con lo que `wasm-web` necesita para detectar duplicados y variantes. */
+  private localRecipesJson(): string {
+    return JSON.stringify(
+      this.recipes.map((r) => ({
+        doc: r.doc,
+        variant_of_recipe_id: r.variant_of_recipe_id ?? null,
+      })),
+    );
+  }
+
+  /**
+   * Sube un envío cifrado. Devuelve `null` si en este origen no hay servidor de envíos (por ejemplo,
+   * al probar la web sin el relay): el envío queda entonces solo en esta sesión.
+   */
+  private async uploadShare(sealed: SealedShareLink): Promise<{
+    id: string;
+    expires_at_unix: number;
+    revocable: boolean;
+    public_hint_title: string | null;
+  } | null> {
+    const params = new URLSearchParams({ delete_hash: sealed.delete_hash_b64 });
+    if (sealed.public_hint_title) {
+      params.set('public_hint_title', sealed.public_hint_title);
+    }
+    const rawOpaque = wasm_decode_base64url(sealed.opaque_blob_b64);
+    const copy = new Uint8Array(rawOpaque.byteLength);
+    copy.set(rawOpaque);
+
+    let resp: Response;
     try {
-      const copy = new Uint8Array(rawOpaque.byteLength);
-      copy.set(rawOpaque);
-      const resp = await fetch('/v1/share', {
+      resp = await fetch(`/v1/share?${params.toString()}`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: copy.buffer,
       });
-      if (resp.ok) {
-        const up = (await resp.json()) as { id: string };
-        shareId = up.id;
-      }
     } catch {
-      // Conservar en caché de sesión local cuando se trabaja 100 % offline
+      throw new Error(
+        'No hay conexión con el servidor. Comprueba tu conexión a internet o usa el archivo, que no la necesita.',
+      );
     }
-
-    this.localShares.set(shareId, rawOpaque);
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
+    if (resp.status === 404 || resp.status === 405) {
+      return null;
+    }
+    if (resp.status === 413) {
+      throw new Error('El envío ocupa demasiado. Prueba con menos recetas o sin fotos.');
+    }
+    if (resp.status === 429) {
+      throw new Error('Has creado muchos enlaces seguidos. Espera un minuto y vuelve a intentarlo.');
+    }
+    if (resp.status === 507) {
+      throw new Error(
+        'El servidor no tiene espacio libre ahora mismo. Inténtalo más tarde o usa el archivo.',
+      );
+    }
+    if (!resp.ok) {
+      throw new Error('El servidor no ha podido guardar el envío. Inténtalo de nuevo en unos minutos.');
+    }
+    const created = (await resp.json()) as {
+      id: string;
+      expires_at_unix: number;
+      revocable: boolean;
+      public_hint_title?: string | null;
+    };
     return {
-      share_url: `${origin}/s/${shareId}#${sealed.fragment_key_b64}`,
-      fragment_key: `#${sealed.fragment_key_b64}`,
-      byte_length: sealed.byte_length,
+      id: created.id,
+      expires_at_unix: created.expires_at_unix,
+      revocable: created.revocable,
+      public_hint_title: created.public_hint_title ?? null,
     };
   }
 
-  async decryptPublicShareRoute(shareId: string, fragmentKey: string): Promise<RecipeCardItem> {
+  async createShareLink(request: ShareLinkRequest): Promise<ShareLinkView> {
     await this.ensureSeeded();
-    let blob = this.localShares.get(shareId);
-    if (!blob) {
-      const resp = await fetch(`/v1/share/${encodeURIComponent(shareId)}`);
-      if (!resp.ok) {
-        throw new Error('El enlace compartido no existe o ha caducado en el servidor.');
+    const pack = this.buildSharePack(request);
+    let sealed: SealedShareLink;
+    try {
+      sealed = JSON.parse(
+        wasm_seal_share_link(JSON.stringify({ pack, public_preview: request.public_preview })),
+      ) as SealedShareLink;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido preparar el envío.');
+    }
+
+    const uploaded = await this.uploadShare(sealed);
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const shareId = uploaded?.id ?? `local-${crypto.randomUUID().replace(/-/g, '')}`;
+    if (!uploaded) {
+      this.localShares.set(shareId, wasm_decode_base64url(sealed.opaque_blob_b64));
+    }
+
+    const view: ShareLinkView = {
+      share_id: shareId,
+      share_url: `${this.currentOrigin()}/s/${shareId}#${sealed.fragment_key_b64}`,
+      label: uploaded ? sealed.label : `${sealed.label} (solo en este navegador)`,
+      recipe_ids: sealed.recipe_ids,
+      recipe_count: sealed.recipe_count,
+      public_hint_title: uploaded?.public_hint_title ?? null,
+      created_at_unix: nowUnix,
+      expires_at_unix: uploaded?.expires_at_unix ?? nowUnix + DEFAULT_SHARE_TTL_SECONDS,
+      can_revoke: uploaded?.revocable ?? true,
+    };
+    this.shareLinks = [
+      { view, deleteSecret: sealed.delete_secret_b64, sessionOnly: !uploaded },
+      ...this.shareLinks,
+    ];
+    return { ...view };
+  }
+
+  async listShareLinks(recipeId?: string | null): Promise<ShareLinkView[]> {
+    await this.ensureSeeded();
+    const nowUnix = Math.floor(Date.now() / 1000);
+    this.shareLinks = this.shareLinks.filter((link) => link.view.expires_at_unix > nowUnix);
+    return this.shareLinks
+      .filter((link) => !recipeId || link.view.recipe_ids.includes(recipeId))
+      .map((link) => ({ ...link.view }));
+  }
+
+  async revokeShareLink(shareId: string): Promise<void> {
+    await this.ensureSeeded();
+    const link = this.shareLinks.find((l) => l.view.share_id === shareId);
+    if (!link) return;
+
+    if (!link.sessionOnly) {
+      let resp: Response;
+      try {
+        resp = await fetch(`/v1/share/${encodeURIComponent(shareId)}`, {
+          method: 'DELETE',
+          headers: { 'x-delete-secret': link.deleteSecret },
+        });
+      } catch {
+        throw new Error(
+          'No hay conexión con el servidor. El enlace sigue activo: vuelve a intentarlo cuando tengas conexión.',
+        );
       }
-      blob = new Uint8Array(await resp.arrayBuffer());
+      // 404: el envío ya no está en el servidor (caducó o ya se anuló); se trata como anulado.
+      if (resp.status === 403) {
+        throw new Error('El servidor no permite anular este enlace desde este navegador.');
+      }
+      if (!resp.ok && resp.status !== 404) {
+        throw new Error('El servidor no ha podido anular el enlace. Inténtalo de nuevo en unos minutos.');
+      }
     }
-    const openedJson = wasm_open_shared_recipe(blob, fragmentKey);
-    const bundle = JSON.parse(openedJson) as { recipe: RecipeDocV1 };
-    return this.buildCardFromValidatedJson(JSON.stringify(bundle.recipe));
+    this.localShares.delete(shareId);
+    this.shareLinks = this.shareLinks.filter((l) => l.view.share_id !== shareId);
   }
 
-  async savePublicRecipeToWorkspace(card: RecipeCardItem): Promise<void> {
+  async exportCocinaFile(
+    request: ShareRequest,
+    passphrase: string | null,
+  ): Promise<CocinaFileExport> {
     await this.ensureSeeded();
-    const existingIdx = this.recipes.findIndex((r) => r.doc.id === card.doc.id);
-    if (existingIdx >= 0) {
-      this.recipes[existingIdx] = card;
+    const pack = this.buildSharePack(request);
+    try {
+      return JSON.parse(
+        wasm_export_cocina_file(JSON.stringify(pack), passphrase ?? undefined),
+      ) as CocinaFileExport;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido crear el archivo.');
+    }
+  }
+
+  async encodeOfflineQr(recipeId: string, sharedBy: string | null): Promise<OfflineQrView> {
+    await this.ensureSeeded();
+    const found = this.recipes.find((r) => r.doc.id === recipeId);
+    if (!found) {
+      throw new Error('Esa receta ya no está en tu recetario.');
+    }
+    try {
+      return JSON.parse(
+        wasm_encode_offline_qr(JSON.stringify(found.doc), sharedBy ?? undefined),
+      ) as OfflineQrView;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido crear el código.');
+    }
+  }
+
+  /** Descarga el contenido cifrado de un enlace. Primero mira los envíos creados en esta sesión. */
+  private async fetchShareBlob(origin: string, shareId: string): Promise<Uint8Array> {
+    const sessionCopy = this.localShares.get(shareId);
+    if (sessionCopy) return sessionCopy;
+
+    const sameOrigin = origin === this.currentOrigin();
+    let resp: Response;
+    try {
+      resp = await fetch(`${sameOrigin ? '' : origin}/v1/share/${encodeURIComponent(shareId)}`);
+    } catch {
+      throw new Error(
+        sameOrigin
+          ? 'No hay conexión con el servidor. Comprueba tu conexión a internet.'
+          : 'Ese enlace es de otro servidor y no se puede abrir desde aquí. Ábrelo directamente en el navegador.',
+      );
+    }
+    // Un servidor de archivos sin relay responde con la página HTML en vez de con el envío.
+    const servedPage = (resp.headers.get('content-type') ?? '').startsWith('text/html');
+    if (resp.status === 404 || resp.status === 410 || (resp.ok && servedPage)) {
+      throw new Error('Ese enlace ya no existe: ha caducado o quien lo creó lo ha anulado.');
+    }
+    if (!resp.ok) {
+      throw new Error('El servidor no ha podido entregar el envío. Inténtalo de nuevo en unos minutos.');
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
+  /** Abre el envío de la ruta pública `/s/{id}#clave` y lo devuelve como tarjetas para mostrarlo. */
+  async decryptPublicShareRoute(shareId: string, fragmentKey: string): Promise<SharedPackCards> {
+    await this.ensureSeeded();
+    const blob = await this.fetchShareBlob(this.currentOrigin(), shareId);
+    try {
+      const packJson = wasm_open_share_link(blob, fragmentKey);
+      return JSON.parse(wasm_share_pack_cards(packJson, CATALOG_JSON)) as SharedPackCards;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido abrir el envío.');
+    }
+  }
+
+  async previewImport(source: ImportSource): Promise<ImportPreviewOutcome> {
+    await this.ensureSeeded();
+    let packJson: string;
+
+    if (source.kind === 'cocina_file') {
+      let outcome: CocinaImportOutcome;
+      try {
+        outcome = JSON.parse(
+          wasm_import_cocina_file(source.bytes_b64, source.passphrase ?? undefined),
+        ) as CocinaImportOutcome;
+      } catch (err) {
+        throw wasmFailure(err, 'No se ha podido abrir el archivo. Puede que esté dañado.');
+      }
+      if (outcome.status !== 'ready') {
+        return { status: outcome.status };
+      }
+      packJson = JSON.stringify(outcome.pack);
     } else {
-      this.recipes = [card, ...this.recipes];
+      let classified: ClassifiedImportText;
+      try {
+        classified = JSON.parse(wasm_classify_import_text(source.text)) as ClassifiedImportText;
+      } catch (err) {
+        throw wasmFailure(err, 'No se ha podido leer ese texto.');
+      }
+      if (classified.kind === 'offline_qr') {
+        packJson = JSON.stringify(classified.pack);
+      } else {
+        const blob = await this.fetchShareBlob(classified.origin, classified.share_id);
+        try {
+          packJson = wasm_open_share_link(blob, classified.fragment_key);
+        } catch (err) {
+          throw wasmFailure(err, 'No se ha podido abrir el envío.');
+        }
+      }
     }
-    await this.persistIfConfigured();
-    await this.pushSyncDeltaIfLinked([card.doc]);
+
+    let preview: Omit<ImportPreview, 'import_token'>;
+    try {
+      preview = JSON.parse(
+        wasm_preview_import(packJson, this.localRecipesJson(), CATALOG_JSON),
+      ) as Omit<ImportPreview, 'import_token'>;
+    } catch (err) {
+      throw wasmFailure(err, 'No se han podido leer las recetas del envío.');
+    }
+
+    const importToken = `imp-${crypto.randomUUID()}`;
+    while (this.pendingImports.size >= MAX_PENDING_IMPORTS) {
+      const oldest = this.pendingImports.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingImports.delete(oldest);
+    }
+    this.pendingImports.set(importToken, packJson);
+    return { status: 'ready', preview: { import_token: importToken, ...preview } };
   }
 
-  async importDirectSharePayload(
-    opaqueBlob: Uint8Array,
-    fragmentKey: string,
-  ): Promise<RecipeCardItem> {
+  async applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult> {
     await this.ensureSeeded();
-    const openedJson = wasm_open_shared_recipe(opaqueBlob, fragmentKey);
-    const bundle = JSON.parse(openedJson) as { recipe: RecipeDocV1 };
-    const card = this.buildCardFromValidatedJson(JSON.stringify(bundle.recipe));
-    await this.savePublicRecipeToWorkspace(card);
-    return card;
+    const packJson = this.pendingImports.get(importToken);
+    if (!packJson) {
+      throw new Error('Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.');
+    }
+
+    let applied: AppliedImport;
+    try {
+      applied = JSON.parse(
+        wasm_apply_import(packJson, JSON.stringify(decisions), this.localRecipesJson(), CATALOG_JSON),
+      ) as AppliedImport;
+    } catch (err) {
+      throw wasmFailure(err, 'No se han podido guardar las recetas.');
+    }
+
+    const saved: RecipeCardItem[] = [];
+    for (const write of applied.writes) {
+      const local =
+        write.action === 'replace'
+          ? this.recipes.find((r) => r.doc.id === write.replaces_recipe_id)
+          : undefined;
+      if (local) {
+        // Actualizar: se sustituye la receta y se conserva lo que es del recetario local.
+        const card: RecipeCardItem = {
+          ...write.card,
+          times_cooked: local.times_cooked,
+          family_rating: local.family_rating,
+          cover_data_url: write.card.cover_data_url ?? local.cover_data_url,
+        };
+        this.recipes = this.recipes.map((r) => (r === local ? card : r));
+        saved.push(card);
+      } else {
+        this.recipes = [write.card, ...this.recipes];
+        saved.push(write.card);
+      }
+    }
+    this.pendingImports.delete(importToken);
+
+    if (saved.length > 0) {
+      await this.persistIfConfigured();
+      await this.pushSyncDeltaIfLinked(saved.map((card) => card.doc));
+    }
+    return {
+      saved,
+      saved_new: applied.saved_new,
+      saved_as_variant: applied.saved_as_variant,
+      updated: applied.updated,
+      already_present: applied.already_present,
+      skipped: applied.skipped,
+    };
   }
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {

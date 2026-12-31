@@ -10,6 +10,10 @@ build/
 .pnpm-debug.log*
 apps/web-pwa/src/wasm-pkg/
 
+# Tauri: esquemas que `tauri-build` regenera en cada compilación, y cachés de Gradle de los plugins Android
+apps/tauri-app/src-tauri/gen/schemas/
+.gradle/
+
 # Environment & Secrets (NEVER commit)
 .env
 .env.*

@@ -21,10 +21,7 @@ use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use thiserror::Error;
 
-pub use remote::{
-    hex_lower, sha256_hex, sign_aws_sigv4, S3CompatibleBackupClient, S3CompatibleConfig,
-    WebDavBackupClient, WebDavConfig,
-};
+pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig};
 
 /// Límite máximo de extracción de un archivo `.tar.zst` completo (512 MiB).
 pub const MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
@@ -62,7 +59,7 @@ pub enum BackupError {
         actual: String,
     },
 
-    #[error("error de red en conector remoto (WebDAV/S3): {0}")]
+    #[error("error de red en conector remoto WebDAV: {0}")]
     RemoteTransport(String),
 
     #[error("respuesta HTTP inesperada ({status}) en {detail}")]
@@ -444,9 +441,164 @@ fn validate_safe_relative_path(path: &Path) -> Result<String, BackupError> {
     Ok(parts.join("/"))
 }
 
+/// Exporta de forma atómica (`temp file` + `rename`) un paquete `.cocina` en el disco local.
+pub fn export_cocina_file_atomic(
+    bundle: &recetario_domain::ShareBundleV1,
+    dest_path: &Path,
+    passphrase: Option<&str>,
+    argon2_params: Argon2BackupParams,
+) -> Result<usize, BackupError> {
+    let bytes = recetario_crypto::export_cocina_bundle(bundle, passphrase, argon2_params)?;
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = dest_path.with_extension(format!("cocina.tmp.{}", new_uuid_v7()));
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, dest_path)?;
+    Ok(bytes.len())
+}
+
+/// Lee e importa un archivo `.cocina` desde el disco local.
+pub fn import_cocina_file(
+    src_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<recetario_domain::ShareBundleV1, BackupError> {
+    let bytes = fs::read(src_path)?;
+    Ok(recetario_crypto::import_cocina_bundle(&bytes, passphrase)?)
+}
+
 fn current_unix_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_domain::{
+        Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
+        ShareBundleV1, SharedRecipeEntry, StepItem,
+    };
+
+    fn recipe(title: &str) -> RecipeDocV1 {
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: title.to_string(),
+            author_note: Some("Remover sin parar".to_string()),
+            servings_base: 4,
+            prep_minutes: 10,
+            cook_minutes: 25,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile {
+                sweet: 0,
+                salty: 3,
+                sour: 0,
+                bitter: 0,
+                umami: 2,
+                spicy: 0,
+            },
+            ingredients: vec![IngredientItem {
+                id: new_uuid_v7(),
+                display_text: "300 g de arroz".to_string(),
+                canonical_food_id: Some("arroz".to_string()),
+                quantity_value: Some(300.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: Some(300.0),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            }],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocer el arroz 18 minutos.".to_string(),
+                timer_seconds: Some(1_080),
+                temperature_celsius: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn cocina_file_is_written_atomically_and_reads_back_with_and_without_passphrase() {
+        let dir = std::env::temp_dir().join(format!("cocinametu-sync-{}", new_uuid_v7()));
+        let bundle = ShareBundleV1::pack(
+            Some("Arroces de casa".to_string()),
+            Some("Mamá".to_string()),
+            ["Arroz al horno", "Arroz con leche", "Arroz a banda"]
+                .into_iter()
+                .map(|title| SharedRecipeEntry {
+                    doc: recipe(title),
+                    cover_webp: None,
+                })
+                .collect(),
+            1_800_000_000,
+        );
+
+        // La carpeta de destino se crea si no existe y no queda ningún archivo temporal.
+        let plain_path = dir.join("nivel").join("arroces.cocina");
+        let written = export_cocina_file_atomic(
+            &bundle,
+            &plain_path,
+            None,
+            Argon2BackupParams::interactive_fast(),
+        )
+        .expect("exportar");
+        assert_eq!(
+            fs::metadata(&plain_path).expect("archivo").len(),
+            written as u64
+        );
+        let names: Vec<String> = fs::read_dir(dir.join("nivel"))
+            .expect("listar")
+            .map(|entry| {
+                entry
+                    .expect("entrada")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["arroces.cocina"]);
+        assert_eq!(
+            import_cocina_file(&plain_path, None).expect("importar"),
+            bundle
+        );
+
+        // Sobrescribir un archivo existente lo sustituye entero.
+        let single = ShareBundleV1::single(recipe("Arroz negro"), None, None, 1_800_000_100);
+        export_cocina_file_atomic(
+            &single,
+            &plain_path,
+            None,
+            Argon2BackupParams::interactive_fast(),
+        )
+        .expect("sobrescribir");
+        assert_eq!(
+            import_cocina_file(&plain_path, None).expect("importar"),
+            single
+        );
+
+        let protected_path = dir.join("arroces-protegido.cocina");
+        export_cocina_file_atomic(
+            &bundle,
+            &protected_path,
+            Some("azafrán"),
+            Argon2BackupParams::interactive_fast(),
+        )
+        .expect("exportar con contraseña");
+        assert_eq!(
+            import_cocina_file(&protected_path, Some("azafrán")).expect("importar"),
+            bundle
+        );
+        assert!(import_cocina_file(&protected_path, None).is_err());
+        assert!(import_cocina_file(&protected_path, Some("pimentón")).is_err());
+        assert!(import_cocina_file(&dir.join("no-existe.cocina"), None).is_err());
+
+        fs::remove_dir_all(&dir).expect("limpiar");
+    }
 }

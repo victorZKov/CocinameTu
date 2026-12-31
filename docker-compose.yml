@@ -11,6 +11,16 @@ services:
       RELAY_BIND_ADDR: "0.0.0.0:8787"
       RELAY_STATIC_DIR: "/srv/www"
       RELAY_DATA_DIR: "/var/lib/cocinametu"
+      # Cuota total del almacén ciego en disco (GiB). Debe caber en el volumen `cocinametu_blind_data`.
+      MAX_STORAGE_GB: "20"
+      # Caducidad por defecto y máxima de los enlaces compartidos (días).
+      SHARE_TTL_DAYS: "90"
+      # Origen público con el que se construyen las URL temporales de los PDF de impresión.
+      RELAY_PUBLIC_BASE_URL: "https://cocinametu.es"
+      # Impresión con checkout alojado: sin PRINT_CHECKOUT_BASE_URL el servidor usa el estimador local.
+      # PRINT_CHECKOUT_BASE_URL: "https://checkout.imprenta.example/start"
+      # PRINT_CHECKOUT_MERCHANT_ID: ""
+      # PRINT_MAX_PDF_MB: "64"
     volumes:
       - cocinametu_blind_data:/var/lib/cocinametu
     security_opt:

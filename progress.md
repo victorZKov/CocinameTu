@@ -8,9 +8,10 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
 | **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` por consulta híbrida RRF + suite HTML/OCR) |
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
-| **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV/S3, `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
+| **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV (el cliente S3 se retiró en la Fase 7), `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ✅ Completada | 38 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (`< 0.7 s` libro de 15 recetas con sangrado y lomo exactos) |
 | **Fase 6** | Plataforma web `cocinametu.es` (web pública + área privada Desktop Bento `/app` con login QR post-cuántico y sync E2EE) | `apps/web-pwa`, `apps/tauri-app`, `crates/crypto`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 42 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (QR PQC anti-MITM, SSE, sync E2EE, revocación y `CSP`/`COOP`/`COEP`) |
+| **Fase 7** | Compartición 100 % autoalojada (almacén en disco con cuota y caducidad), paquete `ShareBundleV1`, enlaces anulables, archivo `.cocina`, QR directo e importación con detección de duplicados | `crates/relay-server`, `crates/domain`, `crates/crypto`, `crates/db`, `crates/sync-backup`, `crates/wasm-web`, `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa` | ✅ Completada | 103 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (dos dispositivos contra el servidor en un puerto local; canales sin servidor). `docker build` sin verificar |
 
 ---
 
@@ -41,9 +42,9 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 
 ### Fase 4 — Cifrado E2EE Híbrido Post-Cuántico, Backups, WebAssembly y Relay Ciego
 - [x] `crates/crypto`: E2EE 100 % en Rust puro con `zeroize` — enlaces `#key` (`zstd` + `BLAKE3` + `XChaCha20-Poly1305`), buzón colaborativo `X-Wing` (`X25519` + `ML-KEM-768` FIPS 203) con verificación anti-MITM `#blake3_256(pubkey)`, firmas híbridas `Ed25519` + `ML-DSA-65` (FIPS 204) y derivación `Argon2id`.
-- [x] `crates/sync-backup`: Snapshots atómicos `.tar.zst` (SQLite consistente + `media/` deduplicada por hash), cifrado opcional con `Argon2id` + `XChaCha20-Poly1305`, exportación local y cliente WebDAV / S3 compatible.
+- [x] `crates/sync-backup`: Snapshots atómicos `.tar.zst` (SQLite consistente + `media/` deduplicada por hash), cifrado opcional con `Argon2id` + `XChaCha20-Poly1305`, exportación local y cliente WebDAV. El cliente S3 compatible de esta fase se retiró en la Fase 7.
 - [x] `crates/wasm-web`: Bindings `wasm-bindgen` compilables limpio en `wasm32-unknown-unknown` (descifrado `#key`, verificación `#pk_hash` + encapsulación `X-Wing`, validación `RecipeDocV1` y escalado no lineal).
-- [x] `crates/relay-server`: Micro-servidor ciego en `Axum` con rate-limiting, almacenamiento en memoria/disco/S3, endpoints `/v1/share`, `/v1/mailbox` (`pubkey` + `items`) y trait `PrintProvider` (`/v1/print/quote`, `/v1/print/checkout`).
+- [x] `crates/relay-server`: Micro-servidor ciego en `Axum` con rate-limiting, almacenamiento en memoria o disco (el almacenamiento S3 de esta fase se retiró en la Fase 7), endpoints `/v1/share`, `/v1/mailbox` (`pubkey` + `items`) y trait `PrintProvider` (`/v1/print/quote`, `/v1/print/checkout`).
 
 ### Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst
 - [x] `crates/book-engine`: Curador local determinista + lotes compactos `OnDeviceAssistant`, plantillas `typst` en `assets/typst_templates/`, auditoría de DPI (`>= 220 DPI`), cálculo dinámico de lomo y compilación dual de `interior.pdf` (sangrado 3 mm, gutter dinámico, TOC e índice por ingrediente) y `cover.pdf`.
@@ -56,10 +57,19 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 - [x] Despliegue unificado en `crates/relay-server` (estáticos + cabeceras `CSP`/`COOP`/`COEP`/`HSTS`), `Dockerfile` / `docker-compose.yml` y tests E2E de emparejamiento QR, anti-MITM y revocación.
 
 ### Fase 7: Compartición Avanzada Autoalojada & Offline (`SHARING_SPEC.md`)
-- [ ] Purga completa de dependencias S3/Cloudflare R2 en `crates/relay-server` -> almacenamiento atómico 100 % en disco local (`DATA_DIR` + `index.sqlite` + purga TTL + cuotas)
-- [ ] Paquete unificado `ShareBundleV1` (1..N recetas), revocación con `X-Delete-Secret` y OpenGraph opcional controlado por el usuario para WhatsApp/Telegram
-- [ ] Canales 100 % offline: exportación/importación de archivos `.cocina` y código QR directo de pantalla a pantalla (`COCINA1:`)
-- [ ] Resolución inteligente de duplicados/variantes en `crates/db` + componentes UI `ShareSheetBento.svelte` e `ImportBundleModal.svelte`
+- [x] Purga completa de dependencias S3/Cloudflare R2 en `crates/relay-server` -> almacenamiento atómico 100 % en disco local (`DATA_DIR` + `index.sqlite` + purga TTL + cuotas)
+- [x] Paquete unificado `ShareBundleV1` (1..N recetas), revocación con `X-Delete-Secret` y OpenGraph opcional controlado por el usuario para WhatsApp/Telegram
+- [x] Canales 100 % offline: exportación/importación de archivos `.cocina` y código QR directo de pantalla a pantalla (`COCINA1:`)
+- [x] Resolución inteligente de duplicados/variantes en `crates/db` + componentes UI `ShareSheetBento.svelte` e `ImportBundleModal.svelte`
+
+Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
+- Buzón colaborativo: las apps crean buzones y envían recetas, pero ninguna descarga, descifra ni confirma los sobres recibidos, y la clave privada del buzón no se guarda al cerrar la app.
+- Lectura del código QR con cámara: solo donde el motor web ofrece `BarcodeDetector` (Android y navegadores Chromium). En iOS y macOS falta un lector nativo.
+- Imprenta con checkout alojado: el servidor tiene el adaptador y los endpoints de PDF, pero la app sigue usando el estimador local y el contrato con un proveedor real está sin verificar.
+- Las fotos de portada de la app de escritorio viven en memoria y se pierden al cerrarla (anterior a esta fase; afecta también a las portadas importadas).
+- Los archivos `.cocina` no se abren con doble clic: hay que usar «Importar recetas».
+- En la web, la lista de enlaces activos se pierde al recargar la página.
+- `docker build` no se ha ejecutado tras los cambios del `Dockerfile`.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
 - [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`

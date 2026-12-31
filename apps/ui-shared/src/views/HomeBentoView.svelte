@@ -16,6 +16,8 @@
     onSelectQuickChip: (chipQuery: string | null) => void;
     onOpenRecipe: (item: RecipeCardItem) => void;
     onCaptureMode: (mode: 'ocr' | 'url' | 'manual') => void;
+    /** Abre el diálogo para importar recetas recibidas. Sin esta prop no se muestra el botón. */
+    onImportRecipes?: () => void;
   }
 
   let {
@@ -30,6 +32,7 @@
     onSelectQuickChip,
     onOpenRecipe,
     onCaptureMode,
+    onImportRecipes,
   }: Props = $props();
 
   const quickChips: Array<{ id: string; label: string; query: string }> = [
@@ -59,6 +62,11 @@
     <div class="header-pills">
       <span class="badge-pill badge-saffron">{cookbookName}</span>
       <span class="badge-pill badge-mint">🔒 100 % en tu dispositivo</span>
+      {#if onImportRecipes}
+        <button type="button" class="btn-pill btn-neutral import-btn" onclick={onImportRecipes}>
+          Importar recetas
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -174,7 +182,12 @@
   .header-pills {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 0.45rem;
+  }
+
+  .import-btn {
+    min-block-size: var(--target-min);
   }
 
   .featured-tile {

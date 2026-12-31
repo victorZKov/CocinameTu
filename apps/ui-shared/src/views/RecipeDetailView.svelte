@@ -18,7 +18,6 @@
     nutrition: NutritionPerServingView | null;
     selectedGoal: SubstitutionGoal | null;
     suggestions: VariantSuggestionItem[];
-    shareLinkUrl: string | null;
     onBack: () => void;
     onServingsChange: (servings: number) => void;
     onSelectVariantGoal: (goal: SubstitutionGoal) => void;
@@ -34,7 +33,6 @@
     nutrition,
     selectedGoal,
     suggestions,
-    shareLinkUrl,
     onBack,
     onServingsChange,
     onSelectVariantGoal,
@@ -82,18 +80,9 @@
       ← Volver al recetario
     </button>
     <button type="button" class="btn-pill btn-neutral" onclick={onShareRecipe}>
-      🔐 Compartir enlace #key
+      Compartir
     </button>
   </div>
-
-  {#if shareLinkUrl}
-    <div class="bento-card bento-mint share-banner" aria-live="polite">
-      <div>
-        <strong>Enlace cifrado post-cuántico generado (`XChaCha20-Poly1305`)</strong>
-        <p class="share-url"><code>{shareLinkUrl}</code></p>
-      </div>
-    </div>
-  {/if}
 
   <div class="visual-header {recipeItem.cover_data_url ? '' : 'bento-tangerine'}">
     {#if recipeItem.cover_data_url}
@@ -127,6 +116,17 @@
 
   <header class="editorial-block">
     <h1>{recipeItem.doc.title}</h1>
+
+    {#if recipeItem.shared_by || recipeItem.variant_of_recipe_id}
+      <div class="origin-badges">
+        {#if recipeItem.shared_by}
+          <span class="badge-pill badge-berry">De: {recipeItem.shared_by}</span>
+        {/if}
+        {#if recipeItem.variant_of_recipe_id}
+          <span class="badge-pill badge-saffron">Variante familiar</span>
+        {/if}
+      </div>
+    {/if}
 
     {#if recipeItem.doc.author_note}
       <div class="bento-card bento-saffron family-note-card">
@@ -237,13 +237,10 @@
     gap: 0.6rem;
   }
 
-  .share-banner {
-    padding: 0.95rem 1.15rem;
-  }
-
-  .share-url {
-    font-size: 0.8rem;
-    margin-block-start: 0.3rem;
+  .origin-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
   }
 
   .visual-header {

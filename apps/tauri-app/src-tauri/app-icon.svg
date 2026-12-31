@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Icono fuente de CocinameTu (paleta "Mercado Fresco Pop" de UI_SPEC.md).
+       Regenerar el juego de iconos: cd apps/tauri-app && pnpm dlx @tauri-apps/cli icon src-tauri/app-icon.svg -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#FF6B35"/>
+
+  <!-- Vapor -->
+  <g fill="none" stroke="#FFFDF9" stroke-width="34" stroke-linecap="round">
+    <path d="M400 372c-34-40 34-70 0-116"/>
+    <path d="M512 372c-34-40 34-70 0-116"/>
+    <path d="M624 372c-34-40 34-70 0-116"/>
+  </g>
+
+  <!-- Asas -->
+  <rect x="196" y="508" width="128" height="60" rx="30" fill="#1E1916"/>
+  <rect x="700" y="508" width="128" height="60" rx="30" fill="#1E1916"/>
+
+  <!-- Cazuela -->
+  <path d="M286 470h452v176c0 77-63 140-140 140H426c-77 0-140-63-140-140z" fill="#FFFDF9"/>
+  <rect x="254" y="430" width="516" height="64" rx="32" fill="#1E1916"/>
+
+  <!-- Hoja de menta -->
+  <path d="M512 720c-62-28-84-86-62-146 62 12 106 60 62 146z" fill="#26C485"/>
+  <path d="M512 720c62-28 84-86 62-146-62 12-106 60-62 146z" fill="#1FA871"/>
+</svg>

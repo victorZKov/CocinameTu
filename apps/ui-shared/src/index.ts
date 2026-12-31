@@ -15,5 +15,8 @@ export { default as GiantTimerRing } from './components/GiantTimerRing.svelte';
 export { default as BackupStatusCard } from './components/BackupStatusCard.svelte';
 export { default as CaptureRecipeDialog } from './components/CaptureRecipeDialog.svelte';
 export { default as CategoryIllustration } from './components/CategoryIllustration.svelte';
+export { default as ShareSheetBento } from './components/ShareSheetBento.svelte';
+export { default as ImportBundleModal } from './components/ImportBundleModal.svelte';
+export { prepareCoverForSharing } from './sharePhoto.js';
 
 export type * from './types.js';

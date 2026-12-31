@@ -1,6 +1,10 @@
 <script lang="ts">
+  import { decodeBase64ToBytes, triggerBrowserDownload } from './browserFiles.js';
   import BottomNav from './components/BottomNav.svelte';
   import CaptureRecipeDialog from './components/CaptureRecipeDialog.svelte';
+  import ImportBundleModal from './components/ImportBundleModal.svelte';
+  import ShareSheetBento from './components/ShareSheetBento.svelte';
+  import { userMessage } from './userMessage.js';
   import ActiveCookingView from './views/ActiveCookingView.svelte';
   import BackupPanel from './views/BackupPanel.svelte';
   import BookStudioView from './views/BookStudioView.svelte';
@@ -11,6 +15,7 @@
     BackupStatusView,
     BookChapterView,
     BookPreviewState,
+    ImportResult,
     LinkedBrowserView,
     NutritionPerServingView,
     PrintQuoteView,
@@ -48,7 +53,8 @@
   let nutritionView = $state<NutritionPerServingView | null>(null);
   let selectedVariantGoal = $state<SubstitutionGoal | null>(null);
   let variantSuggestions = $state<VariantSuggestionItem[]>([]);
-  let shareLinkUrl = $state<string | null>(null);
+  let shareSheetOpen = $state(false);
+  let importOpen = $state(false);
 
   let captureOpen = $state(false);
   let captureMode = $state<'ocr' | 'url' | 'manual'>('ocr');
@@ -94,31 +100,6 @@
         toastMessage = null;
       }
     }, 4500);
-  }
-
-  function decodeBase64ToBytes(b64: string): Uint8Array {
-    const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
-    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) {
-      out[i] = bin.charCodeAt(i);
-    }
-    return out;
-  }
-
-  function triggerBrowserDownload(filename: string, bytes: Uint8Array, mimeType: string): void {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const blob = new Blob([copy.buffer], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
   async function refreshAll(): Promise<void> {
@@ -167,7 +148,6 @@
     cookingModeActive = false;
     selectedVariantGoal = null;
     variantSuggestions = [];
-    shareLinkUrl = null;
     const [scaled, nutri] = await Promise.all([
       backend.scaleRecipe(item.doc, item.doc.servings_base),
       backend.analyzeNutrition(item.doc),
@@ -207,11 +187,14 @@
     showToast('Fotografía familiar añadida en local');
   }
 
-  async function handleShareRecipe(): Promise<void> {
-    if (!selectedRecipe) return;
-    const shared = await backend.createDirectShareLink(selectedRecipe.doc);
-    shareLinkUrl = shared.share_url;
-    showToast(`Enlace cifrado #key listo (${shared.byte_length} bytes opacos)`);
+  /** Tras importar: recarga el recetario y, si la receta abierta se actualizó, la muestra al día. */
+  async function handleImported(result: ImportResult): Promise<void> {
+    await refreshAll();
+    const openId = selectedRecipe?.doc.id;
+    const refreshed = openId ? result.saved.find((card) => card.doc.id === openId) : undefined;
+    if (refreshed) {
+      await openRecipeDetail(refreshed);
+    }
   }
 
   async function handleCaptureOcrOrManual(rawText: string): Promise<void> {
@@ -346,33 +329,22 @@
   }
 
   async function handleCreateMailbox(boxId: string): Promise<void> {
-    const link = await backend.createCollaborativeMailbox(boxId);
-    mailboxInviteLink = link;
-    showToast('Buzón post-cuántico X-Wing listo para compartir');
+    try {
+      mailboxInviteLink = await backend.createCollaborativeMailbox(boxId);
+      showToast('Buzón creado. Copia la invitación y envíala a tu familia.');
+    } catch (err) {
+      showToast(userMessage(err, 'No se pudo crear el buzón del libro familiar.'));
+    }
   }
 
   async function handleSubmitToMailbox(inviteUrl: string, recipeId: string): Promise<void> {
     const found = recipes.find((r) => r.doc.id === recipeId);
     if (!found) return;
     try {
-      const res = await backend.submitToCollaborativeMailbox(inviteUrl, found.doc);
-      showToast(
-        `Receta sellada con X-Wing (${res.sealed_bytes} B) para buzón «${res.box_id}»`,
-      );
+      await backend.submitToCollaborativeMailbox(inviteUrl, found.doc);
+      showToast(`«${found.doc.title}» enviada al libro familiar`);
     } catch (err) {
-      showToast(`Verificación anti-MITM / buzón rechazó el envío: ${String(err)}`);
-    }
-  }
-
-  async function handleImportShareFragment(blobB64: string, fragmentKey: string): Promise<void> {
-    try {
-      const bytes = decodeBase64ToBytes(blobB64);
-      const imported = await backend.importDirectSharePayload(bytes, fragmentKey);
-      await refreshAll();
-      await openRecipeDetail(imported);
-      showToast(`Receta familiar descifrada: «${imported.doc.title}»`);
-    } catch (err) {
-      showToast(`Clave #key inválida o paquete corrupto: ${String(err)}`);
+      showToast(userMessage(err, 'No se pudo enviar la receta al libro familiar.'));
     }
   }
 
@@ -448,7 +420,6 @@
           nutrition={nutritionView}
           selectedGoal={selectedVariantGoal}
           suggestions={variantSuggestions}
-          {shareLinkUrl}
           onBack={() => {
             selectedRecipe = null;
           }}
@@ -456,7 +427,9 @@
           onSelectVariantGoal={handleSelectVariantGoal}
           onSaveVariant={handleSaveVariant}
           onAttachPhoto={handleAttachPhoto}
-          onShareRecipe={handleShareRecipe}
+          onShareRecipe={() => {
+            shareSheetOpen = true;
+          }}
           onStartCooking={() => {
             cookingModeActive = true;
           }}
@@ -477,6 +450,9 @@
             captureMode = m;
             captureOpen = true;
           }}
+          onImportRecipes={() => {
+            importOpen = true;
+          }}
         />
       {:else if activeTab === 'recipes'}
         <HomeBentoView
@@ -493,6 +469,9 @@
           onCaptureMode={(m) => {
             captureMode = m;
             captureOpen = true;
+          }}
+          onImportRecipes={() => {
+            importOpen = true;
           }}
         />
       {:else if activeTab === 'books'}
@@ -522,7 +501,9 @@
           onExportBackup={(pw) => void handleExportBackup(pw)}
           onCreateMailbox={(boxId) => void handleCreateMailbox(boxId)}
           onSubmitToMailbox={(inv, recId) => void handleSubmitToMailbox(inv, recId)}
-          onImportShareFragment={(blob, key) => void handleImportShareFragment(blob, key)}
+          onOpenImport={() => {
+            importOpen = true;
+          }}
           onPairWebQr={backend.pairWebQrSession
             ? (relay, qr, label) => void handlePairWebQr(relay, qr, label)
             : undefined}
@@ -542,6 +523,26 @@
       }}
       onSubmitOcrOrManual={(raw) => void handleCaptureOcrOrManual(raw)}
       onSubmitUrlOrHtml={(url) => void handleCaptureUrl(url)}
+    />
+
+    <ShareSheetBento
+      {backend}
+      open={shareSheetOpen}
+      recipe={selectedRecipe}
+      allRecipes={recipes}
+      onClose={() => {
+        shareSheetOpen = false;
+      }}
+      onNotify={showToast}
+    />
+
+    <ImportBundleModal
+      {backend}
+      open={importOpen}
+      onClose={() => {
+        importOpen = false;
+      }}
+      onImported={(result) => void handleImported(result)}
     />
   </div>
 {/if}

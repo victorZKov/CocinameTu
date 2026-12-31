@@ -1,26 +1,38 @@
 use std::collections::HashMap;
-use std::fs;
-use std::future::Future;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use recetario_crypto::encode_base64url;
-use recetario_sync_backup::{S3CompatibleBackupClient, S3CompatibleConfig};
+use recetario_crypto::{encode_base64url, BLAKE3_HASH_BYTES};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+use crate::is_safe_identifier;
 
-/// Errores del almacenamiento ciego de blobs opacos (Memoria / Disco / S3-R2).
+/// Cuota total de disco por defecto del almacén autoalojado (`MAX_STORAGE_GB=20`, `SHARING_SPEC.md` §4).
+pub const DEFAULT_MAX_STORAGE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// Cuota por defecto del almacén en memoria (arranque sin `DATA_DIR` y tests): evita agotar la RAM del host.
+pub const DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES: u64 = 256 * 1024 * 1024;
+/// Antigüedad a partir de la cual un fichero temporal huérfano (escritura interrumpida) se borra en la purga.
+const STALE_TEMP_FILE_SECONDS: i64 = 3_600;
+/// Bytes aleatorios de un identificador opaco (128 bits -> 32 caracteres hexadecimales).
+const OPAQUE_ID_RANDOM_BYTES: usize = 16;
+
+/// Hash `BLAKE3` de 32 bytes de un secreto de borrado (`delete_secret` u `owner_token`).
+/// El servidor nunca guarda el secreto, solo este hash.
+pub type SecretHash = [u8; BLAKE3_HASH_BYTES];
+
+/// Errores del almacenamiento ciego de blobs opacos (memoria o disco local del servidor).
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("error de E/S en almacén local: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
 
-    #[error("error de serialización de metadatos opacos: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("error del índice SQLite de metadatos opacos: {0}")]
+    Index(#[from] rusqlite::Error),
 
     #[error("el buzón '{0}' ya está registrado con una clave pública X-Wing distinta")]
     MailboxAlreadyExists(String),
@@ -28,26 +40,67 @@ pub enum StorageError {
     #[error("el buzón '{0}' no existe")]
     MailboxNotFound(String),
 
-    #[error("error de almacenamiento remoto S3/R2: {0}")]
-    Remote(String),
+    #[error(
+        "cuota de almacenamiento agotada: se piden {requested_bytes} bytes con {used_bytes} de {max_bytes} bytes ocupados"
+    )]
+    QuotaExceeded {
+        requested_bytes: u64,
+        used_bytes: u64,
+        max_bytes: u64,
+    },
+
+    #[error("el identificador '{0}' ya existe en el almacén")]
+    IdCollision(String),
+
+    #[error("identificador no válido para el almacén: '{0}'")]
+    InvalidId(String),
+
+    #[error("no se pudieron obtener bytes aleatorios del sistema: {0}")]
+    Entropy(String),
 
     #[error("error de bloqueo interno: {0}")]
     Lock(String),
+
+    #[error("la tarea de almacenamiento terminó de forma anómala: {0}")]
+    Task(String),
 }
 
-/// Blob opaco de compartición `#key` con TTL de expiración.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Blob opaco de compartición `#key` con su caducidad y metadatos opcionales elegidos por el emisor.
+#[derive(Debug, Clone)]
 pub struct StoredShareBlob {
     pub ciphertext: Vec<u8>,
     pub expires_at_unix: i64,
+    /// `BLAKE3(delete_secret)`. Sin este hash el enlace no se puede anular antes de caducar.
+    pub delete_hash: Option<SecretHash>,
+    /// Título en claro que el emisor aceptó mostrar en la vista previa OpenGraph (`public_hint_title`).
+    pub public_hint_title: Option<String>,
+}
+
+/// Metadatos opacos de un enlace vigente (lo único que el servidor sabe de él).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareMeta {
+    pub size_bytes: u64,
+    pub expires_at_unix: i64,
+    pub revocable: bool,
+    pub public_hint_title: Option<String>,
+}
+
+/// Resultado de una petición de borrado autenticada con secreto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    NotFound,
+    /// El secreto no coincide con el hash guardado, o el recurso se creó sin hash de borrado.
+    Forbidden,
 }
 
 /// Sobre opaco depositado en un buzón colaborativo post-cuántico `X-Wing`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StoredMailboxItem {
     pub item_id: String,
     pub sealed_envelope: Vec<u8>,
     pub created_at_unix: i64,
+    pub expires_at_unix: i64,
 }
 
 /// Respuesta pública serializable para cada ítem opaco de un buzón.
@@ -68,62 +121,338 @@ impl From<&StoredMailboxItem> for MailboxItemWire {
     }
 }
 
+/// Los dos PDF de imprenta que genera Typst para un pedido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrintFileKind {
+    Interior,
+    Cover,
+}
+
+impl PrintFileKind {
+    /// Nombre del fichero tal como aparece en la URL temporal y en disco.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Interior => "interior.pdf",
+            Self::Cover => "cover.pdf",
+        }
+    }
+
+    pub fn from_file_name(name: &str) -> Option<Self> {
+        match name {
+            "interior.pdf" => Some(Self::Interior),
+            "cover.pdf" => Some(Self::Cover),
+            _ => None,
+        }
+    }
+
+    fn index_key(self) -> &'static str {
+        match self {
+            Self::Interior => "interior",
+            Self::Cover => "cover",
+        }
+    }
+}
+
+/// Pedido de imprenta temporal: solo los hashes SHA-256 declarados de los PDF y su caducidad (72 h).
+/// No contiene direcciones ni datos personales.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintOrderRecord {
+    pub order_id: String,
+    pub interior_sha256_hex: String,
+    pub cover_sha256_hex: String,
+    pub expires_at_unix: i64,
+}
+
+/// Resumen de una pasada de purga de recursos caducados.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReport {
+    pub shares_removed: u64,
+    pub mailbox_items_removed: u64,
+    pub print_orders_removed: u64,
+    pub stale_temp_files_removed: u64,
+    pub bytes_freed: u64,
+    /// Recursos caducados cuyo fichero no se pudo borrar; se reintentan en la siguiente pasada.
+    pub failed_removals: u64,
+}
+
+impl PurgeReport {
+    pub fn removed_anything(&self) -> bool {
+        self.shares_removed > 0
+            || self.mailbox_items_removed > 0
+            || self.print_orders_removed > 0
+            || self.stale_temp_files_removed > 0
+    }
+}
+
 /// Abstracción de almacenamiento ciego (el servidor jamás conoce claves de descifrado ni texto plano).
+///
+/// Los métodos son síncronos porque el backend en disco usa `std::fs` y SQLite. Los manejadores HTTP
+/// los ejecutan con `tokio::task::spawn_blocking` para no bloquear el runtime.
 pub trait BlindStorage: Send + Sync {
-    fn put_share<'a>(
-        &'a self,
-        share_id: &'a str,
+    /// Guarda un blob de enlace. Si no cabe en la cuota, purga antes lo caducado; si sigue sin caber,
+    /// devuelve [`StorageError::QuotaExceeded`].
+    fn put_share(
+        &self,
+        share_id: &str,
         blob: StoredShareBlob,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
-
-    fn get_share<'a>(
-        &'a self,
-        share_id: &'a str,
         now_unix: i64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>>;
+    ) -> Result<(), StorageError>;
 
-    fn register_mailbox<'a>(
-        &'a self,
-        box_id: &'a str,
+    /// Devuelve los bytes opacos si el enlace existe y no ha caducado.
+    fn get_share(&self, share_id: &str, now_unix: i64) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Devuelve los metadatos opacos si el enlace existe y no ha caducado.
+    fn get_share_meta(
+        &self,
+        share_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<ShareMeta>, StorageError>;
+
+    /// Borra el enlace si `BLAKE3(delete_secret)` coincide con el hash guardado al crearlo.
+    fn delete_share(
+        &self,
+        share_id: &str,
+        delete_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError>;
+
+    /// Registra un buzón. Repetir el registro con la misma clave pública es idempotente y no cambia
+    /// el `owner_token_hash` guardado la primera vez.
+    fn register_mailbox(
+        &self,
+        box_id: &str,
         xwing_pubkey: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+        owner_token_hash: Option<SecretHash>,
+        now_unix: i64,
+    ) -> Result<(), StorageError>;
 
-    fn get_mailbox_pubkey<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>>;
+    fn get_mailbox_pubkey(&self, box_id: &str) -> Result<Option<Vec<u8>>, StorageError>;
 
-    fn append_mailbox_item<'a>(
-        &'a self,
-        box_id: &'a str,
+    fn append_mailbox_item(
+        &self,
+        box_id: &str,
         item: StoredMailboxItem,
-    ) -> BoxFuture<'a, Result<(), StorageError>>;
+        now_unix: i64,
+    ) -> Result<(), StorageError>;
 
-    fn list_mailbox_items<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredMailboxItem>, StorageError>>;
+    /// Lista los sobres vigentes del buzón, del más antiguo al más reciente.
+    fn list_mailbox_items(
+        &self,
+        box_id: &str,
+        now_unix: i64,
+    ) -> Result<Vec<StoredMailboxItem>, StorageError>;
+
+    /// Confirmación de recepción: borra un sobre si `BLAKE3(owner_secret)` coincide con el hash del buzón.
+    fn delete_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        owner_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError>;
+
+    fn register_print_order(&self, order: PrintOrderRecord) -> Result<(), StorageError>;
+
+    fn get_print_order(
+        &self,
+        order_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<PrintOrderRecord>, StorageError>;
+
+    /// Guarda un PDF temporal del pedido. Devuelve `false` si el pedido no existe o ha caducado.
+    fn put_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        bytes: Vec<u8>,
+        now_unix: i64,
+    ) -> Result<bool, StorageError>;
+
+    fn get_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Borra todo lo caducado (`expires_at <= now_unix`): enlaces, sobres de buzón y pedidos de imprenta.
+    fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError>;
+
+    /// Bytes ocupados que cuentan para la cuota.
+    fn used_bytes(&self) -> Result<u64, StorageError>;
+}
+
+/// Genera un identificador opaco de 128 bits aleatorios en hexadecimal minúscula (32 caracteres).
+/// Se usa para los enlaces en lugar de UUIDv7: los primeros caracteres de un UUIDv7 son la marca de
+/// tiempo, así que todos los ficheros recientes caerían en el mismo subdirectorio `shares/ab/`.
+pub fn generate_opaque_id() -> Result<String, StorageError> {
+    let mut raw = [0_u8; OPAQUE_ID_RANDOM_BYTES];
+    getrandom::fill(&mut raw).map_err(|e| StorageError::Entropy(e.to_string()))?;
+    Ok(hex_lower(&raw))
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// Compara en tiempo constante `BLAKE3(secret)` con el hash guardado.
+fn secret_matches(secret: &[u8], expected: &SecretHash) -> bool {
+    blake3::hash(secret) == blake3::Hash::from_bytes(*expected)
+}
+
+fn ensure_safe_id(id: &str) -> Result<(), StorageError> {
+    if is_safe_identifier(id) {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidId(id.to_string()))
+    }
+}
+
+fn len_u64(bytes: &[u8]) -> u64 {
+    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+}
+
+fn to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn to_u64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
 }
 
 // ============================================================================
-// 1. BACKEND EN MEMORIA (DESARROLLO RÁPIDO Y TESTS E2E)
+// 1. BACKEND EN MEMORIA (TESTS Y ARRANQUE SIN `DATA_DIR`)
 // ============================================================================
+
+struct MemoryMailbox {
+    pubkey: Vec<u8>,
+    owner_token_hash: Option<SecretHash>,
+    items: Vec<StoredMailboxItem>,
+}
+
+struct MemoryPrintOrder {
+    record: PrintOrderRecord,
+    files: HashMap<PrintFileKind, Vec<u8>>,
+}
 
 #[derive(Default)]
 struct MemoryInner {
     shares: HashMap<String, StoredShareBlob>,
-    mailbox_pubkeys: HashMap<String, Vec<u8>>,
-    mailbox_items: HashMap<String, Vec<StoredMailboxItem>>,
+    mailboxes: HashMap<String, MemoryMailbox>,
+    print_orders: HashMap<String, MemoryPrintOrder>,
 }
 
-#[derive(Default)]
+impl MemoryInner {
+    fn used_bytes(&self) -> u64 {
+        let shares: u64 = self.shares.values().map(|b| len_u64(&b.ciphertext)).sum();
+        let mailboxes: u64 = self
+            .mailboxes
+            .values()
+            .map(|m| {
+                len_u64(&m.pubkey)
+                    + m.items
+                        .iter()
+                        .map(|i| len_u64(&i.sealed_envelope))
+                        .sum::<u64>()
+            })
+            .sum();
+        let prints: u64 = self
+            .print_orders
+            .values()
+            .map(|o| o.files.values().map(|f| len_u64(f)).sum::<u64>())
+            .sum();
+        shares + mailboxes + prints
+    }
+
+    fn purge_expired(&mut self, now_unix: i64) -> PurgeReport {
+        let mut report = PurgeReport::default();
+
+        self.shares.retain(|_, blob| {
+            if blob.expires_at_unix > now_unix {
+                return true;
+            }
+            report.shares_removed += 1;
+            report.bytes_freed += len_u64(&blob.ciphertext);
+            false
+        });
+
+        for mailbox in self.mailboxes.values_mut() {
+            mailbox.items.retain(|item| {
+                if item.expires_at_unix > now_unix {
+                    return true;
+                }
+                report.mailbox_items_removed += 1;
+                report.bytes_freed += len_u64(&item.sealed_envelope);
+                false
+            });
+        }
+
+        self.print_orders.retain(|_, order| {
+            if order.record.expires_at_unix > now_unix {
+                return true;
+            }
+            report.print_orders_removed += 1;
+            report.bytes_freed += order.files.values().map(|f| len_u64(f)).sum::<u64>();
+            false
+        });
+
+        report
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        incoming_bytes: u64,
+        max_bytes: u64,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        if self.used_bytes().saturating_add(incoming_bytes) <= max_bytes {
+            return Ok(());
+        }
+        self.purge_expired(now_unix);
+        let used_bytes = self.used_bytes();
+        if used_bytes.saturating_add(incoming_bytes) <= max_bytes {
+            Ok(())
+        } else {
+            Err(StorageError::QuotaExceeded {
+                requested_bytes: incoming_bytes,
+                used_bytes,
+                max_bytes,
+            })
+        }
+    }
+}
+
 pub struct InMemoryBlindStorage {
     inner: Mutex<MemoryInner>,
+    max_total_bytes: u64,
+}
+
+impl Default for InMemoryBlindStorage {
+    fn default() -> Self {
+        Self::with_max_total_bytes(DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES)
+    }
 }
 
 impl InMemoryBlindStorage {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_total_bytes(max_total_bytes: u64) -> Self {
+        Self {
+            inner: Mutex::new(MemoryInner::default()),
+            max_total_bytes,
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, MemoryInner>, StorageError> {
+        self.inner
+            .lock()
+            .map_err(|e| StorageError::Lock(e.to_string()))
     }
 
     /// Permite a un test negativo simular un servidor comprometido que sustituye la clave pública `X-Wing`
@@ -133,393 +462,1077 @@ impl InMemoryBlindStorage {
         box_id: &str,
         forged_pubkey: Vec<u8>,
     ) -> Result<(), StorageError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| StorageError::Lock(e.to_string()))?;
-        guard
-            .mailbox_pubkeys
-            .insert(box_id.to_string(), forged_pubkey);
+        let mut guard = self.lock()?;
+        match guard.mailboxes.get_mut(box_id) {
+            Some(mailbox) => mailbox.pubkey = forged_pubkey,
+            None => {
+                guard.mailboxes.insert(
+                    box_id.to_string(),
+                    MemoryMailbox {
+                        pubkey: forged_pubkey,
+                        owner_token_hash: None,
+                        items: Vec::new(),
+                    },
+                );
+            }
+        }
         Ok(())
     }
 }
 
 impl BlindStorage for InMemoryBlindStorage {
-    fn put_share<'a>(
-        &'a self,
-        share_id: &'a str,
+    fn put_share(
+        &self,
+        share_id: &str,
         blob: StoredShareBlob,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            guard.shares.insert(share_id.to_string(), blob);
-            Ok(())
-        })
-    }
-
-    fn get_share<'a>(
-        &'a self,
-        share_id: &'a str,
         now_unix: i64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            if let Some(entry) = guard.shares.get(share_id) {
-                if entry.expires_at_unix > now_unix {
-                    return Ok(Some(entry.ciphertext.clone()));
-                }
-                guard.shares.remove(share_id);
-            }
-            Ok(None)
-        })
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(share_id)?;
+        let mut guard = self.lock()?;
+        guard.ensure_capacity(len_u64(&blob.ciphertext), self.max_total_bytes, now_unix)?;
+        if guard.shares.contains_key(share_id) {
+            return Err(StorageError::IdCollision(share_id.to_string()));
+        }
+        guard.shares.insert(share_id.to_string(), blob);
+        Ok(())
     }
 
-    fn register_mailbox<'a>(
-        &'a self,
-        box_id: &'a str,
+    fn get_share(&self, share_id: &str, now_unix: i64) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut guard = self.lock()?;
+        if let Some(entry) = guard.shares.get(share_id) {
+            if entry.expires_at_unix > now_unix {
+                return Ok(Some(entry.ciphertext.clone()));
+            }
+            guard.shares.remove(share_id);
+        }
+        Ok(None)
+    }
+
+    fn get_share_meta(
+        &self,
+        share_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<ShareMeta>, StorageError> {
+        let guard = self.lock()?;
+        Ok(guard
+            .shares
+            .get(share_id)
+            .filter(|blob| blob.expires_at_unix > now_unix)
+            .map(|blob| ShareMeta {
+                size_bytes: len_u64(&blob.ciphertext),
+                expires_at_unix: blob.expires_at_unix,
+                revocable: blob.delete_hash.is_some(),
+                public_hint_title: blob.public_hint_title.clone(),
+            }))
+    }
+
+    fn delete_share(
+        &self,
+        share_id: &str,
+        delete_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError> {
+        let mut guard = self.lock()?;
+        let Some(blob) = guard.shares.get(share_id) else {
+            return Ok(DeleteOutcome::NotFound);
+        };
+        let authorized = blob
+            .delete_hash
+            .as_ref()
+            .is_some_and(|expected| secret_matches(delete_secret, expected));
+        if !authorized {
+            return Ok(DeleteOutcome::Forbidden);
+        }
+        guard.shares.remove(share_id);
+        Ok(DeleteOutcome::Deleted)
+    }
+
+    fn register_mailbox(
+        &self,
+        box_id: &str,
         xwing_pubkey: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            if let Some(existing) = guard.mailbox_pubkeys.get(box_id) {
-                if existing != &xwing_pubkey {
-                    return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
-                }
-                return Ok(());
+        owner_token_hash: Option<SecretHash>,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(box_id)?;
+        let mut guard = self.lock()?;
+        if let Some(existing) = guard.mailboxes.get(box_id) {
+            if existing.pubkey != xwing_pubkey {
+                return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
             }
-            guard
-                .mailbox_pubkeys
-                .insert(box_id.to_string(), xwing_pubkey);
-            guard.mailbox_items.entry(box_id.to_string()).or_default();
-            Ok(())
-        })
+            return Ok(());
+        }
+        guard.ensure_capacity(len_u64(&xwing_pubkey), self.max_total_bytes, now_unix)?;
+        guard.mailboxes.insert(
+            box_id.to_string(),
+            MemoryMailbox {
+                pubkey: xwing_pubkey,
+                owner_token_hash,
+                items: Vec::new(),
+            },
+        );
+        Ok(())
     }
 
-    fn get_mailbox_pubkey<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            Ok(guard.mailbox_pubkeys.get(box_id).cloned())
-        })
+    fn get_mailbox_pubkey(&self, box_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        let guard = self.lock()?;
+        Ok(guard.mailboxes.get(box_id).map(|m| m.pubkey.clone()))
     }
 
-    fn append_mailbox_item<'a>(
-        &'a self,
-        box_id: &'a str,
+    fn append_mailbox_item(
+        &self,
+        box_id: &str,
         item: StoredMailboxItem,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            if !guard.mailbox_pubkeys.contains_key(box_id) {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(&item.item_id)?;
+        let mut guard = self.lock()?;
+        if !guard.mailboxes.contains_key(box_id) {
+            return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        }
+        guard.ensure_capacity(
+            len_u64(&item.sealed_envelope),
+            self.max_total_bytes,
+            now_unix,
+        )?;
+        match guard.mailboxes.get_mut(box_id) {
+            Some(mailbox) => {
+                mailbox.items.push(item);
+                Ok(())
             }
-            guard
-                .mailbox_items
-                .entry(box_id.to_string())
-                .or_default()
-                .push(item);
-            Ok(())
-        })
+            None => Err(StorageError::MailboxNotFound(box_id.to_string())),
+        }
     }
 
-    fn list_mailbox_items<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredMailboxItem>, StorageError>> {
-        Box::pin(async move {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|e| StorageError::Lock(e.to_string()))?;
-            if !guard.mailbox_pubkeys.contains_key(box_id) {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
+    fn list_mailbox_items(
+        &self,
+        box_id: &str,
+        now_unix: i64,
+    ) -> Result<Vec<StoredMailboxItem>, StorageError> {
+        let guard = self.lock()?;
+        let Some(mailbox) = guard.mailboxes.get(box_id) else {
+            return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        };
+        Ok(mailbox
+            .items
+            .iter()
+            .filter(|item| item.expires_at_unix > now_unix)
+            .cloned()
+            .collect())
+    }
+
+    fn delete_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        owner_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError> {
+        let mut guard = self.lock()?;
+        let Some(mailbox) = guard.mailboxes.get_mut(box_id) else {
+            return Ok(DeleteOutcome::NotFound);
+        };
+        let authorized = mailbox
+            .owner_token_hash
+            .as_ref()
+            .is_some_and(|expected| secret_matches(owner_secret, expected));
+        if !authorized {
+            return Ok(DeleteOutcome::Forbidden);
+        }
+        let before = mailbox.items.len();
+        mailbox.items.retain(|item| item.item_id != item_id);
+        if mailbox.items.len() == before {
+            Ok(DeleteOutcome::NotFound)
+        } else {
+            Ok(DeleteOutcome::Deleted)
+        }
+    }
+
+    fn register_print_order(&self, order: PrintOrderRecord) -> Result<(), StorageError> {
+        ensure_safe_id(&order.order_id)?;
+        let mut guard = self.lock()?;
+        guard.print_orders.insert(
+            order.order_id.clone(),
+            MemoryPrintOrder {
+                record: order,
+                files: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn get_print_order(
+        &self,
+        order_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<PrintOrderRecord>, StorageError> {
+        let guard = self.lock()?;
+        Ok(guard
+            .print_orders
+            .get(order_id)
+            .filter(|o| o.record.expires_at_unix > now_unix)
+            .map(|o| o.record.clone()))
+    }
+
+    fn put_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        bytes: Vec<u8>,
+        now_unix: i64,
+    ) -> Result<bool, StorageError> {
+        let mut guard = self.lock()?;
+        let previous_bytes = match guard.print_orders.get(order_id) {
+            Some(order) if order.record.expires_at_unix > now_unix => {
+                order.files.get(&kind).map_or(0, |f| len_u64(f))
             }
-            Ok(guard.mailbox_items.get(box_id).cloned().unwrap_or_default())
-        })
+            _ => return Ok(false),
+        };
+        guard.ensure_capacity(
+            len_u64(&bytes).saturating_sub(previous_bytes),
+            self.max_total_bytes,
+            now_unix,
+        )?;
+        match guard.print_orders.get_mut(order_id) {
+            Some(order) => {
+                order.files.insert(kind, bytes);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn get_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let guard = self.lock()?;
+        Ok(guard
+            .print_orders
+            .get(order_id)
+            .filter(|o| o.record.expires_at_unix > now_unix)
+            .and_then(|o| o.files.get(&kind).cloned()))
+    }
+
+    fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
+        let mut guard = self.lock()?;
+        Ok(guard.purge_expired(now_unix))
+    }
+
+    fn used_bytes(&self) -> Result<u64, StorageError> {
+        Ok(self.lock()?.used_bytes())
     }
 }
 
 // ============================================================================
-// 2. BACKEND EN SISTEMA DE ARCHIVOS LOCAL (SELF-HOSTED / DOCKER)
+// 2. BACKEND EN DISCO LOCAL DEL SERVIDOR (`DATA_DIR` + `index.sqlite`)
 // ============================================================================
 
+const INDEX_SCHEMA_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+
+CREATE TABLE IF NOT EXISTS shares (
+    id          TEXT PRIMARY KEY,
+    size_bytes  INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    delete_hash BLOB,
+    og_title    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shares_expires_at ON shares (expires_at);
+
+CREATE TABLE IF NOT EXISTS mailboxes (
+    box_id           TEXT PRIMARY KEY,
+    pubkey_bytes     INTEGER NOT NULL,
+    created_at       INTEGER NOT NULL,
+    owner_token_hash BLOB
+);
+
+CREATE TABLE IF NOT EXISTS mailbox_items (
+    box_id      TEXT NOT NULL,
+    item_id     TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    PRIMARY KEY (box_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_items_expires_at ON mailbox_items (expires_at);
+
+CREATE TABLE IF NOT EXISTS print_orders (
+    order_id        TEXT PRIMARY KEY,
+    interior_sha256 TEXT NOT NULL,
+    cover_sha256    TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_print_orders_expires_at ON print_orders (expires_at);
+
+CREATE TABLE IF NOT EXISTS print_files (
+    order_id    TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    PRIMARY KEY (order_id, kind)
+);
+";
+
+/// Almacén autoalojado en el disco local del servidor (`SHARING_SPEC.md` §4):
+///
+/// ```text
+/// DATA_DIR/
+/// ├── index.sqlite              # solo metadatos opacos: id, tamaño, expires_at, delete_hash, og_title
+/// ├── shares/ab/ab83f9….bin     # blobs de enlaces, repartidos por los 2 primeros caracteres del id
+/// ├── mailboxes/{box_id}/
+/// │   ├── pubkey.bin            # clave pública X-Wing (1.216 bytes)
+/// │   └── items/{item_id}.bin   # sobres cifrados pendientes de recoger
+/// └── print/{order_id}/         # interior.pdf y cover.pdf temporales (72 h)
+/// ```
+///
+/// Cada fichero se escribe en un temporal del mismo directorio, se sincroniza a disco y se renombra,
+/// de modo que un lector nunca ve un fichero a medias. El `Mutex` del índice serializa las escrituras,
+/// así que la comprobación de cuota y la inserción no compiten entre sí.
 pub struct FilesystemBlindStorage {
     root: PathBuf,
+    index: Mutex<Connection>,
+    max_total_bytes: u64,
 }
 
 impl FilesystemBlindStorage {
+    /// Abre (o crea) el almacén en `root` con la cuota por defecto de 20 GiB.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::with_max_total_bytes(root, DEFAULT_MAX_STORAGE_BYTES)
+    }
+
+    /// Abre (o crea) el almacén en `root` con una cuota total explícita en bytes.
+    pub fn with_max_total_bytes(
+        root: impl AsRef<Path>,
+        max_total_bytes: u64,
+    ) -> Result<Self, StorageError> {
         let base = root.as_ref().to_path_buf();
         fs::create_dir_all(base.join("shares"))?;
         fs::create_dir_all(base.join("mailboxes"))?;
-        Ok(Self { root: base })
+        fs::create_dir_all(base.join("print"))?;
+
+        let conn = Connection::open(base.join("index.sqlite"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(INDEX_SCHEMA_SQL)?;
+
+        Ok(Self {
+            root: base,
+            index: Mutex::new(conn),
+            max_total_bytes,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn max_total_bytes(&self) -> u64 {
+        self.max_total_bytes
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.root.join("index.sqlite")
+    }
+
+    /// Ruta en disco del blob de un enlace: `shares/<2 primeros caracteres>/<id>.bin`.
+    pub fn share_blob_path(&self, share_id: &str) -> PathBuf {
+        let shard = share_id.get(..2).unwrap_or(share_id);
+        self.root
+            .join("shares")
+            .join(shard)
+            .join(format!("{share_id}.bin"))
+    }
+
+    fn mailbox_dir(&self, box_id: &str) -> PathBuf {
+        self.root.join("mailboxes").join(box_id)
+    }
+
+    fn mailbox_pubkey_path(&self, box_id: &str) -> PathBuf {
+        self.mailbox_dir(box_id).join("pubkey.bin")
+    }
+
+    fn mailbox_item_path(&self, box_id: &str, item_id: &str) -> PathBuf {
+        self.mailbox_dir(box_id)
+            .join("items")
+            .join(format!("{item_id}.bin"))
+    }
+
+    fn print_order_dir(&self, order_id: &str) -> PathBuf {
+        self.root.join("print").join(order_id)
+    }
+
+    fn print_file_path(&self, order_id: &str, kind: PrintFileKind) -> PathBuf {
+        self.print_order_dir(order_id).join(kind.file_name())
+    }
+
+    fn lock_index(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.index
+            .lock()
+            .map_err(|e| StorageError::Lock(e.to_string()))
+    }
+
+    fn used_bytes_locked(conn: &Connection) -> Result<u64, StorageError> {
+        let total: i64 = conn.query_row(
+            "SELECT
+                (SELECT COALESCE(SUM(size_bytes), 0) FROM shares)
+              + (SELECT COALESCE(SUM(size_bytes), 0) FROM mailbox_items)
+              + (SELECT COALESCE(SUM(size_bytes), 0) FROM print_files)
+              + (SELECT COALESCE(SUM(pubkey_bytes), 0) FROM mailboxes)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(to_u64(total))
+    }
+
+    /// Comprueba que caben `incoming_bytes`. Si no caben, purga lo caducado y vuelve a comprobar.
+    fn ensure_capacity(
+        &self,
+        conn: &Connection,
+        incoming_bytes: u64,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        let used_bytes = Self::used_bytes_locked(conn)?;
+        if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
+            return Ok(());
+        }
+        self.purge_expired_locked(conn, now_unix)?;
+        let used_bytes = Self::used_bytes_locked(conn)?;
+        if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
+            Ok(())
+        } else {
+            Err(StorageError::QuotaExceeded {
+                requested_bytes: incoming_bytes,
+                used_bytes,
+                max_bytes: self.max_total_bytes,
+            })
+        }
+    }
+
+    fn mailbox_exists(conn: &Connection, box_id: &str) -> Result<bool, StorageError> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM mailboxes WHERE box_id = ?1",
+                [box_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn purge_expired_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+    ) -> Result<PurgeReport, StorageError> {
+        let mut report = PurgeReport::default();
+
+        let expired_shares: Vec<(String, i64)> = {
+            let mut stmt =
+                conn.prepare("SELECT id, size_bytes FROM shares WHERE expires_at <= ?1")?;
+            let rows = stmt.query_map([now_unix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (share_id, size_bytes) in expired_shares {
+            if remove_file_if_exists(&self.share_blob_path(&share_id)).is_ok() {
+                conn.execute("DELETE FROM shares WHERE id = ?1", [&share_id])?;
+                report.shares_removed += 1;
+                report.bytes_freed += to_u64(size_bytes);
+            } else {
+                report.failed_removals += 1;
+            }
+        }
+
+        let expired_items: Vec<(String, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT box_id, item_id, size_bytes FROM mailbox_items WHERE expires_at <= ?1",
+            )?;
+            let rows = stmt.query_map([now_unix], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (box_id, item_id, size_bytes) in expired_items {
+            if remove_file_if_exists(&self.mailbox_item_path(&box_id, &item_id)).is_ok() {
+                conn.execute(
+                    "DELETE FROM mailbox_items WHERE box_id = ?1 AND item_id = ?2",
+                    params![box_id, item_id],
+                )?;
+                report.mailbox_items_removed += 1;
+                report.bytes_freed += to_u64(size_bytes);
+            } else {
+                report.failed_removals += 1;
+            }
+        }
+
+        let expired_orders: Vec<String> = {
+            let mut stmt =
+                conn.prepare("SELECT order_id FROM print_orders WHERE expires_at <= ?1")?;
+            let rows = stmt.query_map([now_unix], |row| row.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for order_id in expired_orders {
+            if remove_dir_if_exists(&self.print_order_dir(&order_id)).is_ok() {
+                let freed: i64 = conn.query_row(
+                    "SELECT COALESCE(SUM(size_bytes), 0) FROM print_files WHERE order_id = ?1",
+                    [&order_id],
+                    |row| row.get(0),
+                )?;
+                conn.execute("DELETE FROM print_files WHERE order_id = ?1", [&order_id])?;
+                conn.execute("DELETE FROM print_orders WHERE order_id = ?1", [&order_id])?;
+                report.print_orders_removed += 1;
+                report.bytes_freed += to_u64(freed);
+            } else {
+                report.failed_removals += 1;
+            }
+        }
+
+        for top_level in ["shares", "mailboxes", "print"] {
+            sweep_stale_temp_files(
+                &self.root.join(top_level),
+                3,
+                now_unix,
+                &mut report.stale_temp_files_removed,
+            );
+        }
+
+        Ok(report)
     }
 }
 
 impl BlindStorage for FilesystemBlindStorage {
-    fn put_share<'a>(
-        &'a self,
-        share_id: &'a str,
+    fn put_share(
+        &self,
+        share_id: &str,
         blob: StoredShareBlob,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let path = self.root.join("shares").join(format!("{share_id}.json"));
-            let data = serde_json::to_vec(&blob)?;
-            tokio::fs::write(path, data).await?;
-            Ok(())
-        })
-    }
-
-    fn get_share<'a>(
-        &'a self,
-        share_id: &'a str,
         now_unix: i64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let path = self.root.join("shares").join(format!("{share_id}.json"));
-            if !path.exists() {
-                return Ok(None);
-            }
-            let raw = tokio::fs::read(&path).await?;
-            let blob: StoredShareBlob = serde_json::from_slice(&raw)?;
-            if blob.expires_at_unix <= now_unix {
-                let _ = tokio::fs::remove_file(&path).await;
-                return Ok(None);
-            }
-            Ok(Some(blob.ciphertext))
-        })
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(share_id)?;
+        let size_bytes = len_u64(&blob.ciphertext);
+        let conn = self.lock_index()?;
+        self.ensure_capacity(&conn, size_bytes, now_unix)?;
+
+        let already_exists = conn
+            .query_row("SELECT 1 FROM shares WHERE id = ?1", [share_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if already_exists {
+            return Err(StorageError::IdCollision(share_id.to_string()));
+        }
+
+        let path = self.share_blob_path(share_id);
+        write_atomic(&path, &blob.ciphertext)?;
+
+        let inserted = conn.execute(
+            "INSERT INTO shares (id, size_bytes, created_at, expires_at, delete_hash, og_title)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                share_id,
+                to_i64(size_bytes),
+                now_unix,
+                blob.expires_at_unix,
+                blob.delete_hash.as_ref().map(|h| h.as_slice()),
+                blob.public_hint_title,
+            ],
+        );
+        if let Err(err) = inserted {
+            let _ = fs::remove_file(&path);
+            return Err(err.into());
+        }
+        Ok(())
     }
 
-    fn register_mailbox<'a>(
-        &'a self,
-        box_id: &'a str,
-        xwing_pubkey: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let box_dir = self.root.join("mailboxes").join(box_id);
-            let pk_path = box_dir.join("pubkey.xwing");
-            if pk_path.exists() {
-                let existing = tokio::fs::read(&pk_path).await?;
-                if existing != xwing_pubkey {
-                    return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
-                }
-                return Ok(());
+    fn get_share(&self, share_id: &str, now_unix: i64) -> Result<Option<Vec<u8>>, StorageError> {
+        if !is_safe_identifier(share_id) {
+            return Ok(None);
+        }
+        let conn = self.lock_index()?;
+        let expires_at: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM shares WHERE id = ?1",
+                [share_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(expires_at) = expires_at else {
+            return Ok(None);
+        };
+
+        let path = self.share_blob_path(share_id);
+        if expires_at <= now_unix {
+            if remove_file_if_exists(&path).is_ok() {
+                conn.execute("DELETE FROM shares WHERE id = ?1", [share_id])?;
             }
-            tokio::fs::create_dir_all(box_dir.join("items")).await?;
-            tokio::fs::write(pk_path, xwing_pubkey).await?;
-            Ok(())
-        })
-    }
+            return Ok(None);
+        }
 
-    fn get_mailbox_pubkey<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let pk_path = self
-                .root
-                .join("mailboxes")
-                .join(box_id)
-                .join("pubkey.xwing");
-            if !pk_path.exists() {
-                return Ok(None);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // La fila apunta a un fichero que ya no existe: se retira del índice para que la
+                // cuota no cuente bytes que no están en disco.
+                conn.execute("DELETE FROM shares WHERE id = ?1", [share_id])?;
+                Ok(None)
             }
-            Ok(Some(tokio::fs::read(pk_path).await?))
-        })
+            Err(err) => Err(err.into()),
+        }
     }
 
-    fn append_mailbox_item<'a>(
-        &'a self,
-        box_id: &'a str,
-        item: StoredMailboxItem,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let box_dir = self.root.join("mailboxes").join(box_id);
-            if !box_dir.join("pubkey.xwing").exists() {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
-            }
-            let item_path = box_dir.join("items").join(format!("{}.json", item.item_id));
-            let bytes = serde_json::to_vec(&item)?;
-            tokio::fs::write(item_path, bytes).await?;
-            Ok(())
-        })
-    }
-
-    fn list_mailbox_items<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredMailboxItem>, StorageError>> {
-        Box::pin(async move {
-            let box_dir = self.root.join("mailboxes").join(box_id);
-            if !box_dir.join("pubkey.xwing").exists() {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
-            }
-            let items_dir = box_dir.join("items");
-            let mut entries = tokio::fs::read_dir(items_dir).await?;
-            let mut out: Vec<StoredMailboxItem> = Vec::new();
-            while let Some(entry) = entries.next_entry().await? {
-                if entry.path().extension().and_then(|s| s.to_str()) == Some("json") {
-                    let raw = tokio::fs::read(entry.path()).await?;
-                    out.push(serde_json::from_slice(&raw)?);
-                }
-            }
-            out.sort_by(|a, b| a.created_at_unix.cmp(&b.created_at_unix));
-            Ok(out)
-        })
-    }
-}
-
-// ============================================================================
-// 3. BACKEND S3 / CLOUDFLARE R2 COMPATIBLE (SIGV4 EN RUST PURO)
-// ============================================================================
-
-pub struct S3R2BlindStorage {
-    client: S3CompatibleBackupClient,
-}
-
-impl S3R2BlindStorage {
-    pub fn new(config: S3CompatibleConfig) -> Result<Self, StorageError> {
-        let client = S3CompatibleBackupClient::new(config)
-            .map_err(|e| StorageError::Remote(e.to_string()))?;
-        Ok(Self { client })
-    }
-}
-
-impl BlindStorage for S3R2BlindStorage {
-    fn put_share<'a>(
-        &'a self,
-        share_id: &'a str,
-        blob: StoredShareBlob,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let payload = serde_json::to_vec(&blob)?;
-            let amz_date = format_amz_timestamp(current_unix_seconds());
-            self.client
-                .put_object(&format!("shares/{share_id}.json"), payload, &amz_date)
-                .await
-                .map_err(|e| StorageError::Remote(e.to_string()))
-        })
-    }
-
-    fn get_share<'a>(
-        &'a self,
-        share_id: &'a str,
+    fn get_share_meta(
+        &self,
+        share_id: &str,
         now_unix: i64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let amz_date = format_amz_timestamp(now_unix);
-            match self
-                .client
-                .get_object(&format!("shares/{share_id}.json"), &amz_date)
-                .await
-            {
-                Ok(raw) => {
-                    let blob: StoredShareBlob = serde_json::from_slice(&raw)?;
-                    if blob.expires_at_unix <= now_unix {
-                        return Ok(None);
-                    }
-                    Ok(Some(blob.ciphertext))
-                }
-                Err(_) => Ok(None),
-            }
-        })
+    ) -> Result<Option<ShareMeta>, StorageError> {
+        if !is_safe_identifier(share_id) {
+            return Ok(None);
+        }
+        let conn = self.lock_index()?;
+        let meta = conn
+            .query_row(
+                "SELECT size_bytes, expires_at, delete_hash IS NOT NULL, og_title
+                 FROM shares WHERE id = ?1 AND expires_at > ?2",
+                params![share_id, now_unix],
+                |row| {
+                    Ok(ShareMeta {
+                        size_bytes: to_u64(row.get::<_, i64>(0)?),
+                        expires_at_unix: row.get(1)?,
+                        revocable: row.get(2)?,
+                        public_hint_title: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(meta)
     }
 
-    fn register_mailbox<'a>(
-        &'a self,
-        box_id: &'a str,
+    fn delete_share(
+        &self,
+        share_id: &str,
+        delete_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError> {
+        if !is_safe_identifier(share_id) {
+            return Ok(DeleteOutcome::NotFound);
+        }
+        let conn = self.lock_index()?;
+        let stored_hash: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT delete_hash FROM shares WHERE id = ?1",
+                [share_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored_hash) = stored_hash else {
+            return Ok(DeleteOutcome::NotFound);
+        };
+        let authorized = stored_hash
+            .as_deref()
+            .and_then(|raw| SecretHash::try_from(raw).ok())
+            .is_some_and(|expected| secret_matches(delete_secret, &expected));
+        if !authorized {
+            return Ok(DeleteOutcome::Forbidden);
+        }
+
+        remove_file_if_exists(&self.share_blob_path(share_id))?;
+        conn.execute("DELETE FROM shares WHERE id = ?1", [share_id])?;
+        Ok(DeleteOutcome::Deleted)
+    }
+
+    fn register_mailbox(
+        &self,
+        box_id: &str,
         xwing_pubkey: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            let amz_date = format_amz_timestamp(current_unix_seconds());
-            let key = format!("mailboxes/{box_id}/pubkey.xwing");
-            if let Ok(existing) = self.client.get_object(&key, &amz_date).await {
-                if existing != xwing_pubkey {
-                    return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
-                }
-                return Ok(());
+        owner_token_hash: Option<SecretHash>,
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(box_id)?;
+        let conn = self.lock_index()?;
+        let pubkey_path = self.mailbox_pubkey_path(box_id);
+
+        if Self::mailbox_exists(&conn, box_id)? {
+            let existing = fs::read(&pubkey_path)?;
+            if existing != xwing_pubkey {
+                return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
             }
-            self.client
-                .put_object(&key, xwing_pubkey, &amz_date)
-                .await
-                .map_err(|e| StorageError::Remote(e.to_string()))
-        })
+            return Ok(());
+        }
+
+        self.ensure_capacity(&conn, len_u64(&xwing_pubkey), now_unix)?;
+        fs::create_dir_all(self.mailbox_dir(box_id).join("items"))?;
+        write_atomic(&pubkey_path, &xwing_pubkey)?;
+        conn.execute(
+            "INSERT INTO mailboxes (box_id, pubkey_bytes, created_at, owner_token_hash)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                box_id,
+                to_i64(len_u64(&xwing_pubkey)),
+                now_unix,
+                owner_token_hash.as_ref().map(|h| h.as_slice()),
+            ],
+        )?;
+        Ok(())
     }
 
-    fn get_mailbox_pubkey<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async move {
-            let amz_date = format_amz_timestamp(current_unix_seconds());
-            match self
-                .client
-                .get_object(&format!("mailboxes/{box_id}/pubkey.xwing"), &amz_date)
-                .await
-            {
-                Ok(pk) => Ok(Some(pk)),
-                Err(_) => Ok(None),
-            }
-        })
+    fn get_mailbox_pubkey(&self, box_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        if !is_safe_identifier(box_id) {
+            return Ok(None);
+        }
+        let conn = self.lock_index()?;
+        if !Self::mailbox_exists(&conn, box_id)? {
+            return Ok(None);
+        }
+        match fs::read(self.mailbox_pubkey_path(box_id)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
-    fn append_mailbox_item<'a>(
-        &'a self,
-        box_id: &'a str,
+    fn append_mailbox_item(
+        &self,
+        box_id: &str,
         item: StoredMailboxItem,
-    ) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            if self.get_mailbox_pubkey(box_id).await?.is_none() {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
-            }
-            let amz_date = format_amz_timestamp(current_unix_seconds());
-            let index_key = format!("mailboxes/{box_id}/items.json");
-            let mut list: Vec<StoredMailboxItem> =
-                match self.client.get_object(&index_key, &amz_date).await {
-                    Ok(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
-            list.push(item);
-            let encoded = serde_json::to_vec(&list)?;
-            self.client
-                .put_object(&index_key, encoded, &amz_date)
-                .await
-                .map_err(|e| StorageError::Remote(e.to_string()))
-        })
+        now_unix: i64,
+    ) -> Result<(), StorageError> {
+        ensure_safe_id(box_id)?;
+        ensure_safe_id(&item.item_id)?;
+        let size_bytes = len_u64(&item.sealed_envelope);
+        let conn = self.lock_index()?;
+        if !Self::mailbox_exists(&conn, box_id)? {
+            return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        }
+        self.ensure_capacity(&conn, size_bytes, now_unix)?;
+
+        let path = self.mailbox_item_path(box_id, &item.item_id);
+        write_atomic(&path, &item.sealed_envelope)?;
+        let inserted = conn.execute(
+            "INSERT INTO mailbox_items (box_id, item_id, size_bytes, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                box_id,
+                item.item_id,
+                to_i64(size_bytes),
+                item.created_at_unix,
+                item.expires_at_unix,
+            ],
+        );
+        if let Err(err) = inserted {
+            let _ = fs::remove_file(&path);
+            return Err(err.into());
+        }
+        Ok(())
     }
 
-    fn list_mailbox_items<'a>(
-        &'a self,
-        box_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<StoredMailboxItem>, StorageError>> {
-        Box::pin(async move {
-            if self.get_mailbox_pubkey(box_id).await?.is_none() {
-                return Err(StorageError::MailboxNotFound(box_id.to_string()));
+    fn list_mailbox_items(
+        &self,
+        box_id: &str,
+        now_unix: i64,
+    ) -> Result<Vec<StoredMailboxItem>, StorageError> {
+        if !is_safe_identifier(box_id) {
+            return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        }
+        let conn = self.lock_index()?;
+        if !Self::mailbox_exists(&conn, box_id)? {
+            return Err(StorageError::MailboxNotFound(box_id.to_string()));
+        }
+
+        let rows: Vec<(String, i64, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT item_id, created_at, expires_at FROM mailbox_items
+                 WHERE box_id = ?1 AND expires_at > ?2
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![box_id, now_unix], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            mapped.collect::<Result<_, _>>()?
+        };
+
+        let mut items = Vec::with_capacity(rows.len());
+        for (item_id, created_at_unix, expires_at_unix) in rows {
+            match fs::read(self.mailbox_item_path(box_id, &item_id)) {
+                Ok(sealed_envelope) => items.push(StoredMailboxItem {
+                    item_id,
+                    sealed_envelope,
+                    created_at_unix,
+                    expires_at_unix,
+                }),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-            let amz_date = format_amz_timestamp(current_unix_seconds());
-            let index_key = format!("mailboxes/{box_id}/items.json");
-            match self.client.get_object(&index_key, &amz_date).await {
-                Ok(raw) => Ok(serde_json::from_slice(&raw)?),
-                Err(_) => Ok(Vec::new()),
+        }
+        Ok(items)
+    }
+
+    fn delete_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        owner_secret: &[u8],
+    ) -> Result<DeleteOutcome, StorageError> {
+        if !is_safe_identifier(box_id) || !is_safe_identifier(item_id) {
+            return Ok(DeleteOutcome::NotFound);
+        }
+        let conn = self.lock_index()?;
+        let owner_hash: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT owner_token_hash FROM mailboxes WHERE box_id = ?1",
+                [box_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner_hash) = owner_hash else {
+            return Ok(DeleteOutcome::NotFound);
+        };
+        let authorized = owner_hash
+            .as_deref()
+            .and_then(|raw| SecretHash::try_from(raw).ok())
+            .is_some_and(|expected| secret_matches(owner_secret, &expected));
+        if !authorized {
+            return Ok(DeleteOutcome::Forbidden);
+        }
+
+        let item_exists = conn
+            .query_row(
+                "SELECT 1 FROM mailbox_items WHERE box_id = ?1 AND item_id = ?2",
+                params![box_id, item_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !item_exists {
+            return Ok(DeleteOutcome::NotFound);
+        }
+
+        remove_file_if_exists(&self.mailbox_item_path(box_id, item_id))?;
+        conn.execute(
+            "DELETE FROM mailbox_items WHERE box_id = ?1 AND item_id = ?2",
+            params![box_id, item_id],
+        )?;
+        Ok(DeleteOutcome::Deleted)
+    }
+
+    fn register_print_order(&self, order: PrintOrderRecord) -> Result<(), StorageError> {
+        ensure_safe_id(&order.order_id)?;
+        let conn = self.lock_index()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO print_orders
+                 (order_id, interior_sha256, cover_sha256, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                order.order_id,
+                order.interior_sha256_hex,
+                order.cover_sha256_hex,
+                current_unix_seconds(),
+                order.expires_at_unix,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn get_print_order(
+        &self,
+        order_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<PrintOrderRecord>, StorageError> {
+        if !is_safe_identifier(order_id) {
+            return Ok(None);
+        }
+        let conn = self.lock_index()?;
+        let record = conn
+            .query_row(
+                "SELECT order_id, interior_sha256, cover_sha256, expires_at
+                 FROM print_orders WHERE order_id = ?1 AND expires_at > ?2",
+                params![order_id, now_unix],
+                |row| {
+                    Ok(PrintOrderRecord {
+                        order_id: row.get(0)?,
+                        interior_sha256_hex: row.get(1)?,
+                        cover_sha256_hex: row.get(2)?,
+                        expires_at_unix: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(record)
+    }
+
+    fn put_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        bytes: Vec<u8>,
+        now_unix: i64,
+    ) -> Result<bool, StorageError> {
+        if !is_safe_identifier(order_id) {
+            return Ok(false);
+        }
+        let conn = self.lock_index()?;
+        let order_is_live = conn
+            .query_row(
+                "SELECT 1 FROM print_orders WHERE order_id = ?1 AND expires_at > ?2",
+                params![order_id, now_unix],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !order_is_live {
+            return Ok(false);
+        }
+
+        let previous_bytes: i64 = conn
+            .query_row(
+                "SELECT size_bytes FROM print_files WHERE order_id = ?1 AND kind = ?2",
+                params![order_id, kind.index_key()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let size_bytes = len_u64(&bytes);
+        self.ensure_capacity(
+            &conn,
+            size_bytes.saturating_sub(to_u64(previous_bytes)),
+            now_unix,
+        )?;
+
+        write_atomic(&self.print_file_path(order_id, kind), &bytes)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO print_files (order_id, kind, size_bytes) VALUES (?1, ?2, ?3)",
+            params![order_id, kind.index_key(), to_i64(size_bytes)],
+        )?;
+        Ok(true)
+    }
+
+    fn get_print_file(
+        &self,
+        order_id: &str,
+        kind: PrintFileKind,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if !is_safe_identifier(order_id) {
+            return Ok(None);
+        }
+        let conn = self.lock_index()?;
+        let is_available = conn
+            .query_row(
+                "SELECT 1 FROM print_files f
+                 JOIN print_orders o ON o.order_id = f.order_id
+                 WHERE f.order_id = ?1 AND f.kind = ?2 AND o.expires_at > ?3",
+                params![order_id, kind.index_key(), now_unix],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !is_available {
+            return Ok(None);
+        }
+        match fs::read(self.print_file_path(order_id, kind)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
+        let conn = self.lock_index()?;
+        self.purge_expired_locked(&conn, now_unix)
+    }
+
+    fn used_bytes(&self) -> Result<u64, StorageError> {
+        let conn = self.lock_index()?;
+        Self::used_bytes_locked(&conn)
+    }
+}
+
+/// Escribe `bytes` en `dest` de forma atómica: fichero temporal en el mismo directorio, `sync_all` y `rename`.
+/// Si algo falla, el temporal se borra y `dest` queda como estaba.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    let (Some(parent), Some(file_name)) = (dest.parent(), dest.file_name()) else {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la ruta de destino no tiene directorio padre o nombre de fichero",
+        )));
+    };
+    fs::create_dir_all(parent)?;
+
+    let tmp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        generate_opaque_id()?
+    ));
+
+    let written = (|| -> io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        fs::rename(&tmp_path, dest)
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    // Sincroniza la entrada de directorio para que el `rename` sobreviva a un corte de corriente.
+    // Algunos sistemas de ficheros no permiten sincronizar directorios; en ese caso no es un error.
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Borra los temporales `.nombre.<aleatorio>.tmp` que quedaron de una escritura interrumpida hace más
+/// de una hora. Recorre como mucho `max_depth` niveles de subdirectorios.
+fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mut u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if max_depth > 0 {
+                sweep_stale_temp_files(&path, max_depth - 1, now_unix, removed);
             }
-        })
+            continue;
+        }
+
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with('.') && name.ends_with(".tmp")) {
+            continue;
+        }
+        let modified_unix = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| to_i64(elapsed.as_secs()));
+        let is_stale = modified_unix
+            .is_some_and(|mtime| mtime.saturating_add(STALE_TEMP_FILE_SECONDS) <= now_unix);
+        if is_stale && fs::remove_file(&path).is_ok() {
+            *removed += 1;
+        }
     }
 }
 
@@ -528,30 +1541,4 @@ pub fn current_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
         .unwrap_or(0)
-}
-
-/// Convierte segundos Unix UTC a `YYYYMMDDTHHMMSSZ` en aritmética entera (sin dependencia extra).
-fn format_amz_timestamp(unix_secs: i64) -> String {
-    let secs = unix_secs.max(0);
-    let days = secs / 86_400;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let min = (rem % 3_600) / 60;
-    let sec = rem % 60;
-
-    // Algoritmo civil_from_days de Howard Hinnant
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-
-    format!("{y:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
 }

@@ -1,0 +1,807 @@
+<script lang="ts">
+  import { tick } from 'svelte';
+  import { readFileAsBase64 } from '../browserFiles.js';
+  import { userMessage } from '../userMessage.js';
+  import CategoryIllustration from './CategoryIllustration.svelte';
+  import type {
+    ImportChoice,
+    ImportPreview,
+    ImportPreviewRecipe,
+    ImportResult,
+    ImportSource,
+    RecetarioBackend,
+  } from '../types.js';
+
+  interface Props {
+    backend: RecetarioBackend;
+    open: boolean;
+    /** Enlace ya conocido (por ejemplo, el de la página abierta): se abre directamente. */
+    initialText?: string | null;
+    onClose: () => void;
+    onImported: (result: ImportResult) => void;
+  }
+
+  let { backend, open, initialText = null, onClose, onImported }: Props = $props();
+
+  type Step = 'source' | 'passphrase' | 'review' | 'done';
+
+  // `BarcodeDetector` (lectura de códigos por el sistema) no está en los tipos DOM de TypeScript.
+  interface DetectedCode {
+    rawValue: string;
+  }
+  interface QrDetector {
+    detect(source: HTMLVideoElement): Promise<DetectedCode[]>;
+  }
+  type QrDetectorConstructor = new (options: { formats: string[] }) => QrDetector;
+
+  function qrDetectorConstructor(): QrDetectorConstructor | null {
+    return (globalThis as { BarcodeDetector?: QrDetectorConstructor }).BarcodeDetector ?? null;
+  }
+
+  const canScanCodes =
+    qrDetectorConstructor() !== null &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices?.getUserMedia === 'function';
+
+  let dialogEl: HTMLDialogElement | undefined = $state();
+  let titleEl: HTMLHeadingElement | undefined = $state();
+  let fileInputEl: HTMLInputElement | undefined = $state();
+  let videoEl: HTMLVideoElement | undefined = $state();
+  let pressedOutside = false;
+  let wasOpen = false;
+  let cameraStream: MediaStream | null = null;
+  let scanTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let step = $state<Step>('source');
+  let busy = $state(false);
+  let errorText = $state<string | null>(null);
+  let pastedText = $state('');
+  let pendingFileB64 = $state<string | null>(null);
+  let passphrase = $state('');
+  let scanning = $state(false);
+  let preview = $state<ImportPreview | null>(null);
+  let choices = $state<Record<number, ImportChoice>>({});
+  let kcalByIndex = $state<Record<number, number>>({});
+  let result = $state<ImportResult | null>(null);
+
+  let recipesToWrite = $derived(
+    preview
+      ? preview.recipes.filter((entry) => {
+          const choice = choices[entry.index];
+          return choice !== undefined && choice !== 'skip' && entry.conflict.kind !== 'identical';
+        }).length
+      : 0,
+  );
+
+  $effect(() => {
+    if (open && !wasOpen) {
+      resetModal();
+      const known = initialText?.trim();
+      if (known) {
+        pastedText = known;
+        void analyse({ kind: 'text', text: known });
+      }
+    }
+    if (!open && wasOpen) {
+      stopScanning();
+    }
+    wasOpen = open;
+  });
+
+  $effect(() => {
+    if (!dialogEl) return;
+    if (open && !dialogEl.open) {
+      dialogEl.showModal();
+      // El foco inicial va al título: así se anuncia la ventana y no queda marcado «Cerrar».
+      titleEl?.focus();
+    } else if (!open && dialogEl.open) {
+      dialogEl.close();
+    }
+  });
+
+  function resetModal(): void {
+    stopScanning();
+    step = 'source';
+    busy = false;
+    errorText = null;
+    pastedText = '';
+    pendingFileB64 = null;
+    passphrase = '';
+    preview = null;
+    choices = {};
+    kcalByIndex = {};
+    result = null;
+  }
+
+  function isOutsideRect(e: PointerEvent, el: HTMLDialogElement): boolean {
+    const r = el.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+
+  function defaultChoice(entry: ImportPreviewRecipe): ImportChoice {
+    if (entry.conflict.kind === 'new') return 'save';
+    if (entry.conflict.kind === 'changed') return 'save_as_family_variant';
+    return 'skip';
+  }
+
+  async function analyse(source: ImportSource): Promise<void> {
+    busy = true;
+    errorText = null;
+    try {
+      const outcome = await backend.previewImport(source);
+      if (outcome.status === 'passphrase_required') {
+        step = 'passphrase';
+        return;
+      }
+      if (outcome.status === 'wrong_passphrase') {
+        step = 'passphrase';
+        passphrase = '';
+        errorText = 'La contraseña no es correcta. Inténtalo de nuevo.';
+        return;
+      }
+      preview = outcome.preview;
+      const initial: Record<number, ImportChoice> = {};
+      for (const entry of outcome.preview.recipes) {
+        initial[entry.index] = defaultChoice(entry);
+      }
+      choices = initial;
+      step = 'review';
+      void loadCalories(outcome.preview);
+    } catch (err) {
+      step = pendingFileB64 && step === 'passphrase' ? 'passphrase' : 'source';
+      errorText = userMessage(
+        err,
+        'No se pudo abrir. Comprueba que el enlace o el archivo estén completos e inténtalo de nuevo.',
+      );
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** Calorías por ración de cada receta recibida, para la vista previa. Si falla, no se muestran. */
+  async function loadCalories(current: ImportPreview): Promise<void> {
+    for (const entry of current.recipes) {
+      try {
+        const nutrition = await backend.analyzeNutrition(entry.card.doc);
+        // `preview` es un proxy de estado: se compara por identificador, no por referencia.
+        if (preview?.import_token !== current.import_token) return;
+        kcalByIndex = { ...kcalByIndex, [entry.index]: Math.round(nutrition.kcal) };
+      } catch {
+        // La receta se muestra sin el dato de calorías.
+      }
+    }
+  }
+
+  function submitPastedText(event: SubmitEvent): void {
+    event.preventDefault();
+    const text = pastedText.trim();
+    if (text.length === 0) return;
+    pendingFileB64 = null;
+    void analyse({ kind: 'text', text });
+  }
+
+  async function handleFilePick(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    try {
+      pendingFileB64 = await readFileAsBase64(file);
+    } catch {
+      errorText = 'No se pudo leer el archivo.';
+      return;
+    }
+    passphrase = '';
+    await analyse({ kind: 'cocina_file', bytes_b64: pendingFileB64, passphrase: null });
+  }
+
+  function submitPassphrase(event: SubmitEvent): void {
+    event.preventDefault();
+    if (!pendingFileB64 || passphrase.length === 0) return;
+    void analyse({ kind: 'cocina_file', bytes_b64: pendingFileB64, passphrase });
+  }
+
+  async function startScanning(): Promise<void> {
+    const Detector = qrDetectorConstructor();
+    if (!Detector) return;
+    errorText = null;
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+    } catch {
+      errorText = 'No se pudo usar la cámara. Revisa que CocinameTu tenga permiso para usarla.';
+      return;
+    }
+    scanning = true;
+    await tick();
+    if (!videoEl) {
+      stopScanning();
+      return;
+    }
+    videoEl.srcObject = cameraStream;
+    try {
+      await videoEl.play();
+    } catch {
+      stopScanning();
+      errorText = 'No se pudo mostrar la imagen de la cámara.';
+      return;
+    }
+    const detector = new Detector({ formats: ['qr_code'] });
+    const readFrame = async (): Promise<void> => {
+      if (!scanning || !videoEl) return;
+      try {
+        const codes = await detector.detect(videoEl);
+        const text = codes[0]?.rawValue;
+        if (text) {
+          stopScanning();
+          pendingFileB64 = null;
+          await analyse({ kind: 'text', text });
+          return;
+        }
+      } catch {
+        // Fotograma sin código legible: se prueba con el siguiente.
+      }
+      scanTimer = setTimeout(() => void readFrame(), 250);
+    };
+    void readFrame();
+  }
+
+  function stopScanning(): void {
+    scanning = false;
+    if (scanTimer !== null) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+    if (cameraStream) {
+      for (const track of cameraStream.getTracks()) {
+        track.stop();
+      }
+      cameraStream = null;
+    }
+  }
+
+  function setChoice(index: number, choice: ImportChoice): void {
+    choices = { ...choices, [index]: choice };
+  }
+
+  async function applyChoices(): Promise<void> {
+    if (!preview) return;
+    busy = true;
+    errorText = null;
+    try {
+      const decisions = preview.recipes.map((entry) => ({
+        index: entry.index,
+        choice: choices[entry.index] ?? 'skip',
+      }));
+      result = await backend.applyImport(preview.import_token, decisions);
+      step = 'done';
+      onImported(result);
+    } catch (err) {
+      errorText = userMessage(err, 'No se pudieron guardar las recetas. Inténtalo de nuevo.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  function welcomeTitle(current: ImportPreview): string {
+    const count = current.recipes.length;
+    const what = count === 1 ? 'una receta' : `${count} recetas`;
+    return current.shared_by
+      ? `¡Te han pasado ${what} de ${current.shared_by}!`
+      : `¡Te han pasado ${what}!`;
+  }
+
+  function resultLines(done: ImportResult): string[] {
+    const lines: string[] = [];
+    if (done.saved_new > 0) {
+      lines.push(done.saved_new === 1 ? '1 receta nueva guardada.' : `${done.saved_new} recetas nuevas guardadas.`);
+    }
+    if (done.saved_as_variant > 0) {
+      lines.push(
+        done.saved_as_variant === 1
+          ? '1 guardada como variante familiar.'
+          : `${done.saved_as_variant} guardadas como variantes familiares.`,
+      );
+    }
+    if (done.updated > 0) {
+      lines.push(done.updated === 1 ? '1 receta tuya actualizada.' : `${done.updated} recetas tuyas actualizadas.`);
+    }
+    if (done.already_present > 0) {
+      lines.push(
+        done.already_present === 1 ? '1 ya la tenías igual.' : `${done.already_present} ya las tenías iguales.`,
+      );
+    }
+    if (done.skipped > 0) {
+      lines.push(done.skipped === 1 ? '1 no se ha importado.' : `${done.skipped} no se han importado.`);
+    }
+    return lines;
+  }
+</script>
+
+<dialog
+  bind:this={dialogEl}
+  class="bento-dialog import-modal"
+  aria-labelledby="import-modal-title"
+  onclose={() => {
+    if (dialogEl) dialogEl.returnValue = '';
+    stopScanning();
+    onClose();
+  }}
+  onpointerdown={(e) => {
+    if (dialogEl) pressedOutside = isOutsideRect(e, dialogEl);
+  }}
+  onpointerup={(e) => {
+    if (dialogEl && pressedOutside && isOutsideRect(e, dialogEl)) {
+      dialogEl.close();
+    }
+    pressedOutside = false;
+  }}
+>
+  <div class="modal-inner">
+    <header class="modal-head">
+      <h1 id="import-modal-title" tabindex="-1" bind:this={titleEl}>
+        {#if step === 'review' && preview}
+          {welcomeTitle(preview)}
+        {:else if step === 'done'}
+          Recetas guardadas
+        {:else if step === 'passphrase'}
+          Este archivo tiene contraseña
+        {:else}
+          Importar recetas
+        {/if}
+      </h1>
+      <button type="button" class="close-btn" aria-label="Cerrar" onclick={onClose}>✕</button>
+    </header>
+
+    {#if step === 'source'}
+      {#if scanning}
+        <p class="lead">Apunta la cámara al código QR de la otra pantalla.</p>
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video bind:this={videoEl} class="camera-view" playsinline muted></video>
+        <button type="button" class="btn-pill btn-neutral" onclick={stopScanning}>
+          Dejar de escanear
+        </button>
+      {:else if busy}
+        <p class="lead" role="status">Abriendo…</p>
+      {:else}
+        <p class="lead">
+          Abre lo que te han enviado. Verás las recetas antes de guardarlas.
+        </p>
+
+        <form class="paste-form" onsubmit={submitPastedText}>
+          <div class="field">
+            <label for="import-pasted-link">Si te han enviado un enlace, pégalo aquí</label>
+            <input
+              id="import-pasted-link"
+              type="text"
+              bind:value={pastedText}
+              placeholder="https://cocinametu.es/s/…"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+            />
+          </div>
+          <button
+            type="submit"
+            class="btn-pill btn-primary-tangerine"
+            disabled={pastedText.trim().length === 0}
+          >
+            Abrir enlace
+          </button>
+        </form>
+
+        <div class="other-sources">
+          <button
+            type="button"
+            class="btn-pill btn-neutral"
+            onclick={() => fileInputEl?.click()}
+          >
+            📄 Abrir un archivo
+          </button>
+          {#if canScanCodes}
+            <button type="button" class="btn-pill btn-neutral" onclick={() => void startScanning()}>
+              📱 Escanear un código
+            </button>
+          {/if}
+        </div>
+        <input
+          bind:this={fileInputEl}
+          type="file"
+          accept=".cocina,application/vnd.cocinametu.bundle"
+          class="visually-hidden"
+          aria-label="Elegir un archivo de recetas"
+          onchange={(e) => void handleFilePick(e)}
+        />
+      {/if}
+    {:else if step === 'passphrase'}
+      <form class="paste-form" onsubmit={submitPassphrase}>
+        <p class="lead">Escribe la contraseña que te ha dado quien te lo envió.</p>
+        <div class="field">
+          <label for="import-passphrase">Contraseña</label>
+          <input
+            id="import-passphrase"
+            type="password"
+            bind:value={passphrase}
+            autocomplete="off"
+          />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn-pill btn-neutral" onclick={resetModal}>
+            Volver
+          </button>
+          <button
+            type="submit"
+            class="btn-pill btn-primary-tangerine"
+            disabled={busy || passphrase.length === 0}
+          >
+            {busy ? 'Abriendo…' : 'Abrir archivo'}
+          </button>
+        </div>
+      </form>
+    {:else if step === 'review' && preview}
+      {#if preview.bundle_title}
+        <p class="bundle-title">{preview.bundle_title}</p>
+      {/if}
+
+      <ul class="recipe-list">
+        {#each preview.recipes as entry (entry.index)}
+          <li class="recipe-row bento-card">
+            <div class="recipe-summary">
+              <div class="thumb">
+                {#if entry.card.cover_data_url}
+                  <img src={entry.card.cover_data_url} alt="" />
+                {:else}
+                  <CategoryIllustration category={entry.card.doc.category} size={44} />
+                {/if}
+              </div>
+              <div class="recipe-text">
+                <strong>{entry.card.doc.title}</strong>
+                <span class="meta">
+                  {entry.card.total_minutes} min · {entry.card.doc.servings_base}
+                  {entry.card.doc.servings_base === 1 ? 'ración' : 'raciones'}
+                  {#if kcalByIndex[entry.index] !== undefined}
+                    · {kcalByIndex[entry.index]} kcal por ración
+                  {/if}
+                </span>
+              </div>
+              {#if entry.conflict.kind === 'new'}
+                <label class="save-check">
+                  <input
+                    type="checkbox"
+                    checked={choices[entry.index] === 'save'}
+                    onchange={(e) =>
+                      setChoice(entry.index, e.currentTarget.checked ? 'save' : 'skip')}
+                  />
+                  <span>Guardar</span>
+                </label>
+              {/if}
+            </div>
+
+            {#if entry.conflict.kind === 'identical'}
+              <p class="status-note badge-pill badge-mint">Ya tienes esta receta al día</p>
+            {:else if entry.conflict.kind === 'changed'}
+              <fieldset class="conflict-options">
+                <legend>
+                  Ya tienes «{entry.conflict.existing_title}», pero esta versión tiene cambios.
+                  ¿Qué quieres hacer?
+                </legend>
+                <label>
+                  <input
+                    type="radio"
+                    name="import-conflict-{entry.index}"
+                    checked={choices[entry.index] === 'save_as_family_variant'}
+                    onchange={() => setChoice(entry.index, 'save_as_family_variant')}
+                  />
+                  <span>
+                    <strong>Guardar como variante familiar</strong>
+                    <small>Conservas tu receta y añades esta al lado.</small>
+                  </span>
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="import-conflict-{entry.index}"
+                    checked={choices[entry.index] === 'update_existing'}
+                    onchange={() => setChoice(entry.index, 'update_existing')}
+                  />
+                  <span>
+                    <strong>Actualizar mi receta</strong>
+                    <small>Esta versión sustituye a la tuya. La anterior queda guardada.</small>
+                  </span>
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="import-conflict-{entry.index}"
+                    checked={choices[entry.index] === 'skip'}
+                    onchange={() => setChoice(entry.index, 'skip')}
+                  />
+                  <span>
+                    <strong>No importarla</strong>
+                    <small>Tu receta se queda como está.</small>
+                  </span>
+                </label>
+              </fieldset>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+
+      <div class="modal-actions">
+        <button type="button" class="btn-pill btn-neutral" onclick={onClose}>Cancelar</button>
+        <button
+          type="button"
+          class="btn-pill btn-primary-tangerine"
+          disabled={busy || recipesToWrite === 0}
+          onclick={() => void applyChoices()}
+        >
+          {#if busy}
+            Guardando…
+          {:else if recipesToWrite === 0}
+            No hay nada que guardar
+          {:else if recipesToWrite === 1}
+            Guardar 1 receta
+          {:else if recipesToWrite === preview.recipes.length}
+            Guardar todas ({recipesToWrite})
+          {:else}
+            Guardar {recipesToWrite} recetas
+          {/if}
+        </button>
+      </div>
+    {:else if step === 'done' && result}
+      <ul class="result-lines">
+        {#each resultLines(result) as line (line)}
+          <li>{line}</li>
+        {/each}
+      </ul>
+      <div class="modal-actions">
+        <button type="button" class="btn-pill btn-primary-tangerine" onclick={onClose}>
+          Ver mis recetas
+        </button>
+      </div>
+    {/if}
+
+    {#if errorText}
+      <p class="error-text" role="alert">{errorText}</p>
+    {/if}
+  </div>
+</dialog>
+
+<style>
+  dialog.import-modal[open] .modal-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .modal-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+
+  .modal-head h1:focus {
+    outline: none;
+  }
+
+  .modal-head h1 {
+    font-size: 1.35rem;
+    line-height: 1.2;
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .close-btn {
+    flex: none;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--bg-canvas);
+    inline-size: 48px;
+    block-size: 48px;
+    cursor: pointer;
+    font-weight: 800;
+  }
+
+  .lead {
+    margin: 0;
+    line-height: 1.45;
+  }
+
+  .paste-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .field label {
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+  }
+
+  .field input {
+    border: 1.5px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-card);
+    padding: 0.65rem 0.85rem;
+    color: var(--text-primary);
+    min-block-size: var(--target-min);
+  }
+
+  .other-sources,
+  .modal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  .modal-actions {
+    justify-content: flex-end;
+  }
+
+  .other-sources .btn-pill {
+    min-block-size: var(--target-min);
+  }
+
+  .camera-view {
+    inline-size: 100%;
+    max-block-size: 50dvh;
+    border-radius: var(--radius-md);
+    background: #000000;
+    object-fit: cover;
+  }
+
+  .bundle-title {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 1.1rem;
+    color: var(--color-berry-ink);
+  }
+
+  .recipe-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    overflow-y: auto;
+  }
+
+  .recipe-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 0.75rem;
+    border-radius: var(--radius-md);
+    box-shadow: none;
+  }
+
+  .recipe-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.7rem;
+  }
+
+  .thumb {
+    flex: none;
+    inline-size: 56px;
+    block-size: 56px;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--color-tangerine-soft);
+  }
+
+  .thumb img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+  }
+
+  /* La base de 9rem hace que, en pantallas estrechas, «Guardar» baje a su propia línea
+     en lugar de estrechar el título de la receta. */
+  .recipe-text {
+    flex: 1 1 9rem;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .recipe-text strong {
+    overflow-wrap: anywhere;
+  }
+
+  .meta {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+
+  .save-check {
+    flex: none;
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-block-size: var(--target-min);
+    cursor: pointer;
+    font-weight: 700;
+  }
+
+  .save-check input,
+  .conflict-options input {
+    flex: none;
+    inline-size: 1.25rem;
+    block-size: 1.25rem;
+    accent-color: var(--color-tangerine);
+  }
+
+  .status-note {
+    align-self: flex-start;
+    margin: 0;
+  }
+
+  .conflict-options {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .conflict-options legend {
+    padding: 0;
+    margin-block-end: 0.35rem;
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--color-saffron-ink);
+  }
+
+  .conflict-options label {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.6rem;
+    min-block-size: var(--target-min);
+    cursor: pointer;
+  }
+
+  .conflict-options input {
+    margin-block-start: 0.2rem;
+  }
+
+  .conflict-options span {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .conflict-options small {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+
+  .result-lines {
+    margin: 0;
+    padding-inline-start: 1.25rem;
+    line-height: 1.6;
+  }
+
+  .error-text {
+    margin: 0;
+    border-radius: var(--radius-md);
+    background: var(--color-berry-soft);
+    color: var(--color-berry-ink);
+    padding: 0.65rem 0.85rem;
+    font-weight: 700;
+  }
+</style>
