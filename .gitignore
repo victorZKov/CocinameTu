@@ -60,3 +60,11 @@ Thumbs.db
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Cachés de Gradle y de los plugins nativos
+.gradle/
+.tauri/
+.kotlin/
+apps/tauri-app/plugins/*/android/build/
+apps/tauri-app/plugins/*/ios/.build/
+apps/tauri-app/src-tauri/gen/schemas/

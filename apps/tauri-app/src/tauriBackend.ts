@@ -37,6 +37,10 @@ export class TauriIpcBackend implements RecetarioBackend {
     return invoke<HybridSearchResponse>('cmd_search_hybrid', { query });
   }
 
+  recognizePhoto(jpegBase64: string): Promise<string> {
+    return invoke<string>('cmd_recognize_photo', { imageBase64: jpegBase64 });
+  }
+
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
     return invoke<RecipeCardItem>('cmd_capture_ocr', { rawOcrText });
   }

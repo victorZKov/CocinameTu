@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSCameraUsageDescription</key>
+  <string>Para fotografiar tus recetas y leer su texto. La foto no sale de tu teléfono.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Para elegir fotos de tus recetas.</string>
+  <key>NSFaceIDUsageDescription</key>
+  <string>Para confirmar que eres tú al vincular un navegador o abrir tus copias.</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>es</string>
+</dict>
+</plist>

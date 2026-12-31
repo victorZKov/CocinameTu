@@ -521,6 +521,7 @@
       onClose={() => {
         captureOpen = false;
       }}
+      onRecognizePhoto={backend.recognizePhoto ? (b64) => backend.recognizePhoto!(b64) : undefined}
       onSubmitOcrOrManual={(raw) => void handleCaptureOcrOrManual(raw)}
       onSubmitUrlOrHtml={(url) => void handleCaptureUrl(url)}
     />

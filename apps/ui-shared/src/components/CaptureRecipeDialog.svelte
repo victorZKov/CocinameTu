@@ -4,6 +4,7 @@
     initialMode: 'ocr' | 'url' | 'manual';
     busy: boolean;
     onClose: () => void;
+    onRecognizePhoto?: (jpegBase64: string) => Promise<string>;
     onSubmitOcrOrManual: (rawText: string) => void;
     onSubmitUrlOrHtml: (urlOrHtml: string) => void;
   }
@@ -13,15 +14,16 @@
     initialMode,
     busy,
     onClose,
+    onRecognizePhoto,
     onSubmitOcrOrManual,
     onSubmitUrlOrHtml,
   }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let mode = $state<'ocr' | 'url' | 'manual'>('ocr');
-  let ocrText = $state(
-    'Bizcocho casero de yogur de la abuela (6 personas)\nTruco: No abrir el horno durante los primeros 25 minutos.\nIngredientes:\n- 3 huevos camperos\n- 125 g de yogur natural\n- 200 g de harina de trigo\n- 150 g de azúcar\n- 1 cucharada de aceite de oliva virgen extra\n- 16 g de levadura química\nPreparación:\n1. Batir los huevos con el yogur, el aceite y el azúcar durante 4 minutos.\n2. Incorporar la harina tamizada con la levadura.\n3. Hornear 35 minutos a 180 ºC hasta que salga limpio.',
-  );
+  let ocrText = $state('');
+  let photoBusy = $state(false);
+  let photoError = $state('');
   let urlInput = $state('');
   let manualTitle = $state('');
   let manualTrick = $state('');
@@ -44,6 +46,36 @@
   function isOutsideRect(e: PointerEvent, el: HTMLDialogElement): boolean {
     const r = el.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+
+  /** Reduce la foto y aplica su orientación EXIF: el OCR nativo recibe los píxeles ya derechos. */
+  async function toUprightJpegBase64(file: File): Promise<string> {
+    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const ratio = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * ratio);
+    canvas.height = Math.round(bitmap.height * ratio);
+    canvas.getContext('2d')?.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    return canvas.toDataURL('image/jpeg', 0.9).split(',')[1] ?? '';
+  }
+
+  async function handlePhoto(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !onRecognizePhoto) return;
+    photoBusy = true;
+    photoError = '';
+    try {
+      const text = await onRecognizePhoto(await toUprightJpegBase64(file));
+      ocrText = ocrText.trim() ? `${ocrText.trim()}\n${text}` : text;
+    } catch (err) {
+      const detail = (err as { detail?: unknown } | null)?.detail;
+      photoError = typeof detail === 'string' ? detail : 'No se ha podido leer la foto.';
+    } finally {
+      photoBusy = false;
+    }
   }
 
   function submitCurrent(event: SubmitEvent): void {
@@ -130,6 +162,21 @@
 
     <form onsubmit={submitCurrent} class="capture-form">
       {#if mode === 'ocr'}
+        {#if onRecognizePhoto}
+          <div class="photo-actions">
+            <label class="btn-pill btn-primary-tangerine photo-btn">
+              Hacer foto
+              <input type="file" accept="image/*" capture="environment" disabled={photoBusy} onchange={handlePhoto} />
+            </label>
+            <label class="btn-pill btn-neutral photo-btn">
+              Elegir de la galería
+              <input type="file" accept="image/*" disabled={photoBusy} onchange={handlePhoto} />
+            </label>
+          </div>
+          <p class="photo-status" aria-live="polite">
+            {photoBusy ? 'Leyendo la foto…' : photoError}
+          </p>
+        {/if}
         <div class="field">
           <label for="ocr-manuscript-textarea">
             Texto extraído del manuscrito o foto (estructurado en local sin IA en la nube)
@@ -138,6 +185,7 @@
             id="ocr-manuscript-textarea"
             rows="9"
             bind:value={ocrText}
+            placeholder="Aquí aparecerá el texto de la foto. También puedes pegarlo o corregirlo."
             required
           ></textarea>
         </div>
@@ -199,6 +247,34 @@
 </dialog>
 
 <style>
+  .photo-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+  }
+
+  .photo-btn {
+    position: relative;
+    min-block-size: 56px;
+    cursor: pointer;
+  }
+
+  .photo-btn input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+
+  .photo-btn:focus-within {
+    outline: 3px solid var(--text-primary);
+    outline-offset: 2px;
+  }
+
+  .photo-status:empty {
+    display: none;
+  }
+
   dialog.capture-dialog[open] .dialog-inner {
     display: flex;
     flex-direction: column;

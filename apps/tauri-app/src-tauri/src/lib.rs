@@ -1425,6 +1425,9 @@ fn starter_family_recipes() -> Vec<RecipeDocV1> {
 // COMANDOS IPC TAURI V2 (#[tauri::command] EN SUBMÓDULO PARA EVITAR COLISIÓN EN RAÍZ)
 // ============================================================================
 
+#[cfg(feature = "desktop-wry")]
+pub mod app;
+
 pub mod commands {
     use tauri::{Manager, Runtime, State};
 

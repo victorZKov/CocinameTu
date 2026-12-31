@@ -309,6 +309,8 @@ export interface RecetarioBackend {
   listRecipes(): Promise<RecipeCardItem[]>;
   searchHybrid(query: string, quickFilter?: string | null): Promise<HybridSearchResponse>;
   captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem>;
+  /** Lee el texto de una foto con el OCR del dispositivo. Ausente donde no hay OCR nativo (web). */
+  recognizePhoto?(jpegBase64: string): Promise<string>;
   importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem>;
   scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe>;
   analyzeNutrition(recipe: RecipeDocV1): Promise<NutritionPerServingView>;
