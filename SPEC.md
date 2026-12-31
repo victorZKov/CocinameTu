@@ -62,7 +62,7 @@ recetario/
 │   │       └── tauri-plugin-mobile-security/  # Keychain/FaceID, Keystore/BiometricPrompt, WakeLock
 │   └── web-pwa/                # Web minimalista familiar (ui-shared + wasm-web + WebAuthn)
 └── assets/
-    ├── nutrition_seed.sqlite   # Catálogo USDA / BEDCA compacto (~1.200 alimentos base + densidades)
+    ├── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones, generado por crates/seed-builder)
     ├── models/                 # Modelo de embeddings cuantizado (~25 MB) y vocabulario tokenizer.json
     └── typst_templates/        # Plantillas editoriales (clásica familiar, moderna, espiral)
 ```
