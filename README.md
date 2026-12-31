@@ -30,8 +30,10 @@ Toda la lógica de dominio vive en un workspace modular de Rust (ver especificac
 CocinameTu/
 ├── Cargo.toml                  # Workspace raíz con dependencias centralizadas
 ├── SPEC.md                     # Especificación arquitectónica completa
+├── UI_SPEC.md                  # Sistema de diseño visual "Mercado Fresco Pop" (Bento Grid Svelte 5)
 ├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
 ├── progress.md                 # Estado actualizado del roadmap por fases
+├── prompts/                    # Playbook de prompts fase a fase para agentes de IA (Spec-Driven Dev)
 ├── scripts/
 │   └── download-embedding-model.sh # Descarga reproducible de modelos con verificación SHA-256
 ├── assets/
@@ -92,6 +94,19 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
 - [ ] **Fase 4:** Cifrado E2EE (`XChaCha20-Poly1305`), snapshots `.tar.zst` / WebDAV, `wasm-web` y `relay-server` ciego.
 - [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).
+
+---
+
+## Desarrollo Guiado por Especificación con IA (`prompts/`)
+
+El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-Driven Development** para construir, auditar o reproducir el proyecto desde cero fase por fase con cualquier agente de programación (Antigravity, Claude Code, Gemini CLI, Cursor, Codex, OpenCode, etc.):
+
+- [`prompts/README.md`](./prompts/README.md) — Flujo recomendado de sesión limpia por fase y criterios de verificación.
+- [`prompts/01-phase-1-core-nutrition-nlp.md`](./prompts/01-phase-1-core-nutrition-nlp.md) — Dominio, SQLite+FTS5, semilla nutricional y parser heurístico OCR.
+- [`prompts/02-phase-2-embeddings-hybrid-search-importer.md`](./prompts/02-phase-2-embeddings-hybrid-search-importer.md) — Embeddings locales `FLOAT[256]` (`candle`), búsqueda híbrida RRF e importador `schema.org/Recipe`.
+- [`prompts/03-phase-3-mobile-native-ai-security.md`](./prompts/03-phase-3-mobile-native-ai-security.md) — Orquestador `OnDeviceAssistant` y plugins móviles Tauri v2 (OCR, IA local del SO y seguridad biométrica).
+- [`prompts/04-phase-4-e2ee-backups-wasm-relay.md`](./prompts/04-phase-4-e2ee-backups-wasm-relay.md) — Cifrado E2EE híbrido post-cuántico (`X-Wing`, `ML-DSA-65`, `XChaCha20-Poly1305`), backups `.tar.zst`, `wasm-web` y `relay-server`.
+- [`prompts/05-phase-5-typst-books-bento-ui.md`](./prompts/05-phase-5-typst-books-bento-ui.md) — Motor editorial `typst` (`interior.pdf` + `cover.pdf`) e interfaz Bento Grid Svelte 5 ([`UI_SPEC.md`](./UI_SPEC.md)).
 
 ---
 
