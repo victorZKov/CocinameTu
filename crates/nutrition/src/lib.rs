@@ -1,0 +1,1049 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
+)]
+
+use std::collections::{BTreeSet, HashMap};
+
+use recetario_domain::{
+    normalize_search_text, round_culinary, CulinaryRole, CulinarySubstitution, DomainError,
+    FoodCatalogEntry, IngredientItem, RecipeDocV1, SubstitutionGoal,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Volúmenes estándar de cocina casera española en mililitros (`SPEC.md` §6.2).
+pub const ML_PER_CUCHARADA: f64 = 15.0;
+pub const ML_PER_CUCHARADITA: f64 = 5.0;
+pub const ML_PER_VASO: f64 = 240.0;
+pub const ML_PER_VASITO: f64 = 120.0;
+pub const ML_PER_TAZA: f64 = 240.0;
+pub const ML_PER_TACITA: f64 = 100.0;
+pub const ML_PER_PIZCA: f64 = 0.5;
+pub const ML_PER_CHORRITO: f64 = 10.0;
+pub const ML_PER_CHORRO: f64 = 25.0;
+
+/// Errores tipados y serializables del motor nutricional.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum NutritionError {
+    #[error("error de dominio: {0}")]
+    Domain(#[from] DomainError),
+
+    #[error("cantidad inválida para conversión a gramos: {0}")]
+    InvalidQuantity(String),
+
+    #[error("unidad de medida no reconocida: '{0}'")]
+    UnrecognizedUnit(String),
+
+    #[error("no se puede convertir '{unit}' a gramos sin información del alimento en el catálogo")]
+    MissingCatalogDataForUnit { unit: String },
+}
+
+/// Clasificación canónica de unidades culinarias en español.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasureUnit {
+    Milligram,
+    Gram,
+    Kilogram,
+    Milliliter,
+    Centiliter,
+    Deciliter,
+    Liter,
+    Cucharada,
+    Cucharadita,
+    Vaso,
+    Vasito,
+    Taza,
+    Tacita,
+    Pizca,
+    Chorrito,
+    Chorro,
+    Diente,
+    Cabeza,
+    Unidad,
+    Sobre,
+    Hoja,
+    Rama,
+    Lata,
+    Rebanada,
+    Loncha,
+    Filete,
+    Punado,
+}
+
+impl MeasureUnit {
+    /// Nombre canónico en español para almacenar en `IngredientItem.quantity_unit`.
+    pub const fn canonical_str(self) -> &'static str {
+        match self {
+            Self::Milligram => "mg",
+            Self::Gram => "g",
+            Self::Kilogram => "kg",
+            Self::Milliliter => "ml",
+            Self::Centiliter => "cl",
+            Self::Deciliter => "dl",
+            Self::Liter => "l",
+            Self::Cucharada => "cucharada",
+            Self::Cucharadita => "cucharadita",
+            Self::Vaso => "vaso",
+            Self::Vasito => "vasito",
+            Self::Taza => "taza",
+            Self::Tacita => "tacita",
+            Self::Pizca => "pizca",
+            Self::Chorrito => "chorrito",
+            Self::Chorro => "chorro",
+            Self::Diente => "diente",
+            Self::Cabeza => "cabeza",
+            Self::Unidad => "unidad",
+            Self::Sobre => "sobre",
+            Self::Hoja => "hoja",
+            Self::Rama => "rama",
+            Self::Lata => "lata",
+            Self::Rebanada => "rebanada",
+            Self::Loncha => "loncha",
+            Self::Filete => "filete",
+            Self::Punado => "punado",
+        }
+    }
+
+    /// Parsea una unidad o abreviatura española (con o sin puntos/tildes/plurales).
+    pub fn parse_spanish(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_matches('.');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let norm = normalize_search_text(trimmed);
+        match norm.as_str() {
+            "mg" | "miligramo" | "miligramos" => Some(Self::Milligram),
+            "g" | "gr" | "grs" | "gramo" | "gramos" => Some(Self::Gram),
+            "kg" | "kgs" | "kilo" | "kilos" | "kilogramo" | "kilogramos" => Some(Self::Kilogram),
+            "ml" | "mls" | "mililitro" | "mililitros" | "cm3" | "cc" => Some(Self::Milliliter),
+            "cl" | "cls" | "centilitro" | "centilitros" => Some(Self::Centiliter),
+            "dl" | "dls" | "decilitro" | "decilitros" => Some(Self::Deciliter),
+            "l" | "lt" | "lts" | "litro" | "litros" => Some(Self::Liter),
+            "cda" | "cdas" | "cucharada" | "cucharadas" | "cucharada sopera"
+            | "cucharadas soperas" | "cs" | "c s" | "tbsp" => Some(Self::Cucharada),
+            "cdta"
+            | "cdtas"
+            | "cdita"
+            | "cditas"
+            | "cucharadita"
+            | "cucharaditas"
+            | "cucharadita de postre"
+            | "cucharaditas de postre"
+            | "cucharadita de cafe"
+            | "cucharaditas de cafe"
+            | "cp"
+            | "c p"
+            | "c c"
+            | "tsp" => Some(Self::Cucharadita),
+            "vaso" | "vasos" | "vaso de agua" | "vasos de agua" => Some(Self::Vaso),
+            "vasito" | "vasitos" | "vaso de vino" => Some(Self::Vasito),
+            "taza" | "tazas" | "cup" | "cups" => Some(Self::Taza),
+            "tacita" | "tacitas" | "taza de cafe" => Some(Self::Tacita),
+            "pizca" | "pizcas" | "pellizco" | "pellizcos" | "puntita" | "hebra" | "hebras" => {
+                Some(Self::Pizca)
+            }
+            "chorrito" | "chorritos" | "hilo" => Some(Self::Chorrito),
+            "chorro" | "chorros" | "buen chorro" => Some(Self::Chorro),
+            "diente" | "dientes" => Some(Self::Diente),
+            "cabeza" | "cabezas" => Some(Self::Cabeza),
+            "unidad" | "unidades" | "ud" | "uds" | "pieza" | "piezas" => Some(Self::Unidad),
+            "sobre" | "sobres" | "sobrecito" => Some(Self::Sobre),
+            "hoja" | "hojas" => Some(Self::Hoja),
+            "rama" | "ramas" | "ramita" | "ramitas" | "tallo" | "tallos" => Some(Self::Rama),
+            "lata" | "latas" | "bote" | "botes" => Some(Self::Lata),
+            "rebanada" | "rebanadas" => Some(Self::Rebanada),
+            "loncha" | "lonchas" => Some(Self::Loncha),
+            "filete" | "filetes" | "rodaja" | "rodajas" | "lomo" | "lomos" | "medallon"
+            | "medallones" => Some(Self::Filete),
+            "punado" | "punados" | "punadito" => Some(Self::Punado),
+            _ => None,
+        }
+    }
+}
+
+/// Convierte de forma 100 % determinista una cantidad y medida casera a gramos usando la densidad
+/// o peso unitario medio del ingrediente en `food_catalog`.
+pub fn convert_to_grams(
+    quantity: f64,
+    unit: Option<&str>,
+    food: Option<&FoodCatalogEntry>,
+) -> Result<f64, NutritionError> {
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return Err(NutritionError::InvalidQuantity(quantity.to_string()));
+    }
+
+    let parsed_unit = match unit {
+        Some(u) if !u.trim().is_empty() => Some(
+            MeasureUnit::parse_spanish(u)
+                .ok_or_else(|| NutritionError::UnrecognizedUnit(u.to_string()))?,
+        ),
+        _ => None,
+    };
+
+    let density = food
+        .map(|f| f.density_g_per_ml)
+        .filter(|d| *d > 0.0)
+        .unwrap_or(1.0);
+    let unit_weight = food.and_then(|f| f.avg_unit_weight_g).filter(|w| *w > 0.0);
+
+    let grams = match parsed_unit {
+        Some(MeasureUnit::Milligram) => quantity * 0.001,
+        Some(MeasureUnit::Gram) => quantity,
+        Some(MeasureUnit::Kilogram) => quantity * 1000.0,
+        Some(MeasureUnit::Milliliter) => quantity * density,
+        Some(MeasureUnit::Centiliter) => quantity * 10.0 * density,
+        Some(MeasureUnit::Deciliter) => quantity * 100.0 * density,
+        Some(MeasureUnit::Liter) => quantity * 1000.0 * density,
+        Some(MeasureUnit::Cucharada) => quantity * ML_PER_CUCHARADA * density,
+        Some(MeasureUnit::Cucharadita) => quantity * ML_PER_CUCHARADITA * density,
+        Some(MeasureUnit::Vaso) => quantity * ML_PER_VASO * density,
+        Some(MeasureUnit::Vasito) => quantity * ML_PER_VASITO * density,
+        Some(MeasureUnit::Taza) => quantity * ML_PER_TAZA * density,
+        Some(MeasureUnit::Tacita) => quantity * ML_PER_TACITA * density,
+        Some(MeasureUnit::Pizca) => {
+            if let Some(w) = unit_weight.filter(|w| *w < 1.0) {
+                quantity * w
+            } else {
+                quantity * ML_PER_PIZCA * density
+            }
+        }
+        Some(MeasureUnit::Chorrito) => quantity * ML_PER_CHORRITO * density,
+        Some(MeasureUnit::Chorro) => quantity * ML_PER_CHORRO * density,
+        Some(MeasureUnit::Diente) => quantity * unit_weight.unwrap_or(5.0),
+        Some(MeasureUnit::Cabeza) => {
+            // Una cabeza de ajos equivale a ~9 dientes (45g); para lechuga/col usa su peso unitario
+            let base = match food.map(|f| f.food_id.as_str()) {
+                Some("ajo") | None => 45.0,
+                _ => unit_weight.unwrap_or(250.0),
+            };
+            quantity * base
+        }
+        Some(MeasureUnit::Sobre) => quantity * unit_weight.unwrap_or(16.0),
+        Some(MeasureUnit::Hoja) => quantity * unit_weight.unwrap_or(0.5),
+        Some(MeasureUnit::Rama) => quantity * unit_weight.unwrap_or(3.0),
+        Some(MeasureUnit::Lata) => quantity * unit_weight.unwrap_or(120.0),
+        Some(MeasureUnit::Rebanada) => quantity * unit_weight.unwrap_or(30.0),
+        Some(MeasureUnit::Loncha) => quantity * unit_weight.unwrap_or(20.0),
+        Some(MeasureUnit::Filete) => quantity * unit_weight.unwrap_or(160.0),
+        Some(MeasureUnit::Punado) => quantity * 40.0,
+        Some(MeasureUnit::Unidad) | None => {
+            let weight = unit_weight.ok_or_else(|| NutritionError::MissingCatalogDataForUnit {
+                unit: unit.unwrap_or("unidad").to_string(),
+            })?;
+            quantity * weight
+        }
+    };
+
+    Ok(round_culinary(grams))
+}
+
+const DESCRIPTOR_STOPWORDS: &[&str] = &[
+    "fresco",
+    "fresca",
+    "frescos",
+    "frescas",
+    "maduro",
+    "madura",
+    "maduros",
+    "maduras",
+    "picado",
+    "picada",
+    "picados",
+    "picadas",
+    "troceado",
+    "troceada",
+    "troceados",
+    "troceadas",
+    "pelado",
+    "pelada",
+    "pelados",
+    "peladas",
+    "cortado",
+    "cortada",
+    "laminado",
+    "laminada",
+    "grande",
+    "grandes",
+    "mediano",
+    "mediana",
+    "medianos",
+    "medianas",
+    "pequeno",
+    "pequena",
+    "pequenos",
+    "pequenas",
+    "casero",
+    "casera",
+    "limpio",
+    "limpia",
+    "limpios",
+    "limpias",
+    "tierno",
+    "tierna",
+    "tiernos",
+    "tiernas",
+    "fino",
+    "fina",
+    "finos",
+    "finas",
+    "grueso",
+    "gruesa",
+    "opcional",
+    "gusto",
+    "decorar",
+    "freir",
+    "cocinar",
+    "hornear",
+    "m",
+    "l",
+    "xl",
+];
+
+/// Índice en memoria de `food_catalog` optimizado para resolución léxica determinista en español.
+#[derive(Debug, Clone)]
+pub struct FoodCatalogIndex {
+    entries: Vec<FoodCatalogEntry>,
+    by_id: HashMap<String, usize>,
+    by_alias: HashMap<String, usize>,
+    /// Pares `(alias_normalizado, idx)` ordenados de mayor a menor longitud para coincidencia por frase más específica.
+    sorted_phrases: Vec<(String, usize)>,
+}
+
+impl FoodCatalogIndex {
+    pub fn new(entries: Vec<FoodCatalogEntry>) -> Self {
+        let mut by_id = HashMap::with_capacity(entries.len());
+        let mut by_alias = HashMap::with_capacity(entries.len() * 4);
+        let mut phrase_set = Vec::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            by_id.insert(entry.food_id.clone(), idx);
+
+            let mut candidate_names = Vec::with_capacity(entry.aliases_es.len() + 2);
+            candidate_names.push(entry.name_es.clone());
+            candidate_names.push(entry.food_id.replace('_', " "));
+            candidate_names.extend(entry.aliases_es.iter().cloned());
+
+            for raw_name in candidate_names {
+                let norm = normalize_search_text(&raw_name);
+                if norm.is_empty() {
+                    continue;
+                }
+                by_alias.entry(norm.clone()).or_insert(idx);
+                phrase_set.push((norm.clone(), idx));
+
+                let singular = spanish_singularize_phrase(&norm);
+                if !singular.is_empty() && singular != norm {
+                    by_alias.entry(singular.clone()).or_insert(idx);
+                    phrase_set.push((singular, idx));
+                }
+            }
+        }
+
+        // Ordenar por número de palabras y longitud descendente para priorizar "aceite de oliva virgen extra" sobre "aceite"
+        phrase_set.sort_by(|(a, idx_a), (b, idx_b)| {
+            let words_a = a.split_whitespace().count();
+            let words_b = b.split_whitespace().count();
+            words_b
+                .cmp(&words_a)
+                .then_with(|| b.len().cmp(&a.len()))
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+        phrase_set.dedup_by(|a, b| a.0 == b.0);
+
+        Self {
+            entries,
+            by_id,
+            by_alias,
+            sorted_phrases: phrase_set,
+        }
+    }
+
+    pub fn entries(&self) -> &[FoodCatalogEntry] {
+        &self.entries
+    }
+
+    pub fn get_by_id(&self, food_id: &str) -> Option<&FoodCatalogEntry> {
+        self.by_id.get(food_id).map(|&idx| &self.entries[idx])
+    }
+
+    /// Resuelve un texto libre de ingrediente en español (ej. `"AOVE"`, `"tomates maduros pelados"`,
+    /// `"dientes de ajo"`) hacia su entrada canónica del catálogo.
+    pub fn resolve_food(&self, raw_text: &str) -> Option<&FoodCatalogEntry> {
+        let norm = normalize_search_text(raw_text);
+        if norm.is_empty() {
+            return None;
+        }
+
+        // 1. Coincidencia exacta directa o singularizada
+        if let Some(&idx) = self.by_alias.get(&norm) {
+            return Some(&self.entries[idx]);
+        }
+        let singular = spanish_singularize_phrase(&norm);
+        if let Some(&idx) = self.by_alias.get(&singular) {
+            return Some(&self.entries[idx]);
+        }
+
+        // 2. Coincidencia limpiando adjetivos/descriptores culinarios ("patatas medianas peladas" -> "patata")
+        let cleaned = strip_culinary_descriptors(&norm);
+        if !cleaned.is_empty() {
+            if let Some(&idx) = self.by_alias.get(&cleaned) {
+                return Some(&self.entries[idx]);
+            }
+            let cleaned_sing = spanish_singularize_phrase(&cleaned);
+            if let Some(&idx) = self.by_alias.get(&cleaned_sing) {
+                return Some(&self.entries[idx]);
+            }
+        }
+
+        // 3. Subfrase más específica contenida en límites de palabra
+        for target in [&norm, &singular, &cleaned] {
+            if target.is_empty() {
+                continue;
+            }
+            for (phrase, idx) in &self.sorted_phrases {
+                if phrase.len() < 3 && phrase != "te" {
+                    continue;
+                }
+                if contains_whole_phrase(target, phrase) {
+                    return Some(&self.entries[*idx]);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+fn spanish_singularize_word(word: &str) -> String {
+    if word.len() <= 3 {
+        return word.to_string();
+    }
+    if let Some(stem) = word.strip_suffix("ces") {
+        // nueces -> nuez
+        return format!("{stem}z");
+    }
+    if let Some(stem) = word.strip_suffix("ones") {
+        // limones -> limon, champinones -> champinon
+        return format!("{stem}on");
+    }
+    if word.ends_with("es") && !word.ends_with("tes") && !word.ends_with("les") {
+        // Evitar recortar "tomates" a "tomat", pero sí "alubias" abajo
+    }
+    if let Some(stem) = word.strip_suffix('s') {
+        if stem.ends_with(['a', 'e', 'i', 'o', 'u']) {
+            return stem.to_string();
+        }
+    }
+    word.to_string()
+}
+
+fn spanish_singularize_phrase(phrase: &str) -> String {
+    phrase
+        .split_whitespace()
+        .map(spanish_singularize_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_culinary_descriptors(norm: &str) -> String {
+    let connectors = [
+        "de", "del", "la", "el", "los", "las", "en", "para", "al", "con", "sin", "y",
+    ];
+    let tokens: Vec<&str> = norm
+        .split_whitespace()
+        .filter(|tok| !DESCRIPTOR_STOPWORDS.contains(tok))
+        .collect();
+
+    // Recortar preposiciones colgantes al principio o final
+    let mut start = 0;
+    let mut end = tokens.len();
+    while start < end && connectors.contains(&tokens[start]) {
+        start += 1;
+    }
+    while end > start && connectors.contains(&tokens[end - 1]) {
+        end -= 1;
+    }
+
+    tokens[start..end].join(" ")
+}
+
+fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    let hay_words: Vec<&str> = haystack.split_whitespace().collect();
+    let needle_words: Vec<&str> = needle.split_whitespace().collect();
+    if needle_words.is_empty() || needle_words.len() > hay_words.len() {
+        return false;
+    }
+    hay_words
+        .windows(needle_words.len())
+        .any(|window| window == needle_words.as_slice())
+}
+
+/// Desglose nutricional exacto (en totales de receta o por ración).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct MacroBreakdown {
+    pub kcal: f64,
+    pub protein_g: f64,
+    pub carbs_g: f64,
+    pub sugars_g: f64,
+    pub fat_g: f64,
+    pub saturated_fat_g: f64,
+    pub fiber_g: f64,
+    pub sodium_mg: f64,
+}
+
+impl MacroBreakdown {
+    pub fn from_food_and_grams(food: &FoodCatalogEntry, grams: f64) -> Self {
+        let factor = grams / 100.0;
+        Self {
+            kcal: food.kcal_100g * factor,
+            protein_g: food.protein_g * factor,
+            carbs_g: food.carbs_g * factor,
+            sugars_g: food.sugars_g * factor,
+            fat_g: food.fat_g * factor,
+            saturated_fat_g: food.saturated_fat_g * factor,
+            fiber_g: food.fiber_g * factor,
+            sodium_mg: food.sodium_mg * factor,
+        }
+    }
+
+    pub fn add_assign(&mut self, other: &Self) {
+        self.kcal += other.kcal;
+        self.protein_g += other.protein_g;
+        self.carbs_g += other.carbs_g;
+        self.sugars_g += other.sugars_g;
+        self.fat_g += other.fat_g;
+        self.saturated_fat_g += other.saturated_fat_g;
+        self.fiber_g += other.fiber_g;
+        self.sodium_mg += other.sodium_mg;
+    }
+
+    pub fn divide_by(&self, divisor: f64) -> Self {
+        if divisor <= 0.0 {
+            return Self::default();
+        }
+        Self {
+            kcal: round_culinary(self.kcal / divisor),
+            protein_g: round_culinary(self.protein_g / divisor),
+            carbs_g: round_culinary(self.carbs_g / divisor),
+            sugars_g: round_culinary(self.sugars_g / divisor),
+            fat_g: round_culinary(self.fat_g / divisor),
+            saturated_fat_g: round_culinary(self.saturated_fat_g / divisor),
+            fiber_g: round_culinary(self.fiber_g / divisor),
+            sodium_mg: round_culinary(self.sodium_mg / divisor),
+        }
+    }
+
+    pub fn rounded(&self) -> Self {
+        self.divide_by(1.0)
+    }
+}
+
+/// Contribución nutricional individual de un ingrediente dentro de la receta.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IngredientNutritionContribution {
+    pub ingredient_id: String,
+    pub display_text: String,
+    pub canonical_food_id: Option<String>,
+    pub resolved_grams: Option<f64>,
+    pub macros: Option<MacroBreakdown>,
+    pub allergens: Vec<String>,
+}
+
+/// Informe determinista completo de nutrición, alérgenos y cobertura (`SPEC.md` §6.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NutritionReport {
+    pub servings_base: u8,
+    pub per_serving: MacroBreakdown,
+    pub total_recipe: MacroBreakdown,
+    pub allergens: Vec<String>,
+    pub dietary_flags: Vec<String>,
+    pub resolved_ingredients: usize,
+    pub total_ingredients: usize,
+    /// Porcentaje `[0.0, 100.0]` de ingredientes de la receta con gramos y alimento resueltos.
+    pub confidence_coverage: f64,
+    pub breakdown: Vec<IngredientNutritionContribution>,
+}
+
+/// Sugerencia determinista de mejora culinaria verificada contra `culinary_substitutions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubstitutionSuggestion {
+    pub rule_id: String,
+    pub target_goal: SubstitutionGoal,
+    pub ingredient_display_text: String,
+    pub matched_food_id: String,
+    pub original_grams: Option<f64>,
+    pub suggested_grams: Option<f64>,
+    pub nutrient_share_pct: Option<f64>,
+    pub fact_summary_es: String,
+    pub replacement_text_es: String,
+    pub technique_note_es: Option<String>,
+}
+
+/// Enriquece en sitio un ingrediente resolviendo su `canonical_food_id` y `normalized_grams` si faltan.
+pub fn enrich_ingredient_with_catalog(ing: &mut IngredientItem, catalog: &FoodCatalogIndex) {
+    let food = ing
+        .canonical_food_id
+        .as_deref()
+        .and_then(|id| catalog.get_by_id(id))
+        .or_else(|| catalog.resolve_food(&ing.display_text));
+
+    if let Some(entry) = food {
+        if ing.canonical_food_id.is_none() {
+            ing.canonical_food_id = Some(entry.food_id.clone());
+        }
+        if ing.normalized_grams.is_none() {
+            if let Some(qty) = ing.quantity_value {
+                if let Ok(grams) = convert_to_grams(qty, ing.quantity_unit.as_deref(), Some(entry))
+                {
+                    ing.normalized_grams = Some(grams);
+                }
+            }
+        }
+    } else if ing.normalized_grams.is_none() {
+        if let Some(qty) = ing.quantity_value {
+            if let Ok(grams) = convert_to_grams(qty, ing.quantity_unit.as_deref(), None) {
+                ing.normalized_grams = Some(grams);
+            }
+        }
+    }
+}
+
+/// Calcula de forma exacta los macronutrientes por ración, alérgenos, banderas dietéticas
+/// y porcentaje `confidence_coverage` de una receta (`SPEC.md` §6.2).
+pub fn analyze_recipe_nutrition(
+    recipe: &RecipeDocV1,
+    catalog: &FoodCatalogIndex,
+) -> Result<NutritionReport, NutritionError> {
+    recipe.validate()?;
+
+    let mut total_macros = MacroBreakdown::default();
+    let mut allergen_set = BTreeSet::new();
+    let mut breakdown = Vec::with_capacity(recipe.ingredients.len());
+
+    let mut countable_total = 0_usize;
+    let mut resolved_count = 0_usize;
+    let mut all_resolved = true;
+
+    for ing in &recipe.ingredients {
+        let food = ing
+            .canonical_food_id
+            .as_deref()
+            .and_then(|id| catalog.get_by_id(id))
+            .or_else(|| catalog.resolve_food(&ing.display_text));
+
+        let resolved_grams = ing.normalized_grams.or_else(|| {
+            ing.quantity_value
+                .and_then(|qty| convert_to_grams(qty, ing.quantity_unit.as_deref(), food).ok())
+        });
+
+        let mut ing_allergens = Vec::new();
+        if let Some(entry) = food {
+            for allergen in &entry.allergens {
+                allergen_set.insert(allergen.clone());
+                ing_allergens.push(allergen.clone());
+            }
+        }
+
+        if !ing.optional {
+            countable_total += 1;
+        }
+
+        let macros = match (food, resolved_grams) {
+            (Some(entry), Some(grams)) => {
+                if !ing.optional {
+                    resolved_count += 1;
+                }
+                let m = MacroBreakdown::from_food_and_grams(entry, grams);
+                total_macros.add_assign(&m);
+                Some(m.rounded())
+            }
+            _ => {
+                if !ing.optional {
+                    all_resolved = false;
+                }
+                None
+            }
+        };
+
+        breakdown.push(IngredientNutritionContribution {
+            ingredient_id: ing.id.clone(),
+            display_text: ing.display_text.clone(),
+            canonical_food_id: food.map(|f| f.food_id.clone()),
+            resolved_grams,
+            macros,
+            allergens: ing_allergens,
+        });
+    }
+
+    // Si todos los ingredientes fueran opcionales, evaluar sobre el total de ingredientes
+    let (denominator, numerator) = if countable_total > 0 {
+        (countable_total, resolved_count)
+    } else {
+        let n = breakdown.iter().filter(|b| b.macros.is_some()).count();
+        (recipe.ingredients.len(), n)
+    };
+
+    let confidence_coverage = if denominator == 0 {
+        0.0
+    } else {
+        round_culinary((numerator as f64 / denominator as f64) * 100.0)
+    };
+
+    let servings = f64::from(recipe.servings_base);
+    let per_serving = total_macros.divide_by(servings);
+    let total_rounded = total_macros.rounded();
+    let allergens: Vec<String> = allergen_set.into_iter().collect();
+
+    // Solo certificamos banderas dietéticas de ausencia de alérgeno cuando la cobertura de no-opcionales es completa
+    let mut dietary_flags = Vec::new();
+    if all_resolved && countable_total > 0 {
+        if !allergens.iter().any(|a| a == "gluten") {
+            dietary_flags.push("gluten_free".to_string());
+        }
+        if !allergens.iter().any(|a| a == "milk") {
+            dietary_flags.push("lactose_free".to_string());
+        }
+        if !allergens.iter().any(|a| a == "egg") {
+            dietary_flags.push("egg_free".to_string());
+        }
+    }
+
+    Ok(NutritionReport {
+        servings_base: recipe.servings_base,
+        per_serving,
+        total_recipe: total_rounded,
+        allergens,
+        dietary_flags,
+        resolved_ingredients: numerator,
+        total_ingredients: denominator,
+        confidence_coverage,
+        breakdown,
+    })
+}
+
+/// Genera sugerencias técnicas verificadas cruzando los ingredientes de la receta y su peso nutricional
+/// real contra `culinary_substitutions` (`SPEC.md` §6.2).
+pub fn suggest_substitutions(
+    recipe: &RecipeDocV1,
+    report: &NutritionReport,
+    catalog: &FoodCatalogIndex,
+    rules: &[CulinarySubstitution],
+    goal_filter: Option<SubstitutionGoal>,
+) -> Vec<SubstitutionSuggestion> {
+    let mut suggestions = Vec::new();
+
+    for contrib in &report.breakdown {
+        let Some(ref food_id) = contrib.canonical_food_id else {
+            continue;
+        };
+        let Some(food_entry) = catalog.get_by_id(food_id) else {
+            continue;
+        };
+
+        for goal in [
+            SubstitutionGoal::LowerFat,
+            SubstitutionGoal::GlutenFree,
+            SubstitutionGoal::Vegan,
+            SubstitutionGoal::BoostUmami,
+            SubstitutionGoal::ReduceSugar,
+        ] {
+            if let Some(filter) = goal_filter {
+                if filter != goal {
+                    continue;
+                }
+            }
+
+            // Para sin gluten, sugerir solo si el ingrediente realmente aporta el alérgeno gluten
+            if goal == SubstitutionGoal::GlutenFree
+                && !food_entry.allergens.iter().any(|a| a == "gluten")
+            {
+                continue;
+            }
+
+            // Para vegano, sugerir solo si es de origen animal (alérgenos huevo/leche/pescado/marisco o carne)
+            if goal == SubstitutionGoal::Vegan && !is_non_vegan_food(food_entry) {
+                continue;
+            }
+
+            // Priorizar regla específica por `from_food_id` frente a regla genérica por `from_culinary_role`
+            let matched_rule = rules
+                .iter()
+                .find(|r| {
+                    r.target_goal == goal && r.from_food_id.as_deref() == Some(food_id.as_str())
+                })
+                .or_else(|| {
+                    rules.iter().find(|r| {
+                        r.target_goal == goal
+                            && r.from_food_id.is_none()
+                            && r.from_culinary_role == Some(food_entry.culinary_role)
+                    })
+                });
+
+            let Some(rule) = matched_rule else {
+                continue;
+            };
+
+            let (share_pct, fact_summary_es) = build_fact_attribution(
+                goal,
+                food_entry,
+                contrib,
+                &report.total_recipe,
+                recipe.servings_base,
+            );
+
+            let suggested_grams = contrib
+                .resolved_grams
+                .map(|g| round_culinary(g * rule.gram_ratio));
+
+            suggestions.push(SubstitutionSuggestion {
+                rule_id: rule.id.clone(),
+                target_goal: goal,
+                ingredient_display_text: contrib.display_text.clone(),
+                matched_food_id: food_id.clone(),
+                original_grams: contrib.resolved_grams,
+                suggested_grams,
+                nutrient_share_pct: share_pct,
+                fact_summary_es,
+                replacement_text_es: rule.replacement_text_es.clone(),
+                technique_note_es: rule.technique_note_es.clone(),
+            });
+        }
+    }
+
+    // Ordenar primero por mayor impacto nutricional porcentual
+    suggestions.sort_by(|a, b| {
+        let sa = a.nutrient_share_pct.unwrap_or(0.0);
+        let sb = b.nutrient_share_pct.unwrap_or(0.0);
+        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    suggestions
+}
+
+fn is_non_vegan_food(food: &FoodCatalogEntry) -> bool {
+    let animal_allergens = ["milk", "egg", "fish", "crustaceans", "molluscs"];
+    if food
+        .allergens
+        .iter()
+        .any(|a| animal_allergens.contains(&a.as_str()))
+    {
+        return true;
+    }
+    if food.culinary_role == CulinaryRole::Dairy {
+        return true;
+    }
+    let plant_proteins = [
+        "garbanzos_secos",
+        "garbanzos_cocidos",
+        "lentejas",
+        "lentejas_cocidas",
+        "alubias_blancas",
+        "alubias_pintas",
+        "tofu",
+        "soja_texturizada",
+    ];
+    if food.culinary_role == CulinaryRole::Protein
+        && !plant_proteins.contains(&food.food_id.as_str())
+    {
+        return true;
+    }
+    matches!(
+        food.food_id.as_str(),
+        "miel" | "manteca_cerdo" | "panceta" | "caldo_pollo"
+    )
+}
+
+fn build_fact_attribution(
+    goal: SubstitutionGoal,
+    food: &FoodCatalogEntry,
+    contrib: &IngredientNutritionContribution,
+    totals: &MacroBreakdown,
+    servings: u8,
+) -> (Option<f64>, String) {
+    match goal {
+        SubstitutionGoal::LowerFat => {
+            if let Some(m) = contrib.macros {
+                if totals.saturated_fat_g > 0.1 && m.saturated_fat_g > 0.05 {
+                    let pct = round_culinary((m.saturated_fat_g / totals.saturated_fat_g) * 100.0);
+                    return (
+                        Some(pct),
+                        format!(
+                            "El {pct:.0} % de la grasa saturada del plato proviene de {} ({:.1} g en total).",
+                            food.name_es.to_lowercase(),
+                            m.saturated_fat_g
+                        ),
+                    );
+                }
+                if totals.fat_g > 0.1 {
+                    let pct = round_culinary((m.fat_g / totals.fat_g) * 100.0);
+                    return (
+                        Some(pct),
+                        format!(
+                            "Aporta el {pct:.0} % de la grasa total de la receta ({:.0} kcal para {servings} raciones).",
+                            m.kcal
+                        ),
+                    );
+                }
+            }
+            (
+                None,
+                format!("Ingrediente graso principal detectado: {}.", food.name_es),
+            )
+        }
+        SubstitutionGoal::ReduceSugar => {
+            if let Some(m) = contrib.macros {
+                if totals.sugars_g > 0.1 && m.sugars_g > 0.05 {
+                    let pct = round_culinary((m.sugars_g / totals.sugars_g) * 100.0);
+                    return (
+                        Some(pct),
+                        format!(
+                            "El {pct:.0} % de los azúcares proviene de {} ({:.1} g de azúcar total).",
+                            food.name_es.to_lowercase(),
+                            m.sugars_g
+                        ),
+                    );
+                }
+            }
+            (
+                None,
+                format!("Fuente de azúcares detectada: {}.", food.name_es),
+            )
+        }
+        SubstitutionGoal::GlutenFree => (
+            Some(100.0),
+            format!("{} contiene gluten declarado en catálogo.", food.name_es),
+        ),
+        SubstitutionGoal::Vegan => (
+            Some(100.0),
+            format!("{} es un ingrediente de origen animal.", food.name_es),
+        ),
+        SubstitutionGoal::BoostUmami => (
+            contrib.resolved_grams,
+            format!(
+                "Oportunidad de profundizar el fondo sápido sobre {}.",
+                food.name_es.to_lowercase()
+            ),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_domain::{
+        new_uuid_v7, Difficulty, DishCategory, FlavorProfile, ScalingMode, StepItem,
+    };
+    use seed_builder::{default_culinary_substitutions, default_food_catalog};
+
+    #[test]
+    fn converts_spanish_household_measures_matching_spec_examples() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+
+        // SPEC §6.2: 1 taza de harina (240 ml * 0.55) = 132.0 g
+        let harina = catalog.resolve_food("harina de trigo").expect("harina");
+        let g_harina = convert_to_grams(1.0, Some("taza"), Some(harina)).expect("taza harina");
+        assert_eq!(g_harina, 132.0);
+
+        // SPEC §6.2: 1 cucharada de AOVE (15 ml * 0.91) = 13.65 g
+        let aove = catalog.resolve_food("AOVE").expect("aove");
+        let g_aove = convert_to_grams(1.0, Some("cda"), Some(aove)).expect("cda aove");
+        assert_eq!(g_aove, 13.65);
+
+        // 1/2 vaso de leche entera (0.5 * 240 * 1.03) = 123.6 g
+        let leche = catalog.resolve_food("leche").expect("leche");
+        let g_leche = convert_to_grams(0.5, Some("vaso"), Some(leche)).expect("vaso leche");
+        assert_eq!(g_leche, 123.6);
+
+        // 3 dientes de ajo (3 * 5.0) = 15.0 g
+        let ajo = catalog.resolve_food("dientes de ajo").expect("ajo");
+        let g_ajo = convert_to_grams(3.0, Some("dientes"), Some(ajo)).expect("dientes ajo");
+        assert_eq!(g_ajo, 15.0);
+
+        // 2 huevos M sin unidad explícita (2 * 55.0) = 110.0 g
+        let huevo = catalog.resolve_food("huevos M").expect("huevo");
+        let g_huevo = convert_to_grams(2.0, None, Some(huevo)).expect("2 huevos");
+        assert_eq!(g_huevo, 110.0);
+    }
+
+    #[test]
+    fn computes_exact_macros_allergens_coverage_and_substitutions() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let subs = default_culinary_substitutions();
+
+        let doc = RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Salsa cremosa con nata y harina".to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 5,
+            cook_minutes: 10,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Sauce,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "200 ml de nata para cocinar".to_string(),
+                    canonical_food_id: None,
+                    quantity_value: Some(200.0),
+                    quantity_unit: Some("ml".to_string()),
+                    normalized_grams: None,
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "2 cdas de harina de trigo".to_string(),
+                    canonical_food_id: None,
+                    quantity_value: Some(2.0),
+                    quantity_unit: Some("cdas".to_string()),
+                    normalized_grams: None,
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+            ],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocinar removiendo 10 min.".to_string(),
+                timer_seconds: Some(600),
+                temperature_celsius: None,
+            }],
+        };
+
+        let report = analyze_recipe_nutrition(&doc, &catalog).expect("nutrition ok");
+        assert_eq!(report.confidence_coverage, 100.0);
+        assert_eq!(
+            report.allergens,
+            vec!["gluten".to_string(), "milk".to_string()]
+        );
+        assert!(report.per_serving.kcal > 95.0 && report.per_serving.kcal < 130.0);
+
+        let lf = suggest_substitutions(
+            &doc,
+            &report,
+            &catalog,
+            &subs,
+            Some(SubstitutionGoal::LowerFat),
+        );
+        assert!(!lf.is_empty());
+        assert_eq!(lf[0].matched_food_id, "nata_cocinar");
+        assert!(lf[0].fact_summary_es.contains("grasa saturada"));
+
+        let gf = suggest_substitutions(
+            &doc,
+            &report,
+            &catalog,
+            &subs,
+            Some(SubstitutionGoal::GlutenFree),
+        );
+        assert_eq!(gf.len(), 1);
+        assert_eq!(gf[0].matched_food_id, "harina_trigo");
+    }
+}

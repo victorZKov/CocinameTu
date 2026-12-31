@@ -1,0 +1,363 @@
+# SPEC.md — Recetario Familiar Local-First & Zero-Cloud-AI (iOS, Android, Web & Print)
+
+## 1. Visión y Principios Innegociables
+Aplicación multiplataforma (iOS, Android y Web minimalista) para digitalizar, analizar nutricionalmente, mejorar, compartir e imprimir libros de recetas familiares **sin depender de APIs de IA externas ni pagar tokens en la nube**.
+
+### Reglas Arquitectónicas para el Agente de Código
+1. **Zero-Cloud-AI (IA 100 % en el dispositivo):** Prohibido integrar clientes hacia OpenAI, Anthropic, Gemini Cloud o cualquier LLM remoto. Todo procesamiento de lenguaje, visión y búsqueda ocurre localmente en el teléfono o navegador.
+2. **Local-First estricto:** La fuente de verdad es un archivo SQLite local en el dispositivo. La app funciona offline para escaneo, estructuración, búsqueda semántica, cálculo nutricional, sugerencias y generación de PDFs de imprenta.
+3. **Núcleo único en Rust (`core`):** Lógica de negocio, validación, parser heurístico de respaldo, motor de embeddings (`candle`), SQLite, cálculo nutricional, motor de reglas culinarias y maquetación editorial (`typst`) viven en crates de Rust compartidos.
+4. **Degradación elegante en hardware antiguo:** Si un teléfono no dispone de NPU/LLM del sistema operativo (Apple `FoundationModels` o Android `Gemini Nano / AICore`), la app degrada automáticamente al **Parser Determinista de Recetas en Rust** + **Motor de Reglas Culinarias** sin bloquear ninguna funcionalidad.
+5. **Backend reducido a infraestructura ciega ("Dumb Relay"):** El micro-servidor en Rust (`Axum`) no procesa texto ni IA. Solo almacena blobs cifrados opacos en Cloudflare R2/S3 para compartir enlaces familiares y, opcionalmente, tramita pedidos físicos contra una API de impresión bajo demanda (Print-on-Demand).
+6. **Privacidad de extremo a extremo (E2EE):** Las recetas y buzones familiares compartidos se cifran en el cliente con `XChaCha20-Poly1305` enviando la clave en el fragmento de la URL (`#key`), que por estándar HTTP no viaja al servidor.
+
+---
+
+## 2. Stack Tecnológico Seleccionado
+
+* **Monorepo Workspace:** Cargo workspace (Rust Edition 2021/2024) + pnpm workspace (Frontend).
+* **Shell Multiplataforma (iOS / Android / Desktop):** **Tauri v2**.
+* **Frontend UI (Móvil + Web):** **Svelte 5** (Runes) + TypeScript estricto + CSS limpio de inspiración editorial.
+* **Arquitectura de IA en el Dispositivo (3 pilares locales):**
+  1. **OCR Nativo del Sistema:** `VisionKit` (`VNRecognizeTextRequest` en iOS) y `Google ML Kit Text Recognition v2` (bundled en Android). En Web/Desktop sin OCR nativo: fallback ligero con `ocrs` (motor OCR escrito en Rust puro compilable a Wasm) o entrada de texto/URL.
+  2. **LLM Local del Sistema Operativo (`tauri-plugin-local-ai`):**
+     * **iOS (iOS 26+ con Apple Intelligence):** Framework `FoundationModels` (`SystemLanguageModel` con `@Generable` para salida estructurada JSON tipada).
+     * **Android (dispositivos compatibles con AICore):** `ML Kit GenAI APIs` (`GenerativeModel` sobre **Gemini Nano** en local, gestionando cuotas de batería del sistema).
+     * **Fallback Universal (Móviles antiguos y Web):** `crates/heuristic-nlp` en Rust (segmentador léxico de ingredientes, cantidades, unidades, tiempos y temperaturas + motor experto de mejoras culinarias).
+  3. **Embeddings Semánticos Universales (`crates/local-embed`):** Inferencia en Rust puro usando **`candle`** (`candle-core` + `candle-transformers`, compilable a nativo y Wasm) ejecutando un modelo multilingüe cuantizado int8/q4 diminuto (~22–30 MB, ej. variante MiniLM/E5 multilingüe con truncado Matryoshka a `256` dimensiones). Esto asegura que los vectores guardados en SQLite sean matemáticamente compatibles al restaurar copias entre iPhone, Android y Web.
+* **Persistencia Local:** `rusqlite` (`bundled`) + **FTS5** (búsqueda léxica) + **`sqlite-vec`** (búsqueda vectorial `FLOAT[256]`).
+* **Motor Editorial / PDF:** **`typst`** + **`typst-pdf`** embebidos en Rust para generar `interior.pdf` y `cover.pdf` en local.
+* **Backups Soberanos:** Snapshots comprimidos `.tar.zst` exportables a iCloud Drive / Google Drive (selector nativo del sistema), **WebDAV** (Nextcloud/NAS local) y **S3 compatible**.
+* **Backend Mínimo ("Blind Relay"):** Rust + `axum` + `tokio` + `rustls` + `aws-sdk-s3` (Cloudflare R2) + `tower-governor`.
+
+---
+
+## 3. Estructura del Monorepo
+
+```text
+recetario/
+├── Cargo.toml                  # Workspace raíz de Rust
+├── package.json                # Workspace de frontend (pnpm)
+├── SPEC.md                     # Este documento
+├── crates/
+│   ├── domain/                 # Tipos puros, serde schemas, validación, escalado no lineal
+│   ├── db/                     # SQLite, migraciones, FTS5, sqlite-vec, dataset nutricional
+│   ├── local-embed/            # Motor Candle en Rust: tokenizador + embeddings locales 256d
+│   ├── heuristic-nlp/          # Parser determinista ES/EN de ingredientes/pasos + motor culinario
+│   ├── nutrition/              # Motor determinista de cálculo nutricional, conversión a gramos y alérgenos
+│   ├── importer/               # Parser HTML schema.org/Recipe + limpiador de salida OCR
+│   ├── crypto/                 # Cifrado E2EE (XChaCha20-Poly1305), hashing, firmas Ed25519
+│   ├── book-engine/            # Curador algorítmico/local, plantillas Typst, DPI check y PDF
+│   ├── sync-backup/            # Snapshots .tar.zst, WebDAV, S3 del usuario, buzón familiar cifrado
+│   ├── wasm-web/               # Bindings wasm-bindgen para ejecución 100% local en navegador
+│   └── relay-server/           # Backend mínimo ciego en Axum (solo Share R2 + Print-on-Demand)
+├── apps/
+│   ├── ui-shared/              # Componentes Svelte 5 (Modo Cocina, Editor, Buscador, Estudio Libro)
+│   ├── tauri-app/              # Contenedor Tauri v2 (iOS, Android, Desktop)
+│   │   ├── src-tauri/          # Orquestador Rust entre plugins nativos y crates del dominio
+│   │   └── plugins/
+│   │       ├── tauri-plugin-local-ocr/        # Swift VisionKit / Kotlin ML Kit Text
+│   │       ├── tauri-plugin-local-ai/         # Swift FoundationModels / Kotlin ML Kit GenAI (Nano)
+│   │       └── tauri-plugin-mobile-security/  # Keychain/FaceID, Keystore/BiometricPrompt, WakeLock
+│   └── web-pwa/                # Web minimalista familiar (ui-shared + wasm-web + WebAuthn)
+└── assets/
+    ├── nutrition_seed.sqlite   # Catálogo USDA / BEDCA compacto (~1.200 alimentos base + densidades)
+    ├── models/                 # Modelo de embeddings cuantizado (~25 MB) y vocabulario tokenizer.json
+    └── typst_templates/        # Plantillas editoriales (clásica familiar, moderna, espiral)
+```
+
+---
+
+## 4. Modelo de Datos Local (SQLite)
+
+Fechas en Unix timestamp UTC (`INTEGER`). Identificadores en **UUIDv7**.
+
+```sql
+-- 1. Tabla principal de recetas
+CREATE TABLE recipes (
+    id TEXT PRIMARY KEY,                      -- UUIDv7
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    author_note TEXT,                         -- Historia o truco familiar ("El toque de la abuela")
+    source_type TEXT NOT NULL,                -- 'ocr_photo', 'url', 'manual', 'shared'
+    source_url TEXT,
+    extraction_engine TEXT NOT NULL,          -- 'apple_fm', 'gemini_nano', 'schema_org', 'rust_heuristic'
+    servings_base INTEGER NOT NULL DEFAULT 4,
+    prep_minutes INTEGER NOT NULL DEFAULT 0,
+    cook_minutes INTEGER NOT NULL DEFAULT 0,
+    total_minutes INTEGER GENERATED ALWAYS AS (prep_minutes + cook_minutes) VIRTUAL,
+    difficulty TEXT NOT NULL DEFAULT 'easy',  -- 'easy', 'medium', 'hard'
+    dish_category TEXT NOT NULL,              -- 'starter', 'main', 'soup', 'dessert', 'sauce', 'drink'
+    flavor_profile_json TEXT NOT NULL,        -- JSON: {"sweet":1,"salty":3,"sour":1,"bitter":0,"umami":4,"spicy":2}
+    dietary_flags_json TEXT NOT NULL,         -- JSON array: ["gluten_free", "vegetarian", "lactose_free", ...]
+    nutrition_per_serving_json TEXT,          -- JSON cacheado calculado determinísticamente
+    times_cooked INTEGER NOT NULL DEFAULT 0,
+    family_rating INTEGER,                    -- 1..5
+    raw_json TEXT NOT NULL,                   -- RecipeDocV1 completo serializado
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+-- 2. Ingredientes normalizados
+CREATE TABLE recipe_ingredients (
+    id TEXT PRIMARY KEY,
+    recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL,
+    display_text TEXT NOT NULL,               -- Ej: "2 cucharadas soperas de AOVE"
+    canonical_food_id TEXT,                   -- FK lógica a food_catalog
+    quantity_value REAL,                      -- Ej: 2.0
+    quantity_unit TEXT,                       -- Ej: "tbsp"
+    normalized_grams REAL,                    -- Ej: 27.0 (calculado por tabla de densidades/medidas caseras)
+    scaling_mode TEXT NOT NULL DEFAULT 'linear', -- 'linear', 'sublinear_spice', 'fixed_frying', 'leavening'
+    optional INTEGER NOT NULL DEFAULT 0
+);
+
+-- 3. Pasos de preparación
+CREATE TABLE recipe_steps (
+    id TEXT PRIMARY KEY,
+    recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    step_number INTEGER NOT NULL,
+    instruction TEXT NOT NULL,
+    timer_seconds INTEGER,
+    temperature_celsius INTEGER
+);
+
+-- 4. Multimedia local
+CREATE TABLE recipe_media (
+    id TEXT PRIMARY KEY,
+    recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+    local_rel_path TEXT NOT NULL,
+    width_px INTEGER NOT NULL,
+    height_px INTEGER NOT NULL,
+    sha256_hash TEXT NOT NULL,
+    is_cover INTEGER NOT NULL DEFAULT 0
+);
+
+-- 5. Catálogo nutricional + densidades culinarias (por 100g de porción comestible)
+CREATE TABLE food_catalog (
+    food_id TEXT PRIMARY KEY,
+    name_es TEXT NOT NULL,
+    aliases_es TEXT NOT NULL,                 -- Sinónimos ("AOVE,aceite de oliva,aceite virgen")
+    density_g_per_ml REAL DEFAULT 1.0,        -- Ej: aceite=0.91, harina=0.55, miel=1.42 (convierte tazas/cucharadas a gramos sin IA)
+    avg_unit_weight_g REAL,                   -- Peso medio por unidad si aplica (ej: 1 huevo M = 55g, 1 diente ajo = 5g)
+    culinary_role TEXT NOT NULL,              -- 'fat', 'sweetener', 'flour', 'protein', 'vegetable', 'spice', 'dairy', 'liquid'
+    flavor_contribution_json TEXT NOT NULL,   -- Aporte base al perfil de sabor (para inferencia determinista de sabor)
+    kcal_100g REAL NOT NULL,
+    protein_g REAL NOT NULL,
+    carbs_g REAL NOT NULL,
+    sugars_g REAL NOT NULL,
+    fat_g REAL NOT NULL,
+    saturated_fat_g REAL NOT NULL,
+    fiber_g REAL NOT NULL,
+    sodium_mg REAL NOT NULL,
+    allergens_json TEXT NOT NULL              -- ["gluten", "milk", "egg", "nuts", ...]
+);
+
+-- 6. Tabla de sustituciones culinarias verificadas (para sugerencias de mejora sin depender de nube)
+CREATE TABLE culinary_substitutions (
+    id TEXT PRIMARY KEY,
+    target_goal TEXT NOT NULL,                -- 'lower_fat', 'gluten_free', 'vegan', 'boost_umami', 'reduce_sugar'
+    from_food_id TEXT,                        -- Ingrediente o rol origen
+    from_culinary_role TEXT,
+    replacement_text_es TEXT NOT NULL,        -- Ej: "Sustituir mitad de la nata por yogur griego natural o leche evaporada"
+    gram_ratio REAL NOT NULL DEFAULT 1.0,
+    technique_note_es TEXT                    -- Ej: "Añadir fuera del fuego para evitar que se corte"
+);
+
+-- 7. Índice léxico FTS5
+CREATE VIRTUAL TABLE recipes_fts USING fts5(
+    recipe_id UNINDEXED,
+    title,
+    ingredients_text,
+    author_note,
+    tags_text,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+
+-- 8. Índice vectorial universal sqlite-vec (256 dimensiones generadas en local por crates/local-embed)
+-- CREATE VIRTUAL TABLE recipes_vec USING vec0(recipe_id TEXT PRIMARY KEY, embedding FLOAT[256]);
+
+-- 9. Proyectos de Libros de Recetas
+CREATE TABLE book_projects (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    subtitle TEXT,
+    dedication TEXT,
+    trim_size TEXT NOT NULL DEFAULT '170x240mm',
+    binding_type TEXT NOT NULL DEFAULT 'hardcover', -- 'hardcover', 'paperback', 'coil'
+    paper_ppi INTEGER NOT NULL DEFAULT 400,
+    structure_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+```
+
+---
+
+## 5. Contratos de Dominio e Interfaz de IA Local en Rust
+
+### 5.1. Estructura Canónica de Receta (`crates/domain`)
+
+```rust
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeDocV1 {
+    pub schema_version: u8, // 1
+    pub id: String,
+    pub title: String,
+    pub author_note: Option<String>,
+    pub servings_base: u8,
+    pub prep_minutes: u16,
+    pub cook_minutes: u16,
+    pub difficulty: Difficulty,
+    pub category: DishCategory,
+    pub flavors: FlavorProfile,
+    pub ingredients: Vec<IngredientItem>,
+    pub steps: Vec<StepItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ScalingMode {
+    Linear,          // factor = target / base
+    SublinearSpice,  // factor = (target / base).powf(0.70)
+    Leavening,       // factor = (target / base).powf(0.85)
+    FixedFrying,     // mantiene base y muestra aviso culinario en UI
+}
+```
+
+### 5.2. Contrato del Plugin Nativo `tauri-plugin-local-ai`
+
+ Los modelos integrados en móviles suelen tener ventanas de contexto reducidas (típicamente ~4.096 tokens por sesión en `FoundationModels` y límites similares más cuotas de batería en `Gemini Nano`). Por tanto, **queda prohibido enviarles prompts largos o recetas múltiples de golpe**.
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LocalAiCapability {
+    AppleFoundationModels, // iOS 26+ con Apple Intelligence activo
+    AndroidGeminiNano,     // Android con AICore / ML Kit GenAI descargado
+    Unavailable(String),   // Hardware antiguo, desactivado por usuario o Web
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum LocalAiError {
+    NotSupported,
+    BatteryQuotaExceeded,  // Específico de Android AICore: activar fallback heurístico inmediato
+    ContextWindowExceeded, // > ~3.500 tokens de entrada+salida
+    SchemaValidationFailed(String),
+}
+
+pub trait OnDeviceAssistant {
+    fn capability(&self) -> LocalAiCapability;
+    /// Máximo 2.500 caracteres de entrada OCR limpia -> devuelve borrador estructurado
+    fn structure_ocr_recipe(&self, clean_ocr_text: &str) -> Result<RecipeDocV1, LocalAiError>;
+    /// Redacta o pulimenta sugerencias partiendo de las sustituciones deterministas ya calculadas
+    fn polish_improvement_tips(&self, recipe: &RecipeDocV1, rule_hints: &[String]) -> Result<Vec<String>, LocalAiError>;
+    /// Ordena un lote compacto (máx. 60 líneas "id|título|categoría") en capítulos para el libro
+    fn organize_book_chapters(&self, compact_catalog: &str, user_theme: &str) -> Result<BookOutline, LocalAiError>;
+}
+```
+
+---
+
+## 6. Pipelines 100 % Locales Detallados
+
+### 6.1. Escaneo, Importación y Clasificación en Cascada (Coste 0 €)
+1. **Importación por URL (`crates/importer`):**
+   * Descarga el HTML directamente desde el dispositivo y extrae `application/ld+json` (`schema.org/Recipe`) o microdatos. No requiere siquiera despertar la NPU del teléfono.
+2. **Escaneo de Foto / Libro / Manuscrito:**
+   * **Paso 1 (OCR Nativo):** `VisionKit` (iOS) o `ML Kit Text Recognition` (Android) extrae bloques de texto con sus coordenadas espaciales `(x, y, width, height)` para no mezclar columnas de ingredientes con columnas de preparación.
+   * **Paso 2 (Intento con LLM del Sistema Operativo):**
+     * Si `capability()` es `AppleFoundationModels` (usando `@Generable` en Swift) o `AndroidGeminiNano` (usando prompt estructurado corto en Kotlin), el modelo convierte el texto OCR en `RecipeDocV1` en ~1–3 segundos.
+   * **Paso 3 (Fallback Determinista en Rust — `crates/heuristic-nlp`):**
+     * Si el teléfono es antiguo o Android reporta `BatteryQuotaExceeded`, entra el parser en Rust:
+       * Detecta líneas de ingredientes mediante gramática PEG/regex de cantidades (`1/2`, `250 g`, `2 cdas`, `una pizca de`) y coincidencias contra `food_catalog`.
+       * Extrae tiempos (`25 min`, `media hora` -> `timer_seconds`) y temperaturas (`180 ºC`, `horno fuerte`) en los párrafos de pasos.
+       * Infiere el `FlavorProfile` y la categoría sumando los pesos relativos de `flavor_contribution_json` del catálogo local.
+   * **Paso 4 (Revisión Rápida en UI):** Abre siempre la tarjeta pre-rellenada para que el usuario confirme o retoque en 5 segundos antes de guardar.
+
+### 6.2. Análisis Nutricional y Conversión de Medidas sin Alucinaciones (`crates/nutrition`)
+Ningún LLM (ni local ni remoto) realiza operaciones matemáticas nutricionales:
+1. **Normalización a gramos determinista:**
+   * Si la receta ya está en `g` o `kg`, conversión directa.
+   * Si está en volumen casero (`cucharada` = 15 ml, `cucharadita` = 5 ml, `vaso/taza` = 240 ml), Rust multiplica el volumen por `density_g_per_ml` del ingrediente en `food_catalog` (ej. 1 taza de harina = $240 \times 0.55 = 132\text{ g}$; 1 cucharada de AOVE = $15 \times 0.91 = 13.6\text{ g}$).
+   * Si está en unidades (`2 huevos`, `3 dientes de ajo`), multiplica por `avg_unit_weight_g`.
+2. **Suma exacta de macronutrientes y alérgenos:**
+   $$\text{Macro}_{\text{ración}} = \frac{1}{\text{servings\_base}} \sum_{i=1}^{n} \left( \frac{\text{gramos}_i}{100.0} \times \text{Macro}_{100\text{g}, i} \right)$$
+3. **Sugerencias de Mejora Híbridas (Motor Experto + Redacción Local):**
+   * Al pulsar *"Hacer más ligera"*, *"Sin gluten"*, *"Potenciar umami"* o *"Reducir azúcar"*, Rust cruza los ingredientes de la receta con la tabla verificada `culinary_substitutions` e identifica dónde viene el exceso calórico o el alérgeno real (ej. *"El 62 % de la grasa saturada proviene de los 200 ml de nata"*).
+   * Si el móvil tiene LLM local activo, le pasa esos hechos verificados en un prompt de 300 tokens solo para redactar una sugerencia natural adaptada a los pasos del plato; si no hay LLM local, muestra directamente las tarjetas de sustitución técnica verificada. Se guarda como **Variante** sin sobrescribir el original.
+
+### 6.3. Búsqueda en Lenguaje Directo 100 % en el Dispositivo (`crates/local-embed` + `crates/db`)
+Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos con toque picante"*:
+1. **Extractor de filtros explícitos en Rust (< 1 ms):** Convierte restricciones duras a cláusulas SQL (`total_minutes <= 25`, `spicy >= 2`, banderas dietéticas como `sin gluten` / `vegetariano`).
+2. **Vectorización local unificada (`candle`):** Al guardar una receta (y al escribir una búsqueda), `crates/local-embed` genera un vector normalizado `FLOAT[256]` en ~15–40 ms en CPU móvil o WebAssembly.
+3. **Fusión Híbrida RRF (`Reciprocal Rank Fusion`):** Cruza los resultados de `recipes_fts` (BM25 léxico) y `recipes_vec` (distancia coseno en `sqlite-vec`) aplicando los filtros SQL. Sin red, instantáneo y consistente entre iOS, Android y Web.
+
+### 6.4. Seguridad Biométrica, Compartición Cifrada y Backups
+* **Biometría y Passkeys:**
+  * Desbloqueo de bóveda local y credenciales de backup mediante FaceID / TouchID (iOS Keychain) y Huella / Rostro (Android Keystore). En la Web minimalista, soporte **WebAuthn** y emparejamiento por QR firmado en local.
+* **Compartición E2EE sobre Almacenamiento Estático:**
+  * El cliente comprime `RecipeDocV1` + foto WebP (`zstd`), lo cifra con `XChaCha20-Poly1305` usando una clave efímera `K` de 256 bits y sube el archivo cifrado a `POST /v1/share`.
+  * El enlace compartido tiene la forma `https://tu-dominio.app/s/{id}#{base64url(K)}`. La PWA descarga el blob y lo descifra en el navegador con `wasm-web`.
+* **Copias de Seguridad Soberanas:**
+  * Snapshot consistente de SQLite + imágenes deduplicadas exportable automáticamente a **iCloud Drive**, **Google Drive**, servidor propio **WebDAV** (NAS doméstico / Nextcloud), bucket **S3 del usuario** o archivo `.recetario.zip`.
+
+### 6.5. Confección e Impresión de Libros de Recetas (`crates/book-engine`)
+1. **Selección y Curaduría Local:**
+   * Algoritmo base en Rust agrupa y puntúa recetas según filtros del usuario (autor familiar, valoración, frecuencia de cocinado, equilibrio entre entrantes/principales/postres).
+   * Si el dispositivo dispone de LLM local, procesa el índice compacto en lotes de <= 50 títulos (respetando el techo de 4.096 tokens) para proponer títulos de capítulos cálidos y un orden gastronómico coherente, además de normalizar abreviaturas receta por receta sin tocar las notas familiares (`author_note`).
+2. **Preimpresión y Compilación Typst en el Dispositivo:**
+   * Verifica resolución efectiva de cada foto ($\text{DPI} \ge 220$ a tamaño real en milímetros) y adapta automáticamente la plantilla si una foto antigua tiene baja resolución.
+   * Compila localmente `interior.pdf` (con sangrado de `3mm`, margen interior *gutter* adaptado a tapa dura o espiral, control de viudas/huérfanas e índice alfabético automático por ingrediente).
+   * Calcula el grosor exacto del lomo según el número final de páginas y el gramaje (`paper_ppi`) y compila `cover.pdf`.
+3. **Impresión y Encuadernación:**
+   * **Modo Directo Gratuito:** Exporta los PDFs de imprenta listos para llevar a una encuadernadora local o imprimir en casa.
+   * **Modo 1-Clic (Opcional):** Sube los dos PDFs generados a través del `relay-server` hacia una API Print-on-Demand (ej. Lulu Print API o Gelato API) previo pago en Stripe Checkout.
+
+---
+
+## 7. Especificación del Backend Mínimo Ciego (`crates/relay-server`)
+
+Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuario ni lectura de recetas en texto plano:
+
+| Método y Ruta | Función | Datos que ve el Servidor |
+|---|---|---|
+| `POST /v1/share` | Guarda un blob cifrado (máx. 5 MB, protegido con Proof-of-Work ligero o rate-limit por IP/attestation) en Cloudflare R2 | Bytes cifrados opacos + tamaño + TTL |
+| `GET /v1/share/{id}` | Devuelve el blob cifrado (servido vía caché CDN de Cloudflare) | Bytes cifrados opacos |
+| `POST /v1/mailbox/{box_id}` | Permite a familiares enviar recetas cifradas con la clave pública de un "Libro Colaborativo" | Bytes cifrados opacos |
+| `POST /v1/print/quote` | Consulta coste de impresión + envío a Lulu/Gelato según `page_count`, formato y código postal | Metadatos físicos del libro (páginas, tamaño, país) |
+| `POST /v1/print/checkout` | Inicia Stripe Checkout y, tras confirmación de pago, entrega URLs temporales de `interior.pdf` y `cover.pdf` a la imprenta | PDFs temporales solo para fabricación (borrado automático en 72 h) |
+
+---
+
+## 8. Diseño de Interfaz (UI Minimalista, Funcional y Familiar)
+
+* **Estética:** Papel cálido `#FAF8F5`, tinta `#1C1917`, jerarquía tipográfica editorial clara, botones amplios pensados para todas las edades de la familia. Indicador discreto de privacidad ("100 % en tu dispositivo").
+* **4 Vistas Principales:**
+  1. **Recetario:** Buscador único en lenguaje natural + filtros rápidos en un toque (*< 20 min*, *Cuchara*, *Postres de casa*).
+  2. **Capturar (`+`):** *Escanear foto/manuscrito*, *Pegar enlace web*, *Escribir receta*.
+  3. **Ficha y Modo Cocina ("Manos Sucias"):** Escalado inteligente de raciones, desglose nutricional claro con cobertura de ingredientes, botón *"Sugerir variante"* y modo pantalla encendida con pasos grandes y temporizadores integrados.
+  4. **Estudio del Libro y Copias:** Asistente de maquetación con vista previa real generada por Typst, descarga de PDFs de imprenta y configuración de backup automático (iCloud / Drive / WebDAV / ZIP).
+
+---
+
+## 9. Plan de Implementación por Fases para el Agente (Orden Estricto)
+
+> **Regla de ejecución para el agente:** Prohibido usar `.unwrap()` o `.expect()` fuera de tests; usar `thiserror` en librerías. No avanzar a la fase `N+1` hasta que `cargo test --workspace` y `cargo clippy --workspace -- -D warnings` estén limpios en la fase `N`.
+
+* **Fase 1 — Dominio, Catálogo Nutricional y Parser Heurístico (`domain`, `db`, `nutrition`, `heuristic-nlp`):**
+  * Esquema SQLite completo, semilla inicial de `food_catalog` (con densidades g/ml y pesos por unidad) y `culinary_substitutions`, cálculo nutricional determinista, escalado no lineal y parser en Rust capaz de estructurar texto OCR de recetas sin ningún LLM.
+  * *Verificación:* Suite de tests con 20 textos reales de recetas caseras en español (con medidas como *"1 vaso"*, *"2 cdas"*, *"pizca"*) validando estructuración, gramos y cálculo exacto de calorías/alérgenos.
+* **Fase 2 — Búsqueda Semántica Local e Importador Web (`local-embed`, `importer`):**
+  * Integrar `candle` con un modelo multilingüe cuantizado pequeño generando embeddings `FLOAT[256]`, conectar `sqlite-vec` + `FTS5` con fusión RRF, e implementar el extractor `schema.org/Recipe` desde HTML.
+  * *Verificación:* Tests de búsqueda semántica offline (*"algo caliente para un día de lluvia"* encontrando guisos/sopas sin coincidencia exacta de palabras) ejecutándose en menos de 50 ms por consulta.
+* **Fase 3 — Plugins Móviles de IA Nativa y Seguridad (`tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security`):**
+  * Implementar OCR nativo (`VisionKit` / `ML Kit Text`), puente hacia `FoundationModels` (`@Generable` en Swift) y `ML Kit GenAI` (Gemini Nano en Kotlin) con fallback automático a `heuristic-nlp` si el dispositivo no es compatible o excede cuota de batería, más Keychain/Keystore biométrico.
+  * *Verificación:* Tests de contrato del trait `OnDeviceAssistant` simulando los tres estados (`Available`, `BatteryQuotaExceeded`, `Unavailable`).
+* **Fase 4 — Cifrado E2EE, Backups, WebAssembly y Relay Ciego (`crypto`, `sync-backup`, `wasm-web`, `relay-server`):**
+  * Cifrado `XChaCha20-Poly1305` con clave en `#fragment`, buzón colaborativo con clave pública, snapshots `.tar.zst` + cliente WebDAV, compilación Wasm para la PWA y micro-servidor `Axum` para R2.
+  * *Verificación:* Test end-to-end donde el servidor almacena un share y se comprueba que sin el fragmento `#K` los bytes son indistinguibles de ruido aleatorio, mientras `wasm-web` lo reconstruye intacto.
+* **Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst (`ui-shared`, `tauri-app`, `web-pwa`, `book-engine`):**
+  * Construir las 4 vistas minimalistas, Modo Cocina con *WakeLock* y temporizadores, motor Typst embebido con auditoría de DPI, cálculo dinámico de lomo (`interior.pdf` + `cover.pdf`) y conector opcional Print-on-Demand.
+  * *Verificación:* Generación local en menos de 2 segundos de un libro de prueba de 20 recetas verificando dimensiones exactas de sangrado y lomo en los PDFs resultantes.

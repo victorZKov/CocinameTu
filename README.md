@@ -1,0 +1,90 @@
+# CocinameTu
+
+**Recetario familiar y editor de libros de cocina *Local-First & Zero-Cloud-AI*, escrito en Rust.**  
+*Local-First & Zero-Cloud-AI family recipe manager and print-ready cookbook publisher built in Rust.*
+
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](./Cargo.toml)
+
+---
+
+## Filosofía / Core Philosophy
+
+**CocinameTu** nace para digitalizar manuscritos culinarios familiares, analizarlos nutricionalmente sin alucinaciones, sugerir adaptaciones gastronómicas, compartirlos con cifrado de extremo a extremo e imprimir libros físicos con calidad editorial **sin depender de APIs de IA en la nube ni pagar tokens**.
+
+1. **Zero-Cloud-AI:** Cero llamadas a OpenAI, Anthropic, Gemini Cloud o LLMs remotos. Todo procesamiento léxico, nutricional, sensorial y semántico ocurre en el dispositivo.
+2. **Local-First estricto:** La fuente de verdad es un archivo SQLite local en tu dispositivo (`rusqlite` + FTS5 + `sqlite-vec`). Funciona 100 % offline.
+3. **Nutrición y escalado sin alucinaciones:** Ningún modelo generativo hace cuentas nutricionales. La conversión de medidas caseras españolas (*"2 cdas de AOVE"*, *"1/2 vaso de leche"*, *"1 pizca de azafrán"*) a gramos, el cálculo de macros/alérgenos y el escalado no lineal de raciones son 100 % deterministas en Rust.
+4. **Degradación elegante:** En dispositivos antiguos o Web sin NPU del sistema operativo, el parser determinista `heuristic-nlp` estructura texto OCR sucio o manuscritos en español directamente a `RecipeDocV1`.
+5. **Privacidad E2EE y edición impresa:** Compartición cifrada en cliente (`XChaCha20-Poly1305` con clave en `#fragment`) y maquetación local de PDFs listos para imprenta (`typst`).
+
+> **English summary:** CocinameTu is an offline-first, privacy-preserving family recipe manager and print-on-demand cookbook engine written in Rust. All OCR structuring, Spanish household measure conversions, nutritional & allergen calculations, non-linear serving scaling, and search run 100% locally on-device with zero cloud AI dependencies.
+
+---
+
+## Arquitectura de Crates (Rust Core)
+
+Toda la lógica de dominio vive en un workspace modular de Rust (ver especificación completa en [`SPEC.md`](./SPEC.md)):
+
+```text
+CocinameTu/
+├── Cargo.toml                  # Workspace raíz con dependencias centralizadas
+├── SPEC.md                     # Especificación arquitectónica completa
+├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
+├── progress.md                 # Estado actualizado del roadmap por fases
+├── assets/
+│   └── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones)
+└── crates/
+    ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
+    ├── db/                     # SQLite (rusqlite bundled), migraciones y búsqueda FTS5 sin acentos
+    ├── nutrition/              # Conversión de medidas caseras a gramos, macros, alérgenos y mejoras
+    ├── heuristic-nlp/          # Parser determinista de texto OCR/manuscritos en español (sin LLM)
+    └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite + importador CSV BEDCA/USDA
+```
+
+*(Los crates de fases posteriores — `local-embed`, `importer`, `crypto`, `sync-backup`, `book-engine`, `wasm-web`, `relay-server` y apps Svelte 5 / Tauri v2 — se incorporan incrementalmente según [`progress.md`](./progress.md)).*
+
+---
+
+## Inicio Rápido / Quick Start
+
+### Requisitos
+- **Rust** `1.80+` (`rustup`, `cargo`, `rustfmt`, `clippy`). No requiere instalar SQLite en el sistema gracias a `rusqlite` con `bundled`.
+
+### Compilar, regenerar semilla y ejecutar tests
+
+```bash
+# 1. Regenerar (opcional) el catálogo nutricional SQLite desde crates/seed-builder
+cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite
+
+# 2. Ampliar (opcional) la semilla importando un CSV compatible con BEDCA / USDA
+# cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite --import-foods-csv ruta/bedca.csv
+
+# 3. Verificar formato, linter estricto y batería completa de tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## Estado del Roadmap
+
+Consulta el desglose detallado en [`progress.md`](./progress.md):
+
+- [x] **Fase 0:** Inicialización limpia del workspace, higiene Open Source y CI en runner local.
+- [x] **Fase 1:** Dominio (`RecipeDocV1`), escalado no lineal, SQLite + FTS5 sin tildes, catálogo nutricional español/mediterráneo, motor nutricional determinista y parser OCR `heuristic-nlp` validado contra 20 recetas caseras reales.
+- [ ] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `sqlite-vec` + fusión RRF) e importador Web `schema.org/Recipe`.
+- [ ] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO y seguridad biométrica.
+- [ ] **Fase 4:** Cifrado E2EE (`XChaCha20-Poly1305`), snapshots `.tar.zst` / WebDAV, `wasm-web` y `relay-server` ciego.
+- [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).
+
+---
+
+## Contribuir / Contributing
+
+Lee [`CONTRIBUTING.md`](./CONTRIBUTING.md) y [`AGENTS.md`](./AGENTS.md) antes de abrir un Pull Request.
+
+## Licencia / License
+
+Distribuido bajo doble licencia **[MIT](./LICENSE-MIT) OR [Apache-2.0](./LICENSE-APACHE)**, a tu elección.

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/db",
+    "crates/nutrition",
+    "crates/heuristic-nlp",
+    "crates/seed-builder",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80"
+repository = "https://github.com/victorZKov/CocinameTu"
+
+[workspace.dependencies]
+csv = "1.3.1"
+regex = "1.11.1"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+thiserror = "2.0.11"
+uuid = { version = "1.13.1", features = ["v7", "serde"] }
+
+# Internal workspace crates
+recetario-db = { path = "crates/db" }
+recetario-domain = { path = "crates/domain" }
+recetario-heuristic-nlp = { path = "crates/heuristic-nlp" }
+recetario-nutrition = { path = "crates/nutrition" }
+seed-builder = { path = "crates/seed-builder" }

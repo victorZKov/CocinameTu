@@ -1,0 +1,1030 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
+)]
+
+use std::path::Path;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use recetario_domain::{
+    new_uuid_v7, CulinaryRole, CulinarySubstitution, Difficulty, DishCategory, DomainError,
+    ExtractionEngine, FlavorProfile, FlavorWeights, FoodCatalogEntry, IngredientItem, RecipeDocV1,
+    ScalingMode, SourceType, StepItem, SubstitutionGoal, RECIPE_SCHEMA_VERSION_V1,
+};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
+const CURRENT_SCHEMA_VERSION: i32 = 1;
+
+const FTS_STOPWORDS_ES: &[&str] = &[
+    "a", "al", "con", "de", "del", "el", "en", "la", "las", "lo", "los", "o", "para", "por", "sin",
+    "un", "una", "unas", "unos", "y",
+];
+
+/// Errores tipados y serializables de la capa de persistencia SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum DbError {
+    #[error("error de dominio: {0}")]
+    Domain(#[from] DomainError),
+
+    #[error("error de SQLite: {0}")]
+    Sqlite(String),
+
+    #[error("error de serialización JSON: {0}")]
+    Serialization(String),
+
+    #[error("valor numérico fuera de rango en columna '{column}': {detail}")]
+    NumericConversion { column: String, detail: String },
+
+    #[error("valor inválido para family_rating ({0}): debe estar entre 1 y 5")]
+    InvalidRating(u8),
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for DbError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Serialization(err.to_string())
+    }
+}
+
+/// Datos de entrada para guardar o actualizar una receta de forma transaccional.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveRecipeInput {
+    pub doc: RecipeDocV1,
+    pub source_type: SourceType,
+    pub source_url: Option<String>,
+    pub extraction_engine: ExtractionEngine,
+    pub dietary_flags: Vec<String>,
+    pub nutrition_per_serving_json: Option<String>,
+    pub family_rating: Option<u8>,
+    pub tags: Vec<String>,
+    pub timestamp_unix: Option<i64>,
+}
+
+impl SaveRecipeInput {
+    pub fn from_doc(doc: RecipeDocV1) -> Self {
+        Self {
+            doc,
+            source_type: SourceType::Manual,
+            source_url: None,
+            extraction_engine: ExtractionEngine::RustHeuristic,
+            dietary_flags: Vec::new(),
+            nutrition_per_serving_json: None,
+            family_rating: None,
+            tags: Vec::new(),
+            timestamp_unix: None,
+        }
+    }
+}
+
+/// Receta hidratada desde SQLite con todos sus metadatos, ingredientes y pasos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredRecipe {
+    pub doc: RecipeDocV1,
+    pub slug: String,
+    pub source_type: SourceType,
+    pub source_url: Option<String>,
+    pub extraction_engine: ExtractionEngine,
+    pub total_minutes: u16,
+    pub dietary_flags: Vec<String>,
+    pub nutrition_per_serving_json: Option<String>,
+    pub times_cooked: u32,
+    pub family_rating: Option<u8>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Resultado de búsqueda léxica FTS5 ordenado por relevancia BM25.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FtsSearchHit {
+    pub recipe_id: String,
+    pub title: String,
+    pub dish_category: DishCategory,
+    pub total_minutes: u16,
+    pub bm25_score: f64,
+}
+
+/// Envoltorio seguro sobre la conexión local SQLite.
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// Abre (o crea) un archivo SQLite en disco, activa `foreign_keys` y aplica migraciones.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let conn = Connection::open(path)?;
+        let mut db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    /// Abre un archivo SQLite existente en modo solo lectura (ej. `assets/nutrition_seed.sqlite`).
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Crea una base de datos SQLite en memoria con todas las migraciones aplicadas.
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        let mut db = Self { conn };
+        db.configure_and_migrate()?;
+        Ok(db)
+    }
+
+    /// Referencia de solo lectura a la conexión subyacente.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    fn configure_and_migrate(&mut self) -> Result<(), DbError> {
+        self.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at INTEGER NOT NULL
+             );",
+        )?;
+
+        let current_version: i32 = self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?;
+
+        if current_version < CURRENT_SCHEMA_VERSION {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V1_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![CURRENT_SCHEMA_VERSION, current_unix_timestamp()],
+            )?;
+            tx.commit()?;
+        }
+
+        Ok(())
+    }
+
+    /// Importa transaccionalmente `food_catalog` y `culinary_substitutions` desde un archivo SQLite semilla.
+    pub fn import_seed_from_sqlite(
+        &mut self,
+        seed_path: impl AsRef<Path>,
+    ) -> Result<(usize, usize), DbError> {
+        let seed_db = Self::open_readonly(seed_path)?;
+        let foods = seed_db.list_food_catalog()?;
+        let subs = seed_db.list_culinary_substitutions(None)?;
+        let foods_count = self.upsert_food_catalog(&foods)?;
+        let subs_count = self.upsert_culinary_substitutions(&subs)?;
+        Ok((foods_count, subs_count))
+    }
+
+    /// Inserta o actualiza un lote de alimentos en `food_catalog` dentro de una única transacción.
+    pub fn upsert_food_catalog(&mut self, entries: &[FoodCatalogEntry]) -> Result<usize, DbError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO food_catalog (
+                    food_id, name_es, aliases_es, density_g_per_ml, avg_unit_weight_g,
+                    culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15, ?16
+                 )
+                 ON CONFLICT(food_id) DO UPDATE SET
+                    name_es = excluded.name_es,
+                    aliases_es = excluded.aliases_es,
+                    density_g_per_ml = excluded.density_g_per_ml,
+                    avg_unit_weight_g = excluded.avg_unit_weight_g,
+                    culinary_role = excluded.culinary_role,
+                    flavor_contribution_json = excluded.flavor_contribution_json,
+                    kcal_100g = excluded.kcal_100g,
+                    protein_g = excluded.protein_g,
+                    carbs_g = excluded.carbs_g,
+                    sugars_g = excluded.sugars_g,
+                    fat_g = excluded.fat_g,
+                    saturated_fat_g = excluded.saturated_fat_g,
+                    fiber_g = excluded.fiber_g,
+                    sodium_mg = excluded.sodium_mg,
+                    allergens_json = excluded.allergens_json",
+            )?;
+
+            for entry in entries {
+                let aliases_csv = entry.aliases_es.join(",");
+                let flavor_json = serde_json::to_string(&entry.flavor_contribution)?;
+                let allergens_json = serde_json::to_string(&entry.allergens)?;
+                stmt.execute(params![
+                    entry.food_id,
+                    entry.name_es,
+                    aliases_csv,
+                    entry.density_g_per_ml,
+                    entry.avg_unit_weight_g,
+                    entry.culinary_role.as_str(),
+                    flavor_json,
+                    entry.kcal_100g,
+                    entry.protein_g,
+                    entry.carbs_g,
+                    entry.sugars_g,
+                    entry.fat_g,
+                    entry.saturated_fat_g,
+                    entry.fiber_g,
+                    entry.sodium_mg,
+                    allergens_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    /// Lee todas las entradas del catálogo nutricional ordenadas por `food_id`.
+    pub fn list_food_catalog(&self) -> Result<Vec<FoodCatalogEntry>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT food_id, name_es, aliases_es, COALESCE(density_g_per_ml, 1.0), avg_unit_weight_g,
+                    culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+             FROM food_catalog
+             ORDER BY food_id ASC",
+        )?;
+
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(decode_food_row(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Obtiene un alimento concreto por su `food_id`.
+    pub fn get_food_by_id(&self, food_id: &str) -> Result<Option<FoodCatalogEntry>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT food_id, name_es, aliases_es, COALESCE(density_g_per_ml, 1.0), avg_unit_weight_g,
+                    culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+             FROM food_catalog
+             WHERE food_id = ?1",
+        )?;
+
+        let mut rows = stmt.query(params![food_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(decode_food_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Inserta o actualiza reglas verificadas en `culinary_substitutions` de forma transaccional.
+    pub fn upsert_culinary_substitutions(
+        &mut self,
+        substitutions: &[CulinarySubstitution],
+    ) -> Result<usize, DbError> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO culinary_substitutions (
+                    id, target_goal, from_food_id, from_culinary_role,
+                    replacement_text_es, gram_ratio, technique_note_es
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    target_goal = excluded.target_goal,
+                    from_food_id = excluded.from_food_id,
+                    from_culinary_role = excluded.from_culinary_role,
+                    replacement_text_es = excluded.replacement_text_es,
+                    gram_ratio = excluded.gram_ratio,
+                    technique_note_es = excluded.technique_note_es",
+            )?;
+
+            for sub in substitutions {
+                let role_str = sub.from_culinary_role.map(|r| r.as_str().to_string());
+                stmt.execute(params![
+                    sub.id,
+                    sub.target_goal.as_str(),
+                    sub.from_food_id,
+                    role_str,
+                    sub.replacement_text_es,
+                    sub.gram_ratio,
+                    sub.technique_note_es,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(substitutions.len())
+    }
+
+    /// Lista las reglas de sustitución culinaria, opcionalmente filtradas por objetivo (`target_goal`).
+    pub fn list_culinary_substitutions(
+        &self,
+        goal: Option<SubstitutionGoal>,
+    ) -> Result<Vec<CulinarySubstitution>, DbError> {
+        let mut out = Vec::new();
+        if let Some(target_goal) = goal {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, target_goal, from_food_id, from_culinary_role,
+                        replacement_text_es, gram_ratio, technique_note_es
+                 FROM culinary_substitutions
+                 WHERE target_goal = ?1
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query(params![target_goal.as_str()])?;
+            while let Some(row) = rows.next()? {
+                out.push(decode_substitution_row(row)?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, target_goal, from_food_id, from_culinary_role,
+                        replacement_text_es, gram_ratio, technique_note_es
+                 FROM culinary_substitutions
+                 ORDER BY id ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                out.push(decode_substitution_row(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Guarda o actualiza una receta completa (`recipes`, `recipe_ingredients`, `recipe_steps`, `recipes_fts`)
+    /// en una única transacción atómica.
+    pub fn save_recipe(&mut self, input: &SaveRecipeInput) -> Result<StoredRecipe, DbError> {
+        input.doc.validate()?;
+        if let Some(rating) = input.family_rating {
+            if !(1..=5).contains(&rating) {
+                return Err(DbError::InvalidRating(rating));
+            }
+        }
+
+        let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
+        let slug = input.doc.slug();
+        let flavor_json = serde_json::to_string(&input.doc.flavors)?;
+        let dietary_json = serde_json::to_string(&input.dietary_flags)?;
+        let raw_json = serde_json::to_string(&input.doc)?;
+
+        let tx = self.conn.transaction()?;
+
+        let existing_meta: Option<(i64, u32)> = tx
+            .query_row(
+                "SELECT created_at, times_cooked FROM recipes WHERE id = ?1",
+                params![input.doc.id],
+                |row| {
+                    let created: i64 = row.get(0)?;
+                    let cooked: u32 = row.get(1)?;
+                    Ok((created, cooked))
+                },
+            )
+            .optional()?;
+
+        let (created_at, times_cooked) = existing_meta.unwrap_or((now, 0));
+
+        tx.execute(
+            "INSERT INTO recipes (
+                id, slug, title, author_note, source_type, source_url, extraction_engine,
+                servings_base, prep_minutes, cook_minutes, difficulty, dish_category,
+                flavor_profile_json, dietary_flags_json, nutrition_per_serving_json,
+                times_cooked, family_rating, raw_json, created_at, updated_at, deleted_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20, NULL
+             )
+             ON CONFLICT(id) DO UPDATE SET
+                slug = excluded.slug,
+                title = excluded.title,
+                author_note = excluded.author_note,
+                source_type = excluded.source_type,
+                source_url = excluded.source_url,
+                extraction_engine = excluded.extraction_engine,
+                servings_base = excluded.servings_base,
+                prep_minutes = excluded.prep_minutes,
+                cook_minutes = excluded.cook_minutes,
+                difficulty = excluded.difficulty,
+                dish_category = excluded.dish_category,
+                flavor_profile_json = excluded.flavor_profile_json,
+                dietary_flags_json = excluded.dietary_flags_json,
+                nutrition_per_serving_json = excluded.nutrition_per_serving_json,
+                family_rating = excluded.family_rating,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
+            params![
+                input.doc.id,
+                slug,
+                input.doc.title,
+                input.doc.author_note,
+                input.source_type.as_str(),
+                input.source_url,
+                input.extraction_engine.as_str(),
+                i64::from(input.doc.servings_base),
+                i64::from(input.doc.prep_minutes),
+                i64::from(input.doc.cook_minutes),
+                input.doc.difficulty.as_str(),
+                input.doc.category.as_str(),
+                flavor_json,
+                dietary_json,
+                input.nutrition_per_serving_json,
+                i64::from(times_cooked),
+                input.family_rating.map(i64::from),
+                raw_json,
+                created_at,
+                now,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM recipe_ingredients WHERE recipe_id = ?1",
+            params![input.doc.id],
+        )?;
+        {
+            let mut ing_stmt = tx.prepare(
+                "INSERT INTO recipe_ingredients (
+                    id, recipe_id, sort_order, display_text, canonical_food_id,
+                    quantity_value, quantity_unit, normalized_grams, scaling_mode, optional
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+
+            for (idx, ing) in input.doc.ingredients.iter().enumerate() {
+                let sort_order = i64::try_from(idx).map_err(|e| DbError::NumericConversion {
+                    column: "sort_order".to_string(),
+                    detail: e.to_string(),
+                })?;
+                ing_stmt.execute(params![
+                    ing.id,
+                    input.doc.id,
+                    sort_order,
+                    ing.display_text,
+                    ing.canonical_food_id,
+                    ing.quantity_value,
+                    ing.quantity_unit,
+                    ing.normalized_grams,
+                    ing.scaling_mode.as_str(),
+                    i64::from(u8::from(ing.optional)),
+                ])?;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM recipe_steps WHERE recipe_id = ?1",
+            params![input.doc.id],
+        )?;
+        {
+            let mut step_stmt = tx.prepare(
+                "INSERT INTO recipe_steps (
+                    id, recipe_id, step_number, instruction, timer_seconds, temperature_celsius
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+
+            for step in &input.doc.steps {
+                step_stmt.execute(params![
+                    new_uuid_v7(),
+                    input.doc.id,
+                    i64::from(step.step_number),
+                    step.instruction,
+                    step.timer_seconds.map(i64::from),
+                    step.temperature_celsius.map(i64::from),
+                ])?;
+            }
+        }
+
+        let ingredients_text = input
+            .doc
+            .ingredients
+            .iter()
+            .map(|i| i.display_text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut all_tags = input.tags.clone();
+        all_tags.extend(input.dietary_flags.iter().cloned());
+        all_tags.push(input.doc.category.as_str().to_string());
+        let tags_text = all_tags.join(" ");
+
+        tx.execute(
+            "DELETE FROM recipes_fts WHERE recipe_id = ?1",
+            params![input.doc.id],
+        )?;
+        tx.execute(
+            "INSERT INTO recipes_fts (recipe_id, title, ingredients_text, author_note, tags_text)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                input.doc.id,
+                input.doc.title,
+                ingredients_text,
+                input.doc.author_note.as_deref().unwrap_or(""),
+                tags_text,
+            ],
+        )?;
+
+        tx.commit()?;
+
+        let total_minutes = input
+            .doc
+            .prep_minutes
+            .saturating_add(input.doc.cook_minutes);
+        Ok(StoredRecipe {
+            doc: input.doc.clone(),
+            slug,
+            source_type: input.source_type,
+            source_url: input.source_url.clone(),
+            extraction_engine: input.extraction_engine,
+            total_minutes,
+            dietary_flags: input.dietary_flags.clone(),
+            nutrition_per_serving_json: input.nutrition_per_serving_json.clone(),
+            times_cooked,
+            family_rating: input.family_rating,
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    /// Recupera una receta activa por su `id`, reconstruyendo ingredientes y pasos desde sus tablas normalizadas.
+    pub fn get_recipe(&self, recipe_id: &str) -> Result<Option<StoredRecipe>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, title, author_note, source_type, source_url, extraction_engine,
+                    servings_base, prep_minutes, cook_minutes, total_minutes, difficulty,
+                    dish_category, flavor_profile_json, dietary_flags_json,
+                    nutrition_per_serving_json, times_cooked, family_rating,
+                    created_at, updated_at
+             FROM recipes
+             WHERE id = ?1 AND deleted_at IS NULL",
+        )?;
+
+        let mut rows = stmt.query(params![recipe_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+
+        let id: String = row.get(0)?;
+        let slug: String = row.get(1)?;
+        let title: String = row.get(2)?;
+        let author_note: Option<String> = row.get(3)?;
+        let source_type_str: String = row.get(4)?;
+        let source_url: Option<String> = row.get(5)?;
+        let engine_str: String = row.get(6)?;
+        let servings_i64: i64 = row.get(7)?;
+        let prep_i64: i64 = row.get(8)?;
+        let cook_i64: i64 = row.get(9)?;
+        let total_i64: i64 = row.get(10)?;
+        let difficulty_str: String = row.get(11)?;
+        let category_str: String = row.get(12)?;
+        let flavor_json: String = row.get(13)?;
+        let dietary_json: String = row.get(14)?;
+        let nutrition_json: Option<String> = row.get(15)?;
+        let times_cooked_i64: i64 = row.get(16)?;
+        let family_rating_i64: Option<i64> = row.get(17)?;
+        let created_at: i64 = row.get(18)?;
+        let updated_at: i64 = row.get(19)?;
+
+        let ingredients = self.load_recipe_ingredients(&id)?;
+        let steps = self.load_recipe_steps(&id)?;
+
+        let servings_base = u8::try_from(servings_i64).map_err(|e| DbError::NumericConversion {
+            column: "servings_base".to_string(),
+            detail: e.to_string(),
+        })?;
+        let prep_minutes = u16::try_from(prep_i64).map_err(|e| DbError::NumericConversion {
+            column: "prep_minutes".to_string(),
+            detail: e.to_string(),
+        })?;
+        let cook_minutes = u16::try_from(cook_i64).map_err(|e| DbError::NumericConversion {
+            column: "cook_minutes".to_string(),
+            detail: e.to_string(),
+        })?;
+        let total_minutes = u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
+            column: "total_minutes".to_string(),
+            detail: e.to_string(),
+        })?;
+        let times_cooked =
+            u32::try_from(times_cooked_i64).map_err(|e| DbError::NumericConversion {
+                column: "times_cooked".to_string(),
+                detail: e.to_string(),
+            })?;
+        let family_rating = match family_rating_i64 {
+            Some(v) => Some(u8::try_from(v).map_err(|e| DbError::NumericConversion {
+                column: "family_rating".to_string(),
+                detail: e.to_string(),
+            })?),
+            None => None,
+        };
+
+        let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
+        let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
+
+        let doc = RecipeDocV1 {
+            schema_version: RECIPE_SCHEMA_VERSION_V1,
+            id,
+            title,
+            author_note,
+            servings_base,
+            prep_minutes,
+            cook_minutes,
+            difficulty: Difficulty::from_str(&difficulty_str)?,
+            category: DishCategory::from_str(&category_str)?,
+            flavors,
+            ingredients,
+            steps,
+        };
+
+        Ok(Some(StoredRecipe {
+            doc,
+            slug,
+            source_type: SourceType::from_str(&source_type_str)?,
+            source_url,
+            extraction_engine: ExtractionEngine::from_str(&engine_str)?,
+            total_minutes,
+            dietary_flags,
+            nutrition_per_serving_json: nutrition_json,
+            times_cooked,
+            family_rating,
+            created_at,
+            updated_at,
+        }))
+    }
+
+    /// Lista todas las recetas activas ordenadas de más reciente a más antigua.
+    pub fn list_active_recipes(&self) -> Result<Vec<StoredRecipe>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM recipes WHERE deleted_at IS NULL ORDER BY updated_at DESC, id ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut recipes = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(stored) = self.get_recipe(&id)? {
+                recipes.push(stored);
+            }
+        }
+        Ok(recipes)
+    }
+
+    /// Marca una receta como eliminada (`deleted_at`) y la retira del índice léxico FTS5.
+    pub fn soft_delete_recipe(
+        &mut self,
+        recipe_id: &str,
+        deleted_at_unix: Option<i64>,
+    ) -> Result<bool, DbError> {
+        let ts = deleted_at_unix.unwrap_or_else(current_unix_timestamp);
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute(
+            "UPDATE recipes SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![recipe_id, ts],
+        )?;
+        tx.execute(
+            "DELETE FROM recipes_fts WHERE recipe_id = ?1",
+            params![recipe_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    /// Búsqueda léxica FTS5 insensible a mayúsculas, acentos y diacríticos (`remove_diacritics 2`).
+    pub fn search_recipes_fts(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<FtsSearchHit>, DbError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(fts_expr) = build_fts5_match_expression(raw_query) else {
+            return Ok(Vec::new());
+        };
+
+        let limit_i64 = i64::try_from(limit).unwrap_or(50);
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.title, r.dish_category, r.total_minutes, bm25(recipes_fts, 0.0, 5.0, 2.0, 1.5, 1.0) AS score
+             FROM recipes_fts
+             INNER JOIN recipes r ON r.id = recipes_fts.recipe_id
+             WHERE recipes_fts MATCH ?1 AND r.deleted_at IS NULL
+             ORDER BY score ASC
+             LIMIT ?2",
+        )?;
+
+        let mut rows = stmt.query(params![fts_expr, limit_i64])?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let recipe_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let category_str: String = row.get(2)?;
+            let total_i64: i64 = row.get(3)?;
+            let bm25_score: f64 = row.get(4)?;
+            let total_minutes =
+                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
+                    column: "total_minutes".to_string(),
+                    detail: e.to_string(),
+                })?;
+
+            hits.push(FtsSearchHit {
+                recipe_id,
+                title,
+                dish_category: DishCategory::from_str(&category_str)?,
+                total_minutes,
+                bm25_score,
+            });
+        }
+        Ok(hits)
+    }
+
+    fn load_recipe_ingredients(&self, recipe_id: &str) -> Result<Vec<IngredientItem>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, display_text, canonical_food_id, quantity_value, quantity_unit,
+                    normalized_grams, scaling_mode, optional
+             FROM recipe_ingredients
+             WHERE recipe_id = ?1
+             ORDER BY sort_order ASC",
+        )?;
+        let mut rows = stmt.query(params![recipe_id])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let scaling_str: String = row.get(6)?;
+            let opt_int: i64 = row.get(7)?;
+            items.push(IngredientItem {
+                id: row.get(0)?,
+                display_text: row.get(1)?,
+                canonical_food_id: row.get(2)?,
+                quantity_value: row.get(3)?,
+                quantity_unit: row.get(4)?,
+                normalized_grams: row.get(5)?,
+                scaling_mode: ScalingMode::from_str(&scaling_str)?,
+                optional: opt_int != 0,
+            });
+        }
+        Ok(items)
+    }
+
+    fn load_recipe_steps(&self, recipe_id: &str) -> Result<Vec<StepItem>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT step_number, instruction, timer_seconds, temperature_celsius
+             FROM recipe_steps
+             WHERE recipe_id = ?1
+             ORDER BY step_number ASC",
+        )?;
+        let mut rows = stmt.query(params![recipe_id])?;
+        let mut steps = Vec::new();
+        while let Some(row) = rows.next()? {
+            let step_i64: i64 = row.get(0)?;
+            let timer_i64: Option<i64> = row.get(2)?;
+            let temp_i64: Option<i64> = row.get(3)?;
+
+            let step_number = u16::try_from(step_i64).map_err(|e| DbError::NumericConversion {
+                column: "step_number".to_string(),
+                detail: e.to_string(),
+            })?;
+            let timer_seconds = match timer_i64 {
+                Some(v) => Some(u32::try_from(v).map_err(|e| DbError::NumericConversion {
+                    column: "timer_seconds".to_string(),
+                    detail: e.to_string(),
+                })?),
+                None => None,
+            };
+            let temperature_celsius = match temp_i64 {
+                Some(v) => Some(u16::try_from(v).map_err(|e| DbError::NumericConversion {
+                    column: "temperature_celsius".to_string(),
+                    detail: e.to_string(),
+                })?),
+                None => None,
+            };
+
+            steps.push(StepItem {
+                step_number,
+                instruction: row.get(1)?,
+                timer_seconds,
+                temperature_celsius,
+            });
+        }
+        Ok(steps)
+    }
+}
+
+fn decode_food_row(row: &rusqlite::Row<'_>) -> Result<FoodCatalogEntry, DbError> {
+    let aliases_raw: String = row.get(2)?;
+    let role_raw: String = row.get(5)?;
+    let flavor_json: String = row.get(6)?;
+    let allergens_json: String = row.get(15)?;
+
+    let aliases_es = aliases_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let flavor_contribution: FlavorWeights = serde_json::from_str(&flavor_json)?;
+    let allergens: Vec<String> = serde_json::from_str(&allergens_json)?;
+
+    Ok(FoodCatalogEntry {
+        food_id: row.get(0)?,
+        name_es: row.get(1)?,
+        aliases_es,
+        density_g_per_ml: row.get(3)?,
+        avg_unit_weight_g: row.get(4)?,
+        culinary_role: CulinaryRole::from_str(&role_raw)?,
+        flavor_contribution,
+        kcal_100g: row.get(7)?,
+        protein_g: row.get(8)?,
+        carbs_g: row.get(9)?,
+        sugars_g: row.get(10)?,
+        fat_g: row.get(11)?,
+        saturated_fat_g: row.get(12)?,
+        fiber_g: row.get(13)?,
+        sodium_mg: row.get(14)?,
+        allergens,
+    })
+}
+
+fn decode_substitution_row(row: &rusqlite::Row<'_>) -> Result<CulinarySubstitution, DbError> {
+    let goal_raw: String = row.get(1)?;
+    let role_opt: Option<String> = row.get(3)?;
+    let from_culinary_role = match role_opt {
+        Some(ref s) if !s.trim().is_empty() => Some(CulinaryRole::from_str(s)?),
+        _ => None,
+    };
+
+    Ok(CulinarySubstitution {
+        id: row.get(0)?,
+        target_goal: SubstitutionGoal::from_str(&goal_raw)?,
+        from_food_id: row.get(2)?,
+        from_culinary_role,
+        replacement_text_es: row.get(4)?,
+        gram_ratio: row.get(5)?,
+        technique_note_es: row.get(6)?,
+    })
+}
+
+/// Construye una expresión `MATCH` de FTS5 segura (sin posibilidad de error de sintaxis por signos)
+/// eliminando preposiciones vacías y habilitando prefijos por palabra (`token*`).
+pub fn build_fts5_match_expression(raw_query: &str) -> Option<String> {
+    let raw_tokens: Vec<String> = raw_query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+
+    if raw_tokens.is_empty() {
+        return None;
+    }
+
+    let meaningful: Vec<&String> = raw_tokens
+        .iter()
+        .filter(|tok| !FTS_STOPWORDS_ES.contains(&tok.as_str()))
+        .collect();
+
+    let selected: Vec<&str> = if meaningful.is_empty() {
+        raw_tokens.iter().map(String::as_str).collect()
+    } else {
+        meaningful.into_iter().map(String::as_str).collect()
+    };
+
+    let expr = selected
+        .into_iter()
+        .map(|tok| format!("{tok}*"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+
+    Some(expr)
+}
+
+fn current_unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_doc(title: &str, note: Option<&str>, ingredient_text: &str) -> RecipeDocV1 {
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: title.to_string(),
+            author_note: note.map(ToOwned::to_owned),
+            servings_base: 4,
+            prep_minutes: 15,
+            cook_minutes: 30,
+            difficulty: Difficulty::Medium,
+            category: DishCategory::Main,
+            flavors: FlavorProfile {
+                sweet: 1,
+                salty: 3,
+                sour: 1,
+                bitter: 0,
+                umami: 4,
+                spicy: 1,
+            },
+            ingredients: vec![IngredientItem {
+                id: new_uuid_v7(),
+                display_text: ingredient_text.to_string(),
+                canonical_food_id: Some("aove".to_string()),
+                quantity_value: Some(2.0),
+                quantity_unit: Some("cucharada".to_string()),
+                normalized_grams: Some(27.3),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            }],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Sofreír a fuego lento durante 15 minutos.".to_string(),
+                timer_seconds: Some(900),
+                temperature_celsius: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn transactional_roundtrip_and_virtual_total_minutes() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let doc = sample_doc(
+            "Albóndigas en salsa de azafrán",
+            Some("Receta manuscrita de la abuela María"),
+            "2 cucharadas de AOVE y una pizca de azafrán",
+        );
+        let recipe_id = doc.id.clone();
+
+        let mut input = SaveRecipeInput::from_doc(doc);
+        input.source_type = SourceType::OcrPhoto;
+        input.family_rating = Some(5);
+        input.dietary_flags = vec!["lactose_free".to_string()];
+
+        let saved = db.save_recipe(&input).expect("save recipe");
+        assert_eq!(saved.total_minutes, 45);
+
+        let loaded = db
+            .get_recipe(&recipe_id)
+            .expect("query ok")
+            .expect("recipe exists");
+        assert_eq!(loaded.doc.title, "Albóndigas en salsa de azafrán");
+        assert_eq!(loaded.total_minutes, 45);
+        assert_eq!(loaded.family_rating, Some(5));
+        assert_eq!(loaded.doc.ingredients.len(), 1);
+        assert_eq!(loaded.doc.steps.len(), 1);
+    }
+
+    #[test]
+    fn fts5_search_is_accent_and_punctuation_insensitive() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let doc1 = sample_doc(
+            "Albóndigas ibéricas con pimentón de la Vera",
+            Some("El toque de la abuela"),
+            "500 g de carne picada, 1 cdta de pimentón dulce",
+        );
+        let doc2 = sample_doc(
+            "Crema fría de melón con jamón",
+            None,
+            "1 kg de melón maduro y virutas de jamón serrano",
+        );
+
+        db.save_recipe(&SaveRecipeInput::from_doc(doc1))
+            .expect("save 1");
+        db.save_recipe(&SaveRecipeInput::from_doc(doc2))
+            .expect("save 2");
+
+        // Búsqueda sin tildes encuentra texto con tildes
+        let hits = db
+            .search_recipes_fts("albondigas con pimenton?!", 10)
+            .expect("fts query");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].title.contains("Albóndigas"));
+
+        // Búsqueda con tildes y preposiciones encuentra la receta
+        let hits_melon = db
+            .search_recipes_fts("crema de melon", 10)
+            .expect("fts melon");
+        assert_eq!(hits_melon.len(), 1);
+        assert!(hits_melon[0].title.contains("melón"));
+    }
+
+    #[test]
+    fn soft_delete_removes_from_active_and_fts() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let doc = sample_doc("Guiso de patatas", None, "4 patatas");
+        let id = doc.id.clone();
+        db.save_recipe(&SaveRecipeInput::from_doc(doc))
+            .expect("save");
+
+        assert!(db
+            .soft_delete_recipe(&id, Some(1_700_000_000))
+            .expect("del"));
+        assert!(db.get_recipe(&id).expect("get").is_none());
+        assert!(db
+            .search_recipes_fts("patatas", 10)
+            .expect("fts")
+            .is_empty());
+    }
+}

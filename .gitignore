@@ -1,0 +1,57 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Node / Frontend (pnpm / Tauri / Vite)
+node_modules/
+dist/
+build/
+.svelte-kit/
+.pnpm-debug.log*
+
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.keystore
+*.jks
+secrets.*
+credentials.*
+
+# Temporary / User SQLite databases & journals
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*-wal
+*-shm
+*-journal
+# Keep lightweight nutritional seed catalog tracked in git
+!assets/nutrition_seed.sqlite
+
+# Heavy local ML model weights (scripts & configs stay tracked)
+assets/models/*.safetensors
+assets/models/*.onnx
+assets/models/*.gguf
+assets/models/*.bin
+assets/models/*.pt
+
+# Snapshots, backups & generated PDFs
+*.tar.zst
+*.recetario.zip
+interior.pdf
+cover.pdf
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
