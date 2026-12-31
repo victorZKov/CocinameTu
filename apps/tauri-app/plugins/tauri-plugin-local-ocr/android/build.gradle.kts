@@ -5,10 +5,11 @@ plugins {
 
 android {
     namespace = "app.cocinametu.localocr"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 26
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {

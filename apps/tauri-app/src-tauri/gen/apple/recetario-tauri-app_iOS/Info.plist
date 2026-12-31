@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<string>es</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -40,5 +40,11 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Para fotografiar tus recetas y leer su texto. La foto no sale de tu teléfono.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Para elegir fotos de tus recetas.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Para confirmar que eres tú al vincular un navegador o abrir tus copias.</string>
 </dict>
 </plist>
