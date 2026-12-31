@@ -288,6 +288,7 @@ fn guess_mime_type(path: &Path) -> &'static str {
         .as_str()
     {
         "html" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "wasm" => "application/wasm",

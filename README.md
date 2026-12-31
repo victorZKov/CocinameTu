@@ -189,4 +189,4 @@ Lee [`CONTRIBUTING.md`](./CONTRIBUTING.md) y [`AGENTS.md`](./AGENTS.md) antes de
 
 ## Licencia / License
 
-Distribuido bajo doble licencia **[MIT](./LICENSE-MIT) OR [Apache-2.0](./LICENSE-APACHE)**, a tu elección.
+Distribuido bajo doble licencia **[MIT](./LICENSE-MIT) OR [Apache-2.0](./LICENSE-APACHE)**, a tu elección. Consulta [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) para los avisos de copyright y textos de licencia de las tipografías y activos de terceros incluidos.
