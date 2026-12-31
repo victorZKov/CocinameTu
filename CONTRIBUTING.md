@@ -30,6 +30,10 @@ Si modificas los datos base de [`crates/seed-builder`](./crates/seed-builder), r
 cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite
 ```
 
+## Comunicación de Vulnerabilidades de Seguridad
+
+**No abras incidencias ni Pull Requests públicos para reportar fallos de seguridad.** Consulta [`SECURITY.md`](./SECURITY.md) para enviar un aviso confidencial mediante el formulario privado de vulnerabilidades de GitHub.
+
 ## Licencia de las Contribuciones
 
 Cualquier contribución enviada a este repositorio se distribuye bajo la doble licencia **MIT OR Apache-2.0** definida en [`LICENSE`](./LICENSE).
