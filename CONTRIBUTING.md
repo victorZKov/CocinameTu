@@ -22,6 +22,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+El CI del repositorio no se ejecuta de forma automática en los pull requests. Corre en un runner propio, solo con los commits de `main` o cuando un mantenedor lo lanza a mano después de leer el cambio. Por eso las tres órdenes anteriores deben pasar en tu máquina antes de abrir el PR.
+
 Si modificas los datos base de [`crates/seed-builder`](./crates/seed-builder), regenera la semilla antes de hacer commit:
 
 ```bash

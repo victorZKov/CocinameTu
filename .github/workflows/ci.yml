@@ -1,10 +1,11 @@
 name: CI
 
+# No se dispara con `pull_request`. En ese evento GitHub usa el workflow tal como queda en el
+# PR, así que un PR de un fork podría cambiar este archivo y ejecutar código en el runner propio.
+# Para comprobar un PR externo, un mantenedor lee el diff, sube la rama a este repositorio y
+# lanza el workflow a mano (`workflow_dispatch`).
 on:
   push:
-    branches:
-      - main
-  pull_request:
     branches:
       - main
   workflow_dispatch:
@@ -20,8 +21,6 @@ jobs:
   rust:
     name: Rust Fmt, Clippy & Workspace Tests (Local Ubuntu Runner)
     # Ejecuta exclusivamente en el runner local Ubuntu para no consumir minutos de GitHub.
-    # Por seguridad en repositorios públicos, no ejecuta código automáticamente desde PRs de forks externos sin revisión.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, ubuntu-fast]
     timeout-minutes: 20
     steps:
