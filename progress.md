@@ -7,7 +7,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | **Fase 0** | Inicialización limpia del workspace, higiene Open Source y CI local | `Cargo.toml`, `.github/workflows/ci.yml` | ✅ Completada | `cargo fmt`, `clippy -D warnings`, `cargo test` |
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
 | **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` por consulta híbrida RRF + suite HTML/OCR) |
-| **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ⏳ Pendiente | Tests de contrato de `OnDeviceAssistant` |
+| **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
 | **Fase 4** | Cifrado E2EE (`XChaCha20-Poly1305`), backups `.tar.zst` + WebDAV/S3, bindings WebAssembly y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ⏳ Pendiente | Test E2EE con clave en `#fragment` + Wasm |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ⏳ Pendiente | Compilación local `< 2 s` de libro de 20 recetas con sangrado y lomo exactos |
 
@@ -34,9 +34,9 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 - [x] Suite de tests de integración para importación HTML (varios formatos reales de blogs) y búsqueda semántica/híbrida RRF offline.
 
 ### Fase 3 — Plugins Móviles de IA Nativa y Seguridad
-- [ ] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` / `ML Kit Text`).
-- [ ] `tauri-plugin-local-ai`: Puente `FoundationModels` / `Gemini Nano` con fallback automático a `heuristic-nlp` y tests del trait `OnDeviceAssistant`.
-- [ ] `tauri-plugin-mobile-security`: Keychain/Keystore biométrico y WakeLock.
+- [x] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` en Swift / `ML Kit Text Recognition v2` en Kotlin) con bloques espaciales + confianza y motor mock/fallback en Linux/macOS.
+- [x] `tauri-plugin-local-ai`: Contrato `OnDeviceAssistant`, orquestador `LocalAiOrchestrator` con degradación automática a `heuristic-nlp` / `nutrition`, puentes `FoundationModels` / `Gemini Nano (AICore)` y tests de los estados `Available`, `BatteryQuotaExceeded`, `ContextWindowExceeded`, `SchemaValidationFailed` y `Unavailable`.
+- [x] `tauri-plugin-mobile-security`: Bóveda biométrica Keychain/FaceID (iOS) y AndroidKeyStore/BiometricPrompt (Android) + control `WakeLock` para Modo Cocina.
 
 ### Fase 4 — Cifrado E2EE, Backups, WebAssembly y Relay Ciego
 - [ ] `crates/crypto`: Cifrado `XChaCha20-Poly1305`, hashing y firmas `Ed25519`.

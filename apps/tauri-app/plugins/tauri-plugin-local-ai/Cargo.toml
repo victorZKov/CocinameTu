@@ -1,0 +1,25 @@
+[package]
+name = "tauri-plugin-local-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+links = "tauri-plugin-local-ai"
+
+[dependencies]
+recetario-domain.workspace = true
+recetario-heuristic-nlp.workspace = true
+recetario-importer.workspace = true
+recetario-nutrition.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+seed-builder.workspace = true
+tauri-plugin-local-ocr.workspace = true
+tauri-plugin-mobile-security.workspace = true
+
+[build-dependencies]
+tauri-plugin.workspace = true

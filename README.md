@@ -37,6 +37,11 @@ CocinameTu/
 ├── assets/
 │   ├── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones)
 │   └── models/manifest.json    # Perfiles y sumas SHA-256 de modelos BERT/MiniLM/E5 (los .safetensors no se suben)
+├── apps/
+│   └── tauri-app/plugins/
+│       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
+│       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
+│       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
     ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF
@@ -84,7 +89,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 0:** Inicialización limpia del workspace, higiene Open Source y CI en runner local.
 - [x] **Fase 1:** Dominio (`RecipeDocV1`), escalado no lineal, SQLite + FTS5 sin tildes, catálogo nutricional español/mediterráneo, motor nutricional determinista y parser OCR `heuristic-nlp` validado contra 20 recetas caseras reales.
 - [x] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `recipes_vec` + fusión RRF) e importador Web `schema.org/Recipe` + limpiador OCR.
-- [ ] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO y seguridad biométrica.
+- [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
 - [ ] **Fase 4:** Cifrado E2EE (`XChaCha20-Poly1305`), snapshots `.tar.zst` / WebDAV, `wasm-web` y `relay-server` ciego.
 - [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).
 

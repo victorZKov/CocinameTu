@@ -1,0 +1,227 @@
+package app.cocinametu.security
+
+import android.app.Activity
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import android.view.WindowManager
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+@InvokeArg
+class PromptArgs {
+    var title: String = "Seguridad CocinameTu"
+    var reason: String = "Confirma tu identidad"
+}
+
+@InvokeArg
+class StoreSecretArgs {
+    var keyId: String = ""
+    var secret: String = ""
+    var title: String = "Seguridad CocinameTu"
+    var reason: String = "Guardar clave en bóveda local"
+}
+
+@InvokeArg
+class ReadSecretArgs {
+    var keyId: String = ""
+    var title: String = "Seguridad CocinameTu"
+    var reason: String = "Desbloquear clave de bóveda local"
+}
+
+@InvokeArg
+class DeleteSecretArgs {
+    var keyId: String = ""
+}
+
+@InvokeArg
+class SetWakeLockArgs {
+    var enabled: Boolean = false
+}
+
+@TauriPlugin
+class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
+    private val keyAlias = "cocinametu_vault_aes256"
+    private val prefsName = "cocinametu_secure_vault"
+    @Volatile
+    private var wakeLockActive = false
+
+    @Command
+    fun status(invoke: Invoke) {
+        val manager = BiometricManager.from(activity)
+        val canAuth = manager.canAuthenticate(
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        ) == BiometricManager.BIOMETRIC_SUCCESS
+
+        val ret = JSObject()
+        ret.put("biometricsAvailable", canAuth)
+        ret.put("biometricKind", if (canAuth) "android_biometric" else "none")
+        ret.put("secureStorageAvailable", true)
+        ret.put("wakeLockActive", wakeLockActive)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun confirmBiometric(invoke: Invoke) {
+        val args = invoke.parseArgs(PromptArgs::class.java)
+        runBiometricPrompt(args.title, args.reason,
+            onSuccess = { invoke.resolve() },
+            onRejected = { invoke.reject("biometric_rejected") }
+        )
+    }
+
+    @Command
+    fun vaultStoreSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(StoreSecretArgs::class.java)
+        runBiometricPrompt(args.title, args.reason,
+            onSuccess = {
+                try {
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+                    val iv = cipher.iv
+                    val encrypted = cipher.doFinal(args.secret.toByteArray(Charsets.UTF_8))
+                    val packed = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
+                        Base64.encodeToString(encrypted, Base64.NO_WRAP)
+
+                    activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(args.keyId, packed)
+                        .apply()
+                    invoke.resolve()
+                } catch (e: Exception) {
+                    invoke.reject("keystore_error: ${e.localizedMessage}")
+                }
+            },
+            onRejected = { invoke.reject("biometric_rejected") }
+        )
+    }
+
+    @Command
+    fun vaultReadSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(ReadSecretArgs::class.java)
+        val packed = activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .getString(args.keyId, null)
+        if (packed == null) {
+            val ret = JSObject()
+            ret.put("secret", null)
+            invoke.resolve(ret)
+            return
+        }
+
+        runBiometricPrompt(args.title, args.reason,
+            onSuccess = {
+                try {
+                    val parts = packed.split(":")
+                    val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+                    val ciphertext = Base64.decode(parts[1], Base64.NO_WRAP)
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+                    val plain = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+                    val ret = JSObject()
+                    ret.put("secret", plain)
+                    invoke.resolve(ret)
+                } catch (e: Exception) {
+                    invoke.reject("keystore_error: ${e.localizedMessage}")
+                }
+            },
+            onRejected = { invoke.reject("biometric_rejected") }
+        )
+    }
+
+    @Command
+    fun vaultDeleteSecret(invoke: Invoke) {
+        val args = invoke.parseArgs(DeleteSecretArgs::class.java)
+        val prefs = activity.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val existed = prefs.contains(args.keyId)
+        prefs.edit().remove(args.keyId).apply()
+        val ret = JSObject()
+        ret.put("deleted", existed)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun setWakeLock(invoke: Invoke) {
+        val args = invoke.parseArgs(SetWakeLockArgs::class.java)
+        activity.runOnUiThread {
+            if (args.enabled) {
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            wakeLockActive = args.enabled
+            val ret = JSObject()
+            ret.put("enabled", args.enabled)
+            invoke.resolve(ret)
+        }
+    }
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        ks.getKey(keyAlias, null)?.let { return it as SecretKey }
+
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    private fun runBiometricPrompt(
+        title: String,
+        reason: String,
+        onSuccess: () -> Unit,
+        onRejected: () -> Unit
+    ) {
+        val fragActivity = activity as? FragmentActivity
+        if (fragActivity == null) {
+            onRejected()
+            return
+        }
+        fragActivity.runOnUiThread {
+            val executor = ContextCompat.getMainExecutor(fragActivity)
+            val prompt = BiometricPrompt(
+                fragActivity,
+                executor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                        onSuccess()
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                        onRejected()
+                    }
+                }
+            )
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(title)
+                .setSubtitle(reason)
+                .setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                )
+                .build()
+            prompt.authenticate(info)
+        }
+    }
+}

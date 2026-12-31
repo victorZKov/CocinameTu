@@ -3,9 +3,15 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod local_ai;
+
 use std::fmt;
 use std::str::FromStr;
 
+pub use local_ai::{
+    BookChapterPlan, BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant,
+    MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
