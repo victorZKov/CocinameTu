@@ -7,6 +7,10 @@ members = [
     "crates/heuristic-nlp",
     "crates/local-embed",
     "crates/importer",
+    "crates/crypto",
+    "crates/sync-backup",
+    "crates/wasm-web",
+    "crates/relay-server",
     "crates/seed-builder",
     "apps/tauri-app/plugins/tauri-plugin-local-ocr",
     "apps/tauri-app/plugins/tauri-plugin-local-ai",
@@ -17,34 +21,63 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.80"
+rust-version = "1.85"
 repository = "https://github.com/victorZKov/CocinameTu"
 
 [workspace.dependencies]
+argon2 = { version = "0.5.3", features = ["std", "zeroize"] }
+axum = "0.8.8"
+base64 = "0.22.1"
+blake3 = "1.8.2"
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc", "std"] }
 csv = "1.3.1"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["alloc", "fast", "std", "zeroize"] }
+getrandom = "0.3.4"
+getrandom_02 = { package = "getrandom", version = "0.2.15" }
+getrandom_04 = { package = "getrandom", version = "0.4.2" }
+hmac = "0.12.1"
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 regex = "1.11.1"
+reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions"] }
+ruzstd = "0.8.1"
 scraper = "0.29.0"
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
 sha2 = "0.10.8"
+tar = { version = "0.4.44", default-features = false }
 tauri = { version = "2.11.6", default-features = false }
 tauri-plugin = { version = "2.6.3", features = ["build"] }
 thiserror = "2.0.11"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
-uuid = { version = "1.13.1", features = ["v7", "serde"] }
+tokio = { version = "1.44.0", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time", "sync", "fs"] }
+tower = { version = "0.5.2", features = ["util"] }
+tower-http = { version = "0.6.2", features = ["cors", "limit", "trace"] }
+uuid = { version = "1.13.1", features = ["v7", "serde", "js"] }
+wasm-bindgen = "0.2.100"
+x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+zeroize = { version = "1.8.1", features = ["derive"] }
+zstd = { version = "0.13.3", default-features = false }
 
 # Internal workspace crates
+recetario-crypto = { path = "crates/crypto" }
 recetario-db = { path = "crates/db" }
 recetario-domain = { path = "crates/domain" }
 recetario-heuristic-nlp = { path = "crates/heuristic-nlp" }
 recetario-importer = { path = "crates/importer" }
 recetario-local-embed = { path = "crates/local-embed" }
 recetario-nutrition = { path = "crates/nutrition" }
+recetario-relay-server = { path = "crates/relay-server" }
+recetario-sync-backup = { path = "crates/sync-backup" }
 seed-builder = { path = "crates/seed-builder" }
 tauri-plugin-local-ai = { path = "apps/tauri-app/plugins/tauri-plugin-local-ai" }
 tauri-plugin-local-ocr = { path = "apps/tauri-app/plugins/tauri-plugin-local-ocr" }
 tauri-plugin-mobile-security = { path = "apps/tauri-app/plugins/tauri-plugin-mobile-security" }
+wasm-web = { path = "crates/wasm-web" }
+
+# Acelera Argon2id en tests de desarrollo (de segundos a milisegundos)
+[profile.dev.package.argon2]
+opt-level = 3

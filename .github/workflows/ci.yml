@@ -34,12 +34,16 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
+
+      - name: Check Wasm PQC web bindings (wasm32-unknown-unknown)
+        run: cargo check -p wasm-web --target wasm32-unknown-unknown
 
       - name: Lint workspace (clippy -D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -8,7 +8,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
 | **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` por consulta híbrida RRF + suite HTML/OCR) |
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
-| **Fase 4** | Cifrado E2EE (`XChaCha20-Poly1305`), backups `.tar.zst` + WebDAV/S3, bindings WebAssembly y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ⏳ Pendiente | Test E2EE con clave en `#fragment` + Wasm |
+| **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV/S3, `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ⏳ Pendiente | Compilación local `< 2 s` de libro de 20 recetas con sangrado y lomo exactos |
 
 ---
@@ -38,10 +38,11 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 - [x] `tauri-plugin-local-ai`: Contrato `OnDeviceAssistant`, orquestador `LocalAiOrchestrator` con degradación automática a `heuristic-nlp` / `nutrition`, puentes `FoundationModels` / `Gemini Nano (AICore)` y tests de los estados `Available`, `BatteryQuotaExceeded`, `ContextWindowExceeded`, `SchemaValidationFailed` y `Unavailable`.
 - [x] `tauri-plugin-mobile-security`: Bóveda biométrica Keychain/FaceID (iOS) y AndroidKeyStore/BiometricPrompt (Android) + control `WakeLock` para Modo Cocina.
 
-### Fase 4 — Cifrado E2EE, Backups, WebAssembly y Relay Ciego
-- [ ] `crates/crypto`: Cifrado `XChaCha20-Poly1305`, hashing y firmas `Ed25519`.
-- [ ] `crates/sync-backup`: Snapshots `.tar.zst`, WebDAV, S3 y buzón familiar colaborativo.
-- [ ] `crates/wasm-web` y `crates/relay-server`: Bindings Wasm para PWA y servidor Axum ciego sobre R2.
+### Fase 4 — Cifrado E2EE Híbrido Post-Cuántico, Backups, WebAssembly y Relay Ciego
+- [x] `crates/crypto`: E2EE 100 % en Rust puro con `zeroize` — enlaces `#key` (`zstd` + `BLAKE3` + `XChaCha20-Poly1305`), buzón colaborativo `X-Wing` (`X25519` + `ML-KEM-768` FIPS 203) con verificación anti-MITM `#blake3_256(pubkey)`, firmas híbridas `Ed25519` + `ML-DSA-65` (FIPS 204) y derivación `Argon2id`.
+- [x] `crates/sync-backup`: Snapshots atómicos `.tar.zst` (SQLite consistente + `media/` deduplicada por hash), cifrado opcional con `Argon2id` + `XChaCha20-Poly1305`, exportación local y cliente WebDAV / S3 compatible.
+- [x] `crates/wasm-web`: Bindings `wasm-bindgen` compilables limpio en `wasm32-unknown-unknown` (descifrado `#key`, verificación `#pk_hash` + encapsulación `X-Wing`, validación `RecipeDocV1` y escalado no lineal).
+- [x] `crates/relay-server`: Micro-servidor ciego en `Axum` con rate-limiting, almacenamiento en memoria/disco/S3, endpoints `/v1/share`, `/v1/mailbox` (`pubkey` + `items`) y trait `PrintProvider` (`/v1/print/quote`, `/v1/print/checkout`).
 
 ### Fase 5 — Interfaz Svelte 5 + Tauri v2 y Motor Editorial Typst
 - [ ] `crates/book-engine`: Curador local, plantillas `typst`, auditoría de DPI, cálculo dinámico de lomo y compilación de `interior.pdf` y `cover.pdf`.
