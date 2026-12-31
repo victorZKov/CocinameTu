@@ -60,3 +60,11 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 - [ ] Paquete unificado `ShareBundleV1` (1..N recetas), revocación con `X-Delete-Secret` y OpenGraph opcional controlado por el usuario para WhatsApp/Telegram
 - [ ] Canales 100 % offline: exportación/importación de archivos `.cocina` y código QR directo de pantalla a pantalla (`COCINA1:`)
 - [ ] Resolución inteligente de duplicados/variantes en `crates/db` + componentes UI `ShareSheetBento.svelte` e `ImportBundleModal.svelte`
+
+### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
+- [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
+- [ ] Normalizador `heuristic-nlp::dictation` (números hablados, muletillas, rectificaciones, pasos) con suite de al menos 15 transcripciones
+- [ ] `tauri-plugin-local-speech` (iOS, Android y simulado en escritorio) con transcripción solo en el dispositivo
+- [ ] Orquestación por secciones y marcado de datos no dichos
+- [ ] `DictationView.svelte` y `DictationReview.svelte`
+- [ ] Prueba en modo avión en iPhone y Android reales

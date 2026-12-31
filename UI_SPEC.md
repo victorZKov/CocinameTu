@@ -86,7 +86,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
    * Muestra instantáneamente chips de los filtros detectados por el motor híbrido RRF de Rust (ej. badge `[<= 25 min]` + `[Sin lactosa]`).
 3. **Tarjeta Bento Hero — Escáner IA Local (`OcrHeroCard.svelte`):**
    * Ocupa ancho completo (`col-span-2`), fondo `--color-tangerine-soft`, borde suave y botón/etiqueta vibrante `--color-tangerine` (`Escaneo Offline Gratis`).
-   * Ofrece 3 acciones directas al pulsar o desplegar: **Cámara / Manuscrito**, **Pegar URL de Web/Red Social**, **Escribir a mano**.
+   * Ofrece 4 acciones directas al pulsar o desplegar: **Cámara / Manuscrito**, **Dictar receta**, **Pegar URL de Web/Red Social**, **Escribir a mano**.
 4. **Doble Bento Destacado (2 columnas `1fr 1fr`):**
    * Columna izquierda (`--color-mint-soft`): *"Último cocinado"* o *"Rápida para hoy"*.
    * Columna derecha (`--color-berry-soft`): *"Con truco familiar"* (recetas que tienen `author_note` relleno).
@@ -160,3 +160,25 @@ Al entrar en esta vista se activa automáticamente el plugin `WakeLock` (pantall
    * **Columna 2 (`minmax(0, 1.35fr)`):** Panel maestro-detalle del recetario (búsqueda local en `wasm-web`, lista Bento, ficha con anillos de macros y lanzamiento de Modo Manos Sucias a pantalla completa).
    * **Columna 3 (`minmax(320px, 0.9fr)`):** Panel lateral vivo con Estudio del Libro, Buzón Familiar Colaborativo y estado de sincronización diferencial cifrada (`/v1/sync/{channel_id}`).
    * En tablet y móvil (`< 1100px`), el layout colapsa limpiamente a navegación por pestañas Bento manteniendo áreas táctiles `>= 48x48px`.
+
+---
+
+## 7. Dictado de Recetas (`DictationView.svelte` y `DictationReview.svelte`, Fase 8)
+
+Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin términos técnicos.
+
+1. **Entrada:** botón **"Dictar receta"** con icono de micrófono y texto, de `56px` de alto como mínimo, visible en Inicio sin desplegar nada. Se oculta si el teléfono no puede transcribir en local.
+2. **Dictado guiado (`DictationView`):**
+   * Tres pantallas con la pregunta en `28px`: *"¿Cómo se llama el plato?"*, *"¿Qué lleva y para cuántos es?"*, *"¿Cómo se hace?"*. Debajo, un ejemplo breve.
+   * Botón de micrófono de `120x120px` en `--color-tangerine`. Se pulsa una vez para empezar y otra para terminar; prohibido exigir mantenerlo pulsado.
+   * El estado se indica con texto, color y movimiento a la vez: *"Te escucho…"*, *"En pausa"*. Respeta `prefers-reduced-motion`.
+   * El texto aparece a `22px` o más mientras se habla.
+   * Un silencio no termina el dictado: pasa a *"En pausa. Pulsa para seguir"*.
+   * Acciones: **"Repetir"**, **"Añadir más"** y **"Siguiente"**. Enlace secundario *"Prefiero contarla de corrido"* para el modo libre.
+3. **Revisión (`DictationReview`):**
+   * Ficha ya ordenada con título, comensales, ingredientes y pasos. Cada elemento se corrige tocándolo, escribiendo o volviendo a dictarlo.
+   * Los datos dudosos van sobre `--color-saffron-soft` con una pregunta concreta: *"¿Cuánta harina?"*. Se puede guardar sin responder.
+   * *"Ver lo que dije"* muestra la transcripción original.
+   * Botón principal: **"Guardar receta"**.
+4. **Avisos en lenguaje llano:** permiso de micrófono denegado (con botón a los ajustes), modelo de voz pendiente de descarga y borrador recuperado (*"Tienes una receta a medias. ¿Seguimos?"*).
+5. **Accesibilidad:** compatible con VoiceOver y TalkBack, y con el tamaño de letra del sistema al 200 % sin cortar texto. Los cambios de estado se anuncian con `aria-live="polite"`.

@@ -58,6 +58,7 @@ recetario/
 │   │   └── plugins/
 │   │       ├── tauri-plugin-local-ocr/        # Swift VisionKit / Kotlin ML Kit Text
 │   │       ├── tauri-plugin-local-ai/         # Swift FoundationModels / Kotlin ML Kit GenAI (Nano)
+│   │       ├── tauri-plugin-local-speech/     # Dictado local: Swift Speech / Kotlin ML Kit GenAI Speech (Fase 8)
 │   │       └── tauri-plugin-mobile-security/  # Keychain/FaceID, Keystore/BiometricPrompt, WakeLock
 │   └── web-pwa/                # Web minimalista familiar (ui-shared + wasm-web + WebAuthn)
 └── assets/
@@ -79,7 +80,7 @@ CREATE TABLE recipes (
     slug TEXT NOT NULL,
     title TEXT NOT NULL,
     author_note TEXT,                         -- Historia o truco familiar ("El toque de la abuela")
-    source_type TEXT NOT NULL,                -- 'ocr_photo', 'url', 'manual', 'shared'
+    source_type TEXT NOT NULL,                -- 'ocr_photo', 'url', 'manual', 'shared', 'voice_dictation'
     source_url TEXT,
     extraction_engine TEXT NOT NULL,          -- 'apple_fm', 'gemini_nano', 'schema_org', 'rust_heuristic'
     servings_base INTEGER NOT NULL DEFAULT 4,
@@ -319,6 +320,44 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
    * **Modo Directo Gratuito:** Exporta los PDFs de imprenta listos para llevar a una encuadernadora local o imprimir en casa.
    * **Modo 1-Clic (Opcional):** Sube los dos PDFs generados a través del `relay-server` hacia una API Print-on-Demand (ej. Lulu Print API o Gelato API) previo pago en Stripe Checkout.
 
+### 6.6. Dictado de Recetas por Voz (`tauri-plugin-local-speech` + `crates/heuristic-nlp`)
+**Objetivo:** que las personas que no se manejan escribiendo, sobre todo mayores, puedan guardar sus recetas contándolas en voz alta. El sistema operativo transcribe y el motor en Rust ordena.
+
+1. **Captura guiada (por defecto):** la app hace tres preguntas, una por pantalla: *"¿Cómo se llama el plato?"*, *"¿Qué lleva y para cuántos es?"* y *"¿Cómo se hace?"*. Cada respuesta ya indica a qué sección pertenece, lo que evita tener que adivinarlo, y acorta cada grabación. Hay también un **modo libre** para contar la receta de corrido.
+2. **Transcripción solo en el dispositivo:**
+
+   | Plataforma | Motor | Condición |
+   |---|---|---|
+   | iOS 26+ | `SpeechAnalyzer` (`SpeechTranscriber` / `DictationTranscriber`) | Español disponible y modelo instalado |
+   | iOS anterior | `SFSpeechRecognizer` con `requiresOnDeviceRecognition = true` | `supportsOnDeviceRecognition == true` |
+   | Android 12+ (API 31) | ML Kit GenAI Speech Recognition (beta; admite `es-ES`) | Disponible en el dispositivo |
+   | Android 12+ (API 31) | `createOnDeviceSpeechRecognizer` (marcado como obsoleto) | `isOnDeviceRecognitionAvailable == true` |
+   | Resto y Web | Sin dictado: escribir o escanear | — |
+
+   * Queda prohibido el reconocedor por defecto de cada sistema sin garantía local, porque puede enviar el audio a servidores. `EXTRA_PREFER_OFFLINE` no es garantía suficiente.
+   * El modelo de idioma puede requerir una descarga inicial del sistema operativo. La app avisa antes; después funciona sin conexión.
+   * El audio no se guarda en disco ni sale del teléfono. Solo se conserva el texto.
+3. **Normalización determinista (`heuristic-nlp::dictation`):** convierte texto corrido en líneas con cabeceras que entiende el parser existente. Resuelve números hablados, ingredientes encadenados, marcadores de paso, muletillas y rectificaciones (*"dos huevos, no, tres"*).
+4. **Estructuración:** misma cascada que §6.1 (LLM del sistema, con degradación a Rust). Los textos de más de 2.500 caracteres se procesan por secciones.
+5. **Sin datos inventados:** todo ingrediente o cantidad que no aparezca en la transcripción se marca para revisar. Una cantidad no dicha queda vacía.
+6. **Revisión obligatoria:** la receta no se guarda sin confirmación. La transcripción original se puede consultar durante la revisión.
+7. **Sin pérdida de trabajo:** cada segmento final se guarda como borrador. Una llamada, un silencio largo o el cierre de la app no obligan a repetir lo dictado.
+
+```rust
+pub enum DictationSection { Title, Ingredients, Steps, Free }
+
+pub struct DictationSegment {
+    pub section: DictationSection,
+    pub text: String,
+    pub confidence: Option<f32>, // No todos los motores la devuelven
+}
+
+pub struct DictationTranscript {
+    pub locale: String,          // "es-ES"
+    pub segments: Vec<DictationSegment>,
+}
+```
+
 ---
 
 ## 7. Especificación del Backend Mínimo Ciego (`crates/relay-server`)
@@ -343,7 +382,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 * **Estética:** Papel cálido `#FAF8F5`, tinta `#1C1917`, jerarquía tipográfica editorial clara, botones amplios pensados para todas las edades de la familia. Indicador discreto de privacidad ("100 % en tu dispositivo").
 * **4 Vistas Principales:**
   1. **Recetario:** Buscador único en lenguaje natural + filtros rápidos en un toque (*< 20 min*, *Cuchara*, *Postres de casa*).
-  2. **Capturar (`+`):** *Escanear foto/manuscrito*, *Pegar enlace web*, *Escribir receta*.
+  2. **Capturar (`+`):** *Escanear foto/manuscrito*, *Dictar receta*, *Pegar enlace web*, *Escribir receta*.
   3. **Ficha y Modo Cocina ("Manos Sucias"):** Escalado inteligente de raciones, desglose nutricional claro con cobertura de ingredientes, botón *"Sugerir variante"* y modo pantalla encendida con pasos grandes y temporizadores integrados.
   4. **Estudio del Libro y Copias:** Asistente de maquetación con vista previa real generada por Typst, descarga de PDFs de imprenta y configuración de backup automático (iCloud / Drive / WebDAV / ZIP).
 
@@ -370,6 +409,10 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
   * *Verificación:* Generación local en menos de 2 segundos de un libro de prueba de 15–20 recetas verificando dimensiones exactas de sangrado y lomo en los PDFs resultantes.
 * **Fase 6 — Plataforma Web `cocinametu.es` (Web Pública + Área Privada con Emparejamiento QR Post-Cuántico):**
   * Sitio público en español (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`), workspace privado Desktop Bento de 3 columnas (`/app`), autenticación QR efímera híbrida `X-Wing` + firma dual `Ed25519 + ML-DSA-65`, sincronización diferencial cifrada E2EE (`/v1/sync/{channel_id}`), revocación de dispositivos desde el móvil y despliegue unificado en `relay-server` + Docker con cabeceras `CSP`, `COOP/COEP` y `HSTS`.
+* **Fase 7 — Compartición Avanzada Autoalojada y Offline:** especificada en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
+* **Fase 8 — Dictado de Recetas por Voz (`tauri-plugin-local-speech`, `heuristic-nlp`, `domain`, `db`, `ui-shared`):**
+  * Transcripción en el dispositivo, normalizador de texto dictado, captura guiada de tres preguntas, borrador recuperable y revisión antes de guardar (§6.6).
+  * *Verificación:* Suite de al menos 15 transcripciones realistas en español, tests de contrato del plugin simulado y prueba en modo avión en iPhone y Android reales.
 
 ---
 

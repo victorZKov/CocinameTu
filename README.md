@@ -143,6 +143,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
 - [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
 - [ ] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
+- [ ] **Fase 8:** Dictado de recetas por voz con transcripción en el dispositivo y ordenación con el motor local, pensado para personas mayores.
 
 ---
 
@@ -158,6 +159,7 @@ El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-
 - [`prompts/05-phase-5-typst-books-bento-ui.md`](./prompts/05-phase-5-typst-books-bento-ui.md) — Motor editorial `typst` (`interior.pdf` + `cover.pdf`) e interfaz Bento Grid Svelte 5 ([`UI_SPEC.md`](./UI_SPEC.md)).
 - [`prompts/06-phase-6-plataforma-web-publica-area-privada.md`](./prompts/06-phase-6-plataforma-web-publica-area-privada.md) — Plataforma web `cocinametu.es` (sitio público + área privada Desktop Bento con login QR post-cuántico).
 - [`prompts/07-phase-7-comparticion-avanzada-autoalojada.md`](./prompts/07-phase-7-comparticion-avanzada-autoalojada.md) — Compartición autoalojada (`SHARING_SPEC.md`), archivos `.cocina` y transferencia QR directa offline.
+- [`prompts/08-phase-8-dictado-recetas-voz.md`](./prompts/08-phase-8-dictado-recetas-voz.md) — Dictado de recetas por voz: transcripción local, normalizador y captura guiada.
 
 ---
 

@@ -11,6 +11,6 @@ Asegúrate de que en la raíz del proyecto estén presentes estos cuatro archivo
 
 ## Flujo Recomendado entre Fases
 1. Abre una **sesión limpia** en tu agente de código.
-2. Pásale el contenido del archivo de la fase correspondiente (`01-...` hasta `06-...`).
+2. Pásale el contenido del archivo de la fase correspondiente (`01-...` hasta `08-...`).
 3. Espera a que `cargo fmt`, `cargo clippy -- -D warnings` y `cargo test --workspace` terminen en verde y se marque `progress.md`.
 4. Haz un `git commit` del estado limpio, **borra el contexto de la conversación (`/clear`)** y pasa a la siguiente fase.
