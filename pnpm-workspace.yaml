@@ -1,0 +1,4 @@
+packages:
+  - "apps/ui-shared"
+  - "apps/tauri-app"
+  - "apps/web-pwa"

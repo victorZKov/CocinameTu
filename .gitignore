@@ -8,6 +8,7 @@ dist/
 build/
 .svelte-kit/
 .pnpm-debug.log*
+apps/web-pwa/src/wasm-pkg/
 
 # Environment & Secrets (NEVER commit)
 .env

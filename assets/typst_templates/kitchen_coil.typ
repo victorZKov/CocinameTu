@@ -1,0 +1,113 @@
+// Plantilla Editorial: Espiral de Cocina (Alta legibilidad en encimera + Gutter ampliado para perforado)
+#let data = json("/book_data.json")
+
+#let ink = rgb("#1E1916")
+#let muted = rgb("#6B6158")
+#let paper = rgb("#FAF8F5")
+#let tangerine = rgb("#FF6B35")
+#let saffron-soft = rgb("#FFF9E6")
+#let border-warm = rgb("#E6DFD5")
+
+#set page(
+  width: data.page_width_mm * 1mm,
+  height: data.page_height_mm * 1mm,
+  fill: paper,
+  margin: (
+    inside: (data.bleed_mm + data.gutter_mm) * 1mm,
+    outside: (data.bleed_mm + data.outer_margin_mm) * 1mm,
+    top: (data.bleed_mm + 15.0) * 1mm,
+    bottom: (data.bleed_mm + 16.0) * 1mm,
+  ),
+  footer: context {
+    let p = counter(page).get().first()
+    if p > 1 [
+      #set text(size: 9pt, weight: "bold", fill: muted)
+      Edición Espiral de Encimera #h(1fr) Pág. #p
+    ]
+  },
+)
+
+#set text(
+  font: ("Libertinus Serif", "New Computer Modern"),
+  size: 11pt,
+  fill: ink,
+  lang: "es",
+)
+#set par(justify: false, leading: 0.72em)
+#show heading: set block(sticky: true)
+
+#page(footer: none)[
+  #align(left + horizon)[
+    #text(size: 10pt, weight: "bold", fill: tangerine)[CUADERNO ESPIRAL DE COCINA]
+    #v(8pt)
+    #text(size: 25pt, weight: "bold")[#data.title]
+    #if data.subtitle != none [
+      #v(6pt)
+      #text(size: 12pt, fill: muted)[#data.subtitle]
+    ]
+    #if data.dedication != none [
+      #v(12pt)
+      #text(size: 11pt, style: "italic")[#data.dedication]
+    ]
+  ]
+]
+
+#page[
+  #text(size: 18pt, weight: "bold")[Índice Rápido]
+  #v(8pt)
+  #outline(title: none, indent: 1em, depth: 2)
+]
+
+#for chapter in data.chapters [
+  #pagebreak(weak: true)
+  = #chapter.title
+  #line(length: 100%, stroke: 1.2pt + tangerine)
+  #v(6pt)
+
+  #for recipe in chapter.recipes [
+    #block(breakable: false)[
+      == #recipe.title #label("rec-" + str(recipe.number))
+      #text(size: 9.5pt, fill: muted)[#recipe.servings_base raciones · #recipe.total_minutes min]
+      #if recipe.author_note != none [
+        #v(4pt)
+        #block(width: 100%, inset: 8pt, radius: 6pt, fill: saffron-soft)[
+          *Truco familiar:* #recipe.author_note
+        ]
+      ]
+    ]
+    #v(5pt)
+    *Ingredientes:*
+    #for ing in recipe.ingredients [
+      #linebreak() • #ing
+    ]
+    #v(6pt)
+    *Pasos:*
+    #for step in recipe.steps [
+      #linebreak() *#step.number.* #step.instruction #if step.badge != none [[#step.badge]]
+    ]
+    #v(10pt)
+    #line(length: 100%, stroke: 0.5pt + border-warm)
+    #v(8pt)
+  ]
+]
+
+#pagebreak(weak: true)
+= Índice por Ingrediente
+#v(6pt)
+#for entry in data.ingredient_index [
+  #block(breakable: false, spacing: 5pt)[
+    *#entry.ingredient* →
+    #for (idx, r) in entry.recipes.enumerate() [
+      #if idx > 0 [, ]
+      #context {
+        let targets = query(label("rec-" + str(r.number)))
+        if targets.len() > 0 {
+          let loc = targets.first().location()
+          link(loc)[#r.title (pág. #loc.page())]
+        } else {
+          [#r.title]
+        }
+      }
+    ]
+  ]
+]

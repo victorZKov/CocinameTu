@@ -8,6 +8,7 @@ members = [
     "crates/local-embed",
     "crates/importer",
     "crates/crypto",
+    "crates/book-engine",
     "crates/sync-backup",
     "crates/wasm-web",
     "crates/relay-server",
@@ -15,6 +16,7 @@ members = [
     "apps/tauri-app/plugins/tauri-plugin-local-ocr",
     "apps/tauri-app/plugins/tauri-plugin-local-ai",
     "apps/tauri-app/plugins/tauri-plugin-mobile-security",
+    "apps/tauri-app/src-tauri",
 ]
 
 [workspace.package]
@@ -56,13 +58,18 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 tokio = { version = "1.44.0", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time", "sync", "fs"] }
 tower = { version = "0.5.2", features = ["util"] }
 tower-http = { version = "0.6.2", features = ["cors", "limit", "trace"] }
+typst = "0.13.1"
+typst-assets = { version = "0.13.1", features = ["fonts"] }
+typst-pdf = "0.13.1"
 uuid = { version = "1.13.1", features = ["v7", "serde", "js"] }
-wasm-bindgen = "0.2.100"
+wasm-bindgen = "=0.2.117"
+wasm-bindgen-cli-support = "=0.2.117"
 x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
 zeroize = { version = "1.8.1", features = ["derive"] }
 zstd = { version = "0.13.3", default-features = false }
 
 # Internal workspace crates
+recetario-book-engine = { path = "crates/book-engine" }
 recetario-crypto = { path = "crates/crypto" }
 recetario-db = { path = "crates/db" }
 recetario-domain = { path = "crates/domain" }

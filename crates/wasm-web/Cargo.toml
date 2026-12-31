@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 recetario-crypto.workspace = true
 recetario-domain.workspace = true
+recetario-heuristic-nlp.workspace = true
+recetario-nutrition.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

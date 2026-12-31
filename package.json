@@ -1,0 +1,24 @@
+{
+  "name": "cocinametu-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "check": "pnpm --filter @recetario/ui-shared check && pnpm --filter @recetario/web-pwa check && pnpm --filter @recetario/tauri-app check",
+    "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build"
+  },
+  "devDependencies": {
+    "@fontsource-variable/fraunces": "^5.1.1",
+    "@fontsource-variable/jetbrains-mono": "^5.1.1",
+    "@fontsource-variable/plus-jakarta-sans": "^5.1.1",
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "svelte": "^5.20.0",
+    "svelte-check": "^4.1.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

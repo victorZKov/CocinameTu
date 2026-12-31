@@ -1,0 +1,37 @@
+[package]
+name = "recetario-tauri-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "recetario_tauri_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+# Activar al compilar el binario gráfico de escritorio/móvil (`cargo tauri build --features desktop-wry`).
+# Se mantiene opcional por defecto para que CI headless en Ubuntu compile y pase tests sin requerir webkit2gtk del sistema.
+desktop-wry = ["tauri/wry"]
+
+[dependencies]
+base64.workspace = true
+recetario-book-engine.workspace = true
+recetario-crypto.workspace = true
+recetario-db.workspace = true
+recetario-domain.workspace = true
+recetario-heuristic-nlp.workspace = true
+recetario-importer.workspace = true
+recetario-local-embed.workspace = true
+recetario-nutrition.workspace = true
+recetario-relay-server.workspace = true
+recetario-sync-backup.workspace = true
+seed-builder.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-local-ai.workspace = true
+tauri-plugin-local-ocr.workspace = true
+tauri-plugin-mobile-security.workspace = true
+thiserror.workspace = true

@@ -1,90 +1,124 @@
 # CocinameTu
 
-**Recetario familiar y editor de libros de cocina *Local-First & Zero-Cloud-AI*, escrito en Rust.**  
-*Local-First & Zero-Cloud-AI family recipe manager and print-ready cookbook publisher built in Rust.*
+**Recetario familiar y editor de libros de cocina *Local-First & Zero-Cloud-AI*, escrito en Rust y Svelte 5.**  
+*Local-First & Zero-Cloud-AI family recipe manager and print-ready cookbook publisher built in Rust & Svelte 5.*
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-orange.svg)](./Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](./Cargo.toml)
 
 ---
 
 ## Filosofía / Core Philosophy
 
-**CocinameTu** nace para digitalizar manuscritos culinarios familiares, analizarlos nutricionalmente sin alucinaciones, sugerir adaptaciones gastronómicas, compartirlos con cifrado de extremo a extremo e imprimir libros físicos con calidad editorial **sin depender de APIs de IA en la nube ni pagar tokens**.
+**CocinameTu** nace para digitalizar manuscritos culinarios familiares, analizarlos nutricionalmente sin alucinaciones, sugerir adaptaciones gastronómicas, compartirlos con cifrado post-cuántico de extremo a extremo e imprimir libros físicos con calidad editorial **sin depender de APIs de IA en la nube ni pagar tokens**.
 
 1. **Zero-Cloud-AI:** Cero llamadas a OpenAI, Anthropic, Gemini Cloud o LLMs remotos. Todo procesamiento léxico, nutricional, sensorial y semántico ocurre en el dispositivo.
-2. **Local-First estricto:** La fuente de verdad es un archivo SQLite local en tu dispositivo (`rusqlite` + FTS5 + `sqlite-vec`). Funciona 100 % offline.
+2. **Local-First estricto:** La fuente de verdad es un archivo SQLite local en tu dispositivo (`rusqlite` + FTS5 + `recipes_vec`). Funciona 100 % offline, incluyendo tipografías `.woff2` e iconos SVG empaquetados localmente.
 3. **Nutrición y escalado sin alucinaciones:** Ningún modelo generativo hace cuentas nutricionales. La conversión de medidas caseras españolas (*"2 cdas de AOVE"*, *"1/2 vaso de leche"*, *"1 pizca de azafrán"*) a gramos, el cálculo de macros/alérgenos y el escalado no lineal de raciones son 100 % deterministas en Rust.
 4. **Degradación elegante:** En dispositivos antiguos o Web sin NPU del sistema operativo, el parser determinista `heuristic-nlp` estructura texto OCR sucio o manuscritos en español directamente a `RecipeDocV1`.
-5. **Privacidad E2EE Híbrida Post-Cuántica y edición impresa:** Compartición cifrada en cliente (`XChaCha20-Poly1305` con `#key`), buzón colaborativo post-cuántico `X-Wing` (`X25519` + `ML-KEM-768` FIPS 203) con verificación anti-MITM `#blake3_256(pubkey)`, firmas híbridas `Ed25519 + ML-DSA-65` (FIPS 204) y maquetación local de PDFs listos para imprenta (`typst`).
+5. **Privacidad E2EE Híbrida Post-Cuántica y edición impresa:** Compartición cifrada en cliente (`XChaCha20-Poly1305` con `#key`), buzón colaborativo post-cuántico `X-Wing` (`X25519` + `ML-KEM-768` FIPS 203) con verificación anti-MITM `#blake3_256(pubkey)`, firmas híbridas `Ed25519 + ML-DSA-65` (FIPS 204) y maquetación local de PDFs listos para imprenta (`typst` + `typst-pdf`).
 
-> **English summary:** CocinameTu is an offline-first, privacy-preserving family recipe manager and print-on-demand cookbook engine written in Rust. All OCR structuring, Spanish household measure conversions, nutritional & allergen calculations, non-linear serving scaling, and search run 100% locally on-device with zero cloud AI dependencies.
+> **English summary:** CocinameTu is an offline-first, privacy-preserving family recipe manager and print-on-demand cookbook engine written in Rust with a Svelte 5 "Mercado Fresco Pop" Bento UI. All OCR structuring, Spanish household measure conversions, nutritional & allergen rings, non-linear serving scaling, hybrid search, and Typst print-ready PDF typesetting (`interior.pdf` + `cover.pdf`) run 100% locally on-device with zero cloud AI dependencies.
 
 ---
 
-## Arquitectura de Crates (Rust Core)
+## Arquitectura del Monorepo (Cargo + pnpm)
 
-Toda la lógica de dominio vive en un workspace modular de Rust (ver especificación completa en [`SPEC.md`](./SPEC.md)):
+Toda la lógica de negocio, criptografía y maquetación vive en crates de Rust compartidos, mientras que Svelte 5 únicamente renderiza estado y despacha comandos tipados (ver [`SPEC.md`](./SPEC.md) y [`UI_SPEC.md`](./UI_SPEC.md)):
 
 ```text
 CocinameTu/
-├── Cargo.toml                  # Workspace raíz con dependencias centralizadas
-├── SPEC.md                     # Especificación arquitectónica completa
-├── UI_SPEC.md                  # Sistema de diseño visual "Mercado Fresco Pop" (Bento Grid Svelte 5)
+├── Cargo.toml                  # Workspace raíz de Rust con dependencias centralizadas
+├── package.json                # Workspace raíz de Frontend (pnpm + Svelte 5 + Vite)
+├── SPEC.md                     # Especificación arquitectónica Local-First & Zero-Cloud-AI
+├── UI_SPEC.md                  # Sistema de diseño visual "Mercado Fresco Pop" (Bento Grid)
+├── SHARING_SPEC.md             # Especificación de compartición autoalojada y offline (Fase 7)
 ├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
 ├── progress.md                 # Estado actualizado del roadmap por fases
-├── prompts/                    # Playbook de prompts fase a fase para agentes de IA (Spec-Driven Dev)
+├── prompts/                    # Playbook de prompts fase a fase para agentes de IA
 ├── scripts/
 │   └── download-embedding-model.sh # Descarga reproducible de modelos con verificación SHA-256
 ├── assets/
 │   ├── nutrition_seed.sqlite   # Catálogo semilla compacto (163 alimentos + 30 sustituciones)
-│   └── models/manifest.json    # Perfiles y sumas SHA-256 de modelos BERT/MiniLM/E5 (los .safetensors no se suben)
+│   ├── models/manifest.json    # Perfiles y sumas SHA-256 de modelos BERT/MiniLM/E5
+│   └── typst_templates/        # Plantillas de imprenta (classic_family, modern_bento, kitchen_coil, cover_spread)
 ├── apps/
-│   └── tauri-app/plugins/
-│       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
-│       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
-│       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
+│   ├── ui-shared/              # Componentes Svelte 5 "Mercado Fresco Pop" + fuentes .woff2 offline
+│   ├── tauri-app/              # Shell multiplataforma Tauri v2 (Desktop, iOS, Android)
+│   │   ├── src-tauri/          # Orquestador Rust e IPC (#[tauri::command])
+│   │   └── plugins/
+│   │       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
+│   │       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
+│   │       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
+│   └── web-pwa/                # PWA familiar offline-first conectada a crates/wasm-web
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
     ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF
     ├── local-embed/            # Motor Candle en Rust: embeddings normalizados FLOAT[256] + modo ligero offline
-    ├── nutrition/              # Conversión de medidas caseras a gramos, macros, alérgenos y mejoras
+    ├── nutrition/              # Conversión de medidas caseras a gramos, macros, alérgenos y variantes
     ├── heuristic-nlp/          # Parser determinista de texto OCR/manuscritos en español (sin LLM)
     ├── importer/               # Extractor HTML schema.org/Recipe (JSON-LD/@graph) + limpiador espacial OCR
     ├── crypto/                 # E2EE Híbrido Post-Cuántico 100 % Rust puro (#key, X-Wing, Ed25519+ML-DSA-65, Argon2id)
-    ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV / S3 (SigV4)
+    ├── book-engine/            # Curador local, auditoría >= 220 DPI y compilador Typst (interior.pdf + cover.pdf)
+    ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV / S3
     ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown) para PWA y colaboradores web
     ├── relay-server/           # Micro-servidor ciego en Axum (/v1/share, /v1/mailbox, /v1/print + rate-limit)
-    └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite + importador CSV BEDCA/USDA
+    └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite, CSV BEDCA/USDA y paquete Wasm PWA
 ```
-
-*(Los módulos de las Fases 5 y 6 — `book-engine` con Typst, apps Svelte 5 / Tauri v2 y la plataforma web `cocinametu.es` pública + área privada `/app` con login QR post-cuántico — se incorporan en las siguientes fases según [`progress.md`](./progress.md)).*
 
 ---
 
-## Inicio Rápido / Quick Start
+## Guía de Compilación y Ejecución
 
 ### Requisitos
-- **Rust** `1.80+` (`rustup`, `cargo`, `rustfmt`, `clippy`). No requiere instalar SQLite en el sistema gracias a `rusqlite` con `bundled`.
+- **Rust** `1.85+` (`rustup target add wasm32-unknown-unknown`, `rustfmt`, `clippy`). No requiere instalar SQLite ni `wasm-bindgen-cli` global en el sistema.
+- **Node.js** `22+` y **pnpm** `10+`.
 
-### Compilar, regenerar semilla y ejecutar tests
+### 1. Verificación Completa del Núcleo Rust y Frontend
 
 ```bash
-# 1. Regenerar (opcional) el catálogo nutricional SQLite desde crates/seed-builder
-cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite
-
-# 2. Descargar (opcional) el modelo local de embeddings con verificación SHA-256 (~34 MB)
-#    Nota: cargo test funciona 100 % offline sin este paso gracias al modo determinista ligero.
-# ./scripts/download-embedding-model.sh bge-micro-v2
-
-# 3. Ampliar (opcional) la semilla importando un CSV compatible con BEDCA / USDA
-# cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite --import-foods-csv ruta/bedca.csv
-
-# 4. Verificar formato, compilación Wasm post-cuántica, linter estricto y batería completa de tests
+# Verificar formato, compilación Wasm post-cuántica, linter estricto y tests en Rust
 cargo fmt --all -- --check
 cargo check -p wasm-web --target wasm32-unknown-unknown
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Instalar dependencias frontend, pasar svelte-check + tsc estricto y empaquetar PWA + Tauri UI
+pnpm install
+pnpm check
+pnpm build
+```
+
+### 2. Web PWA (`apps/web-pwa` + `crates/wasm-web`)
+
+```bash
+# Compila wasm-web a wasm32-unknown-unknown, genera bindings locales y levanta servidor de desarrollo
+pnpm --filter @recetario/web-pwa dev
+
+# Genera el bundle estático de producción 100 % offline en apps/web-pwa/dist/
+pnpm --filter @recetario/web-pwa build
+```
+
+### 3. Aplicación Nativa de Escritorio, iOS y Android (`apps/tauri-app`)
+
+```bash
+# Desarrollo UI rápido con Vite
+pnpm --filter @recetario/tauri-app dev
+
+# Compilar app nativa de escritorio con ventana WebView (macOS / Windows / Linux con webkit2gtk)
+# Requiere @tauri-apps/cli (`pnpm dlx @tauri-apps/cli build -- --features desktop-wry`)
+cd apps/tauri-app && pnpm dlx @tauri-apps/cli dev -- --features desktop-wry
+
+# Inicializar y compilar destinos móviles Tauri v2 (requiere Xcode en macOS / Android SDK+NDK)
+cd apps/tauri-app && pnpm dlx @tauri-apps/cli ios init
+cd apps/tauri-app && pnpm dlx @tauri-apps/cli android init
+```
+
+### 4. Micro-Servidor Relay Ciego (`crates/relay-server`)
+
+```bash
+# Por defecto escucha en 0.0.0.0:8787 con almacenamiento en memoria o en disco (RELAY_STORAGE_DIR)
+RELAY_STORAGE_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run -p recetario-relay-server
 ```
 
 ---
@@ -98,14 +132,15 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `recipes_vec` + fusión RRF) e importador Web `schema.org/Recipe` + limpiador OCR.
 - [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
 - [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV / S3, `wasm-web` y `relay-server` ciego en Axum.
-- [ ] **Fase 5:** Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`).
+- [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
 - [ ] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
+- [ ] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
 
 ---
 
 ## Desarrollo Guiado por Especificación con IA (`prompts/`)
 
-El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-Driven Development** para construir, auditar o reproducir el proyecto desde cero fase por fase con cualquier agente de programación (Antigravity, Claude Code, Gemini CLI, Cursor, Codex, OpenCode, etc.):
+El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-Driven Development** para construir, auditar o reproducir el proyecto fase por fase:
 
 - [`prompts/README.md`](./prompts/README.md) — Flujo recomendado de sesión limpia por fase y criterios de verificación.
 - [`prompts/01-phase-1-core-nutrition-nlp.md`](./prompts/01-phase-1-core-nutrition-nlp.md) — Dominio, SQLite+FTS5, semilla nutricional y parser heurístico OCR.
@@ -114,6 +149,7 @@ El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-
 - [`prompts/04-phase-4-e2ee-backups-wasm-relay.md`](./prompts/04-phase-4-e2ee-backups-wasm-relay.md) — Cifrado E2EE híbrido post-cuántico (`X-Wing`, `ML-DSA-65`, `XChaCha20-Poly1305`), backups `.tar.zst`, `wasm-web` y `relay-server`.
 - [`prompts/05-phase-5-typst-books-bento-ui.md`](./prompts/05-phase-5-typst-books-bento-ui.md) — Motor editorial `typst` (`interior.pdf` + `cover.pdf`) e interfaz Bento Grid Svelte 5 ([`UI_SPEC.md`](./UI_SPEC.md)).
 - [`prompts/06-phase-6-plataforma-web-publica-area-privada.md`](./prompts/06-phase-6-plataforma-web-publica-area-privada.md) — Plataforma web `cocinametu.es` (sitio público + área privada Desktop Bento con login QR post-cuántico).
+- [`prompts/07-phase-7-comparticion-avanzada-autoalojada.md`](./prompts/07-phase-7-comparticion-avanzada-autoalojada.md) — Compartición autoalojada (`SHARING_SPEC.md`), archivos `.cocina` y transferencia QR directa offline.
 
 ---
 

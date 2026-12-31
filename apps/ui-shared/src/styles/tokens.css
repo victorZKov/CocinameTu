@@ -1,0 +1,83 @@
+/* ==========================================================================
+   UI_SPEC.md — Tokens Obligatorios "Mercado Fresco Pop" (100 % Offline-First)
+   CERO llamadas a Google Fonts o CDNs externos.
+   ========================================================================== */
+
+@font-face {
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('../../assets/fonts/plus-jakarta-sans-latin.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Fraunces';
+  font-style: normal;
+  font-weight: 500 800;
+  font-display: swap;
+  src: url('../../assets/fonts/fraunces-latin.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 500 700;
+  font-display: swap;
+  src: url('../../assets/fonts/jetbrains-mono-latin.woff2') format('woff2');
+}
+
+:root {
+  /* Superficies y Fondos */
+  --bg-canvas: #FAF8F5;           /* Fondo principal papel crema cálido */
+  --bg-card: #FFFFFF;             /* Superficie de tarjeta Bento estándar */
+  --bg-elevated: #FFFDF9;         /* Modales y barra inferior */
+
+  /* Tipografía y Tinta */
+  --text-primary: #1E1916;        /* Carbón cálido de máximo contraste (AAA) */
+  --text-secondary: #6B6158;      /* Metadatos, subtítulos y notas */
+  --text-on-accent: #FFFFFF;      /* Texto sobre botones vibrantes */
+  --border-subtle: #EFEAE2;       /* Divisor suave de tarjetas */
+
+  /* Paleta Vibrante Pop + Variantes Pastel para Bento */
+  --color-mint: #26C485;          /* Nutrición, salud, éxito, carbohidratos/verduras */
+  --color-mint-soft: #EBF9F3;
+  --color-mint-light: #EBF9F3;
+  --color-mint-ink: #0E6945;
+
+  --color-tangerine: #FF6B35;     /* Acción principal, escáner OCR, cocinar, calor/grasas */
+  --color-tangerine-soft: #FFF2EB;
+  --color-tangerine-light: #FFF2EB;
+  --color-tangerine-ink: #9E340D;
+
+  --color-berry: #E83F6F;         /* Libros impresos, favoritos familiares, proteínas, postres */
+  --color-berry-soft: #FFF1F4;
+  --color-berry-light: #FFF1F4;
+  --color-berry-ink: #9B1B3F;
+
+  --color-saffron: #FFB800;       /* Temporizadores, trucos de la abuela, valoraciones */
+  --color-saffron-soft: #FFF9E6;
+  --color-saffron-light: #FFF9E6;
+  --color-saffron-ink: #7A5200;
+
+  /* Tipografía local offline */
+  --font-display: 'Fraunces', 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Radios y Espaciado Bento */
+  --radius-sm: 12px;
+  --radius-md: 20px;
+  --radius-bento: 28px;
+  --radius-lg: 28px;
+  --radius-pill: 9999px;
+
+  /* Áreas táctiles mínimas ("Manos Sucias" >= 48x48px) */
+  --target-min: 48px;
+  --cta-height: 56px;
+
+  /* Elevación */
+  --shadow-bento: 0 4px 14px rgba(30, 25, 22, 0.05), 0 1px 3px rgba(30, 25, 22, 0.03);
+  --shadow-cta: 0 6px 16px rgba(255, 107, 53, 0.25);
+  --shadow-nav: 0 -4px 20px rgba(30, 25, 22, 0.06);
+}

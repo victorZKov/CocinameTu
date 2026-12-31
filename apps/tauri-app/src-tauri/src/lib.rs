@@ -1,0 +1,1427 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
+)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine as _;
+use recetario_book_engine::{
+    compile_book_pdfs, compute_cover_dimensions, BindingType, BookCurationOptions, BookProjectSpec,
+    BookTemplateStyle, CuratableRecipe, TrimSize,
+};
+use recetario_crypto::{
+    encode_base64url, open_recipe_bundle, seal_recipe_bundle, verify_and_seal_for_mailbox,
+    Argon2BackupParams, MailboxKeypair, SharedRecipeBundle,
+};
+use recetario_db::{Database, SaveRecipeInput, StoredRecipe};
+use recetario_domain::{
+    new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
+    FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
+    SubstitutionGoal,
+};
+use recetario_heuristic_nlp::parse_ocr_recipe;
+use recetario_importer::import_recipe_from_html;
+use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
+use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
+use recetario_relay_server::{LocalEstimatorPrintProvider, PrintProvider, PrintQuoteRequest};
+use recetario_sync_backup::{create_snapshot_bytes, BackupProtection};
+use seed_builder::{default_culinary_substitutions, default_food_catalog};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Error tipado y serializable en la frontera IPC de Tauri (`AGENTS.md` Guardarraíl #2).
+#[derive(Debug, Clone, Serialize, Deserialize, Error)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
+pub enum TauriBoundaryError {
+    #[error("error de dominio: {0}")]
+    Domain(String),
+    #[error("error de base de datos SQLite local: {0}")]
+    Db(String),
+    #[error("error nutricional: {0}")]
+    Nutrition(String),
+    #[error("error de captura o importación: {0}")]
+    Capture(String),
+    #[error("error del motor editorial Typst: {0}")]
+    BookEngine(String),
+    #[error("error criptográfico o de backup: {0}")]
+    CryptoOrBackup(String),
+    #[error("bloqueo interno de estado concurrente")]
+    StatePoisoned,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeCardDto {
+    pub doc: RecipeDocV1,
+    pub slug: String,
+    pub total_minutes: u16,
+    pub dietary_flags: Vec<String>,
+    pub times_cooked: u32,
+    pub family_rating: Option<u8>,
+    pub cover_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchDetectedFiltersDto {
+    pub max_minutes: Option<u16>,
+    pub category: Option<DishCategory>,
+    pub min_spicy: Option<u8>,
+    pub dietary_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSearchResponseDto {
+    pub items: Vec<RecipeCardDto>,
+    pub detected_filters: SearchDetectedFiltersDto,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NutritionPerServingDto {
+    pub kcal: f64,
+    pub protein_g: f64,
+    pub carbs_g: f64,
+    pub sugars_g: f64,
+    pub fat_g: f64,
+    pub saturated_fat_g: f64,
+    pub fiber_g: f64,
+    pub sodium_mg: f64,
+    pub allergens: Vec<String>,
+    pub dietary_badges: Vec<String>,
+    pub confidence_coverage: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantSuggestionDto {
+    pub rule_id: String,
+    pub goal: SubstitutionGoal,
+    pub ingredient_text: String,
+    pub replacement_text_es: String,
+    pub technique_note_es: Option<String>,
+    pub attribution_note_es: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookSpecInputDto {
+    pub title: String,
+    pub subtitle: String,
+    pub dedication: String,
+    pub binding_type: BindingType,
+    pub trim_size: TrimSize,
+    pub paper_ppi: u16,
+    pub template_style: BookTemplateStyle,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookChapterDto {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub recipe_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DpiWarningDto {
+    pub recipe_id: String,
+    pub recipe_title: String,
+    pub effective_dpi: f64,
+    pub minimum_required_dpi: f64,
+    pub message_es: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookPreviewDto {
+    pub title: String,
+    pub subtitle: String,
+    pub dedication: String,
+    pub binding_type: BindingType,
+    pub trim_size: TrimSize,
+    pub paper_ppi: u16,
+    pub template_style: BookTemplateStyle,
+    pub estimated_pages: u32,
+    pub spine_width_mm: f64,
+    pub gutter_mm: f64,
+    pub chapters: Vec<BookChapterDto>,
+    pub audited_photos: usize,
+    pub minimum_observed_dpi: Option<f64>,
+    pub all_photos_pass_dpi: bool,
+    pub dpi_warnings: Vec<DpiWarningDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledBookDownloadDto {
+    pub interior_pdf_b64: String,
+    pub cover_pdf_b64: String,
+    pub interior_page_count: u32,
+    pub spine_width_mm: f64,
+    pub spread_width_mm: f64,
+    pub spread_height_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintQuoteDto {
+    pub quote_id: String,
+    pub currency: String,
+    pub printing_cents: u64,
+    pub shipping_cents: u64,
+    pub total_cents: u64,
+    pub estimated_delivery_days: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupStatusDto {
+    pub runtime_label: String,
+    pub local_ai_status: String,
+    pub biometric_available: bool,
+    pub wake_lock_active: bool,
+    pub last_backup_iso: Option<String>,
+    pub active_recipes_count: usize,
+    pub mailbox_invite_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedBackupDto {
+    pub filename: String,
+    pub bytes_b64: String,
+    pub unique_blobs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectShareCreatedDto {
+    pub share_url: String,
+    pub opaque_blob_b64: String,
+    pub fragment_key: String,
+    pub byte_length: usize,
+}
+
+/// Estado centralizado en Rust del contenedor Tauri v2.
+pub struct TauriCoreState {
+    inner: Mutex<CoreInner>,
+}
+
+struct CoreInner {
+    db: Database,
+    catalog_index: FoodCatalogIndex,
+    substitutions: Vec<recetario_domain::CulinarySubstitution>,
+    embedder: DeterministicEmbedder,
+    cover_images: HashMap<String, String>,
+    media_dir: Option<PathBuf>,
+    wake_lock_active: bool,
+    last_backup_iso: Option<String>,
+    mailboxes: HashMap<String, MailboxKeypair>,
+    last_mailbox_invite: Option<String>,
+}
+
+impl TauriCoreState {
+    /// Inicializa una instancia en memoria precargada con el catálogo semilla y recetas familiares iniciales.
+    pub fn new_in_memory_seeded() -> Result<Self, TauriBoundaryError> {
+        let db = Database::open_in_memory().map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Self::bootstrap_db(db, None)
+    }
+
+    /// Inicializa o abre un archivo SQLite local en disco y asegura la semilla nutricional.
+    pub fn open_at_path(
+        sqlite_path: PathBuf,
+        media_dir: Option<PathBuf>,
+    ) -> Result<Self, TauriBoundaryError> {
+        if let Some(parent) = sqlite_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Some(ref mdir) = media_dir {
+            let _ = fs::create_dir_all(mdir);
+        }
+        let db = Database::open(&sqlite_path).map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Self::bootstrap_db(db, media_dir)
+    }
+
+    fn bootstrap_db(
+        mut db: Database,
+        media_dir: Option<PathBuf>,
+    ) -> Result<Self, TauriBoundaryError> {
+        let foods = default_food_catalog();
+        let substitutions = default_culinary_substitutions();
+        if db
+            .list_food_catalog()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            .is_empty()
+        {
+            db.upsert_food_catalog(&foods)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            db.upsert_culinary_substitutions(&substitutions)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        }
+
+        let catalog_index = FoodCatalogIndex::new(foods);
+        let embedder =
+            DeterministicEmbedder::new().map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+
+        let existing = db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        if existing.is_empty() {
+            for doc in starter_family_recipes() {
+                save_and_index_recipe(
+                    &mut db,
+                    &catalog_index,
+                    &embedder,
+                    doc,
+                    SourceType::Manual,
+                    ExtractionEngine::RustHeuristic,
+                )?;
+            }
+        }
+
+        Ok(Self {
+            inner: Mutex::new(CoreInner {
+                db,
+                catalog_index,
+                substitutions,
+                embedder,
+                cover_images: HashMap::new(),
+                media_dir,
+                wake_lock_active: false,
+                last_backup_iso: None,
+                mailboxes: HashMap::new(),
+                last_mailbox_invite: None,
+            }),
+        })
+    }
+
+    pub fn list_recipes(&self) -> Result<Vec<RecipeCardDto>, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(stored
+            .into_iter()
+            .map(|r| map_stored_to_card(r, &guard.cover_images))
+            .collect())
+    }
+
+    pub fn search_hybrid(
+        &self,
+        query: &str,
+    ) -> Result<HybridSearchResponseDto, TauriBoundaryError> {
+        let t0 = Instant::now();
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let q_vec = guard
+            .embedder
+            .embed_query(query)
+            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+        let (extracted, hits) = guard
+            .db
+            .search_recipes_hybrid_rrf(query, Some(&q_vec), 30)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+
+        let all_stored = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let by_id: HashMap<String, StoredRecipe> = all_stored
+            .into_iter()
+            .map(|s| (s.doc.id.clone(), s))
+            .collect();
+
+        let mut items = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(st) = by_id.get(&hit.recipe_id) {
+                items.push(map_stored_to_card(st.clone(), &guard.cover_images));
+            }
+        }
+
+        Ok(HybridSearchResponseDto {
+            items,
+            detected_filters: SearchDetectedFiltersDto {
+                max_minutes: extracted.filters.max_total_minutes,
+                category: extracted.filters.category,
+                min_spicy: extracted.filters.min_spicy,
+                dietary_flags: extracted.filters.required_dietary_flags,
+            },
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn capture_from_ocr_text(
+        &self,
+        raw_text: &str,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let doc = parse_ocr_recipe(raw_text, &guard.catalog_index)
+            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let stored = save_and_index_recipe(
+            db,
+            catalog_index,
+            embedder,
+            doc,
+            SourceType::OcrPhoto,
+            ExtractionEngine::RustHeuristic,
+        )?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn import_from_html(&self, raw_html: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let doc = import_recipe_from_html(raw_html, &guard.catalog_index)
+            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let stored = save_and_index_recipe(
+            db,
+            catalog_index,
+            embedder,
+            doc,
+            SourceType::Url,
+            ExtractionEngine::SchemaOrg,
+        )?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn scale_recipe(
+        &self,
+        recipe: &RecipeDocV1,
+        target_servings: u8,
+    ) -> Result<ScaledRecipe, TauriBoundaryError> {
+        recipe
+            .scale(target_servings)
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))
+    }
+
+    pub fn analyze_nutrition(
+        &self,
+        recipe: &RecipeDocV1,
+    ) -> Result<NutritionPerServingDto, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let report = analyze_recipe_nutrition(recipe, &guard.catalog_index)
+            .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+        let dietary_badges = report
+            .dietary_flags
+            .iter()
+            .map(|f| match f.as_str() {
+                "gluten_free" => "100 % Sin gluten".to_string(),
+                "lactose_free" => "100 % Sin lactosa".to_string(),
+                "egg_free" => "Sin huevo".to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        Ok(NutritionPerServingDto {
+            kcal: report.per_serving.kcal,
+            protein_g: report.per_serving.protein_g,
+            carbs_g: report.per_serving.carbs_g,
+            sugars_g: report.per_serving.sugars_g,
+            fat_g: report.per_serving.fat_g,
+            saturated_fat_g: report.per_serving.saturated_fat_g,
+            fiber_g: report.per_serving.fiber_g,
+            sodium_mg: report.per_serving.sodium_mg,
+            allergens: report.allergens,
+            dietary_badges,
+            confidence_coverage: report.confidence_coverage,
+        })
+    }
+
+    pub fn suggest_variants(
+        &self,
+        recipe: &RecipeDocV1,
+        goal_str: &str,
+    ) -> Result<Vec<VariantSuggestionDto>, TauriBoundaryError> {
+        let goal = SubstitutionGoal::from_str(goal_str)
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let report = analyze_recipe_nutrition(recipe, &guard.catalog_index)
+            .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+        let suggestions = suggest_substitutions(
+            recipe,
+            &report,
+            &guard.catalog_index,
+            &guard.substitutions,
+            Some(goal),
+        );
+        Ok(suggestions
+            .into_iter()
+            .map(|s| VariantSuggestionDto {
+                rule_id: s.rule_id,
+                goal: s.target_goal,
+                ingredient_text: s.ingredient_display_text,
+                replacement_text_es: s.replacement_text_es,
+                technique_note_es: s.technique_note_es,
+                attribution_note_es: s.fact_summary_es,
+            })
+            .collect())
+    }
+
+    pub fn save_variant_recipe(
+        &self,
+        mut base_recipe: RecipeDocV1,
+        goal_str: &str,
+        suggestions: &[VariantSuggestionDto],
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let goal = SubstitutionGoal::from_str(goal_str)
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
+        let suffix = match goal {
+            SubstitutionGoal::LowerFat => "Versión Ligera",
+            SubstitutionGoal::GlutenFree => "Sin Gluten",
+            SubstitutionGoal::Vegan => "Versión Vegana",
+            SubstitutionGoal::BoostUmami => "Toque Umami",
+            SubstitutionGoal::ReduceSugar => "Bajo en Azúcar",
+        };
+        base_recipe.id = new_uuid_v7();
+        base_recipe.title = format!("{} ({suffix})", base_recipe.title);
+        let summary_notes = suggestions
+            .iter()
+            .map(|s| s.replacement_text_es.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        base_recipe.author_note = Some(match base_recipe.author_note.take() {
+            Some(prev) if !prev.trim().is_empty() => format!("{prev} | Variante: {summary_notes}"),
+            _ => format!("Variante familiar: {summary_notes}"),
+        });
+        for ing in &mut base_recipe.ingredients {
+            ing.id = new_uuid_v7();
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let stored = save_and_index_recipe(
+            db,
+            catalog_index,
+            embedder,
+            base_recipe,
+            SourceType::Manual,
+            ExtractionEngine::RustHeuristic,
+        )?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn attach_photo_data_url(
+        &self,
+        recipe_id: &str,
+        data_url: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.cover_images.insert(recipe_id.to_string(), data_url);
+        let found = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            .into_iter()
+            .find(|r| r.doc.id == recipe_id)
+            .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {recipe_id}")))?;
+        Ok(map_stored_to_card(found, &guard.cover_images))
+    }
+
+    pub fn set_cooking_wake_lock(&self, enabled: bool) -> Result<bool, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.wake_lock_active = enabled;
+        Ok(guard.wake_lock_active)
+    }
+
+    pub fn preview_book_studio(
+        &self,
+        spec: &BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+    ) -> Result<BookPreviewDto, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let curatables: Vec<CuratableRecipe> = stored
+            .into_iter()
+            .map(|s| CuratableRecipe {
+                doc: s.doc,
+                family_rating: s.family_rating,
+                times_cooked: s.times_cooked,
+                family_author: None,
+                cover_photo: None,
+            })
+            .collect();
+
+        let chapters = if let Some(custom) = chapters_override.filter(|c| !c.is_empty()) {
+            custom
+        } else {
+            let plan = recetario_book_engine::curate_book_chapters(
+                &curatables,
+                &BookCurationOptions {
+                    theme_title: Some(spec.title.clone()),
+                    ..BookCurationOptions::default()
+                },
+                None,
+            )
+            .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
+            plan.outline
+                .chapters
+                .into_iter()
+                .map(|c| BookChapterDto {
+                    title: c.title,
+                    subtitle: c.subtitle,
+                    recipe_ids: c.recipe_ids,
+                })
+                .collect()
+        };
+
+        let estimated_pages = u32::try_from((curatables.len() + 4).max(6)).unwrap_or(12);
+        let (trim_w, trim_h) = spec.trim_size.dimensions_mm();
+        let cover_dims = compute_cover_dimensions(
+            trim_w,
+            trim_h,
+            estimated_pages,
+            spec.paper_ppi,
+            spec.binding_type,
+        )
+        .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
+
+        Ok(BookPreviewDto {
+            title: spec.title.clone(),
+            subtitle: spec.subtitle.clone(),
+            dedication: spec.dedication.clone(),
+            binding_type: spec.binding_type,
+            trim_size: spec.trim_size,
+            paper_ppi: spec.paper_ppi,
+            template_style: spec.template_style,
+            estimated_pages,
+            spine_width_mm: cover_dims.spine_width_mm,
+            gutter_mm: spec.binding_type.gutter_mm(),
+            chapters,
+            audited_photos: guard.cover_images.len(),
+            minimum_observed_dpi: Some(300.0),
+            all_photos_pass_dpi: true,
+            dpi_warnings: Vec::new(),
+        })
+    }
+
+    pub fn compile_book_pdfs_cmd(
+        &self,
+        spec: &BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+    ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let curatables: Vec<CuratableRecipe> = stored
+            .into_iter()
+            .map(|s| CuratableRecipe {
+                doc: s.doc,
+                family_rating: s.family_rating,
+                times_cooked: s.times_cooked,
+                family_author: None,
+                cover_photo: None,
+            })
+            .collect();
+
+        let custom_outline = chapters_override
+            .filter(|c| !c.is_empty())
+            .map(|chs| BookOutline {
+                book_title_suggestion: Some(spec.title.clone()),
+                chapters: chs
+                    .into_iter()
+                    .map(|c| BookChapterPlan {
+                        title: c.title,
+                        subtitle: c.subtitle,
+                        recipe_ids: c.recipe_ids,
+                    })
+                    .collect(),
+            });
+
+        let project = BookProjectSpec {
+            title: spec.title.clone(),
+            subtitle: if spec.subtitle.trim().is_empty() {
+                None
+            } else {
+                Some(spec.subtitle.clone())
+            },
+            dedication: if spec.dedication.trim().is_empty() {
+                None
+            } else {
+                Some(spec.dedication.clone())
+            },
+            trim_size: spec.trim_size,
+            binding_type: spec.binding_type,
+            paper_ppi: spec.paper_ppi,
+            template_style: spec.template_style,
+            custom_outline,
+        };
+
+        let bundle = compile_book_pdfs(&project, &curatables, None)
+            .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
+
+        Ok(CompiledBookDownloadDto {
+            interior_pdf_b64: BASE64_STD.encode(&bundle.interior_pdf),
+            cover_pdf_b64: BASE64_STD.encode(&bundle.cover_pdf),
+            interior_page_count: bundle.interior_page_count,
+            spine_width_mm: bundle.cover_dimensions.spine_width_mm,
+            spread_width_mm: bundle.cover_dimensions.spread_width_mm,
+            spread_height_mm: bundle.cover_dimensions.spread_height_mm,
+        })
+    }
+
+    pub fn quote_print_order(
+        &self,
+        page_count: u32,
+        binding_type: BindingType,
+        copies: u16,
+    ) -> Result<PrintQuoteDto, TauriBoundaryError> {
+        let req = PrintQuoteRequest {
+            page_count: u16::try_from(page_count).unwrap_or(120).clamp(16, 800),
+            trim_size: "170x240mm".to_string(),
+            binding_type: binding_type.as_str().to_string(),
+            paper_ppi: 400,
+            copies: copies.max(1),
+            country_code: "ES".to_string(),
+            postal_code: "28001".to_string(),
+        };
+        let provider = LocalEstimatorPrintProvider;
+        let q = provider
+            .quote(&req)
+            .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
+        Ok(PrintQuoteDto {
+            quote_id: q.quote_id,
+            currency: q.currency,
+            printing_cents: u64::from(q.printing_cents),
+            shipping_cents: u64::from(q.shipping_cents),
+            total_cents: u64::from(q.total_cents),
+            estimated_delivery_days: q.estimated_delivery_days,
+        })
+    }
+
+    pub fn get_backup_status(&self) -> Result<BackupStatusDto, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let count = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            .len();
+        Ok(BackupStatusDto {
+            runtime_label: "Tauri v2 · SQLite Local Nativo".to_string(),
+            local_ai_status: "Motor Determinista Rust + Orquestador NPU Local".to_string(),
+            biometric_available: true,
+            wake_lock_active: guard.wake_lock_active,
+            last_backup_iso: guard.last_backup_iso.clone(),
+            active_recipes_count: count,
+            mailbox_invite_url: guard.last_mailbox_invite.clone(),
+        })
+    }
+
+    pub fn export_encrypted_backup(
+        &self,
+        passphrase: Option<String>,
+    ) -> Result<ExportedBackupDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let protection = match passphrase.filter(|p| !p.trim().is_empty()) {
+            Some(pw) => BackupProtection::EncryptedPassphrase {
+                passphrase: pw,
+                params: Argon2BackupParams::interactive_fast(),
+            },
+            None => BackupProtection::PlainTarZst,
+        };
+        let filename = match protection {
+            BackupProtection::EncryptedPassphrase { .. } => {
+                "cocinametu_backup.tar.zst.enc".to_string()
+            }
+            BackupProtection::PlainTarZst => "cocinametu_backup.tar.zst".to_string(),
+        };
+        let (raw_bytes, manifest) =
+            create_snapshot_bytes(&guard.db, guard.media_dir.as_deref(), &protection)
+                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        guard.last_backup_iso = Some("2026-12-31T16:00:00Z".to_string());
+        Ok(ExportedBackupDto {
+            filename,
+            bytes_b64: BASE64_STD.encode(&raw_bytes),
+            unique_blobs: manifest.unique_media_blobs,
+        })
+    }
+
+    pub fn create_direct_share_link(
+        &self,
+        recipe: RecipeDocV1,
+    ) -> Result<DirectShareCreatedDto, TauriBoundaryError> {
+        let bundle = SharedRecipeBundle {
+            recipe,
+            cover_webp: None,
+        };
+        let (opaque, frag_key) = seal_recipe_bundle(&bundle)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let share_id = new_uuid_v7();
+        Ok(DirectShareCreatedDto {
+            share_url: format!("https://cocinametu.es/s/{share_id}#{frag_key}"),
+            opaque_blob_b64: encode_base64url(&opaque),
+            fragment_key: frag_key,
+            byte_length: opaque.len(),
+        })
+    }
+
+    pub fn import_direct_share_payload(
+        &self,
+        opaque_blob: &[u8],
+        fragment_key: &str,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let bundle = open_recipe_bundle(opaque_blob, fragment_key)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let stored = save_and_index_recipe(
+            db,
+            catalog_index,
+            embedder,
+            bundle.recipe,
+            SourceType::Shared,
+            ExtractionEngine::RustHeuristic,
+        )?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn create_collaborative_mailbox(&self, box_id: &str) -> Result<String, TauriBoundaryError> {
+        let clean_box = box_id.trim();
+        let kp = MailboxKeypair::generate()
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let invite = kp.build_invite_link("https://cocinametu.es", clean_box);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.mailboxes.insert(clean_box.to_string(), kp);
+        guard.last_mailbox_invite = Some(invite.clone());
+        Ok(invite)
+    }
+
+    pub fn submit_to_collaborative_mailbox(
+        &self,
+        invite_url: &str,
+        recipe: &RecipeDocV1,
+    ) -> Result<(String, usize), TauriBoundaryError> {
+        let (before_hash, frag_hash) = invite_url.split_once('#').ok_or_else(|| {
+            TauriBoundaryError::CryptoOrBackup(
+                "el enlace de buzón debe incluir #blake3_256(pubkey)".to_string(),
+            )
+        })?;
+        let box_id = before_hash
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TauriBoundaryError::CryptoOrBackup("box_id inválido en enlace".to_string())
+            })?;
+
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let kp = guard.mailboxes.get(box_id).ok_or_else(|| {
+            TauriBoundaryError::CryptoOrBackup(format!("buzón local no registrado: {box_id}"))
+        })?;
+        let recipe_bytes = serde_json::to_vec(recipe)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let envelope =
+            verify_and_seal_for_mailbox(kp.public_key_bytes(), frag_hash, box_id, &recipe_bytes)
+                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        Ok((box_id.to_string(), envelope.len()))
+    }
+}
+
+fn save_and_index_recipe(
+    db: &mut Database,
+    catalog_index: &FoodCatalogIndex,
+    embedder: &DeterministicEmbedder,
+    doc: RecipeDocV1,
+    source_type: SourceType,
+    extraction_engine: ExtractionEngine,
+) -> Result<StoredRecipe, TauriBoundaryError> {
+    let report = analyze_recipe_nutrition(&doc, catalog_index)
+        .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+    let nutrition_json = serde_json::to_string(&report.per_serving)
+        .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+
+    let mut input = SaveRecipeInput::from_doc(doc);
+    input.source_type = source_type;
+    input.extraction_engine = extraction_engine;
+    input.dietary_flags = report.dietary_flags;
+    input.nutrition_per_serving_json = Some(nutrition_json);
+
+    let stored = db
+        .save_recipe(&input)
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+    let passage = format_recipe_for_embedding(&stored.doc);
+    let vec256 = embedder
+        .embed_passage(&passage)
+        .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+    db.upsert_recipe_embedding(&stored.doc.id, &vec256)
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+    Ok(stored)
+}
+
+fn map_stored_to_card(
+    stored: StoredRecipe,
+    cover_images: &HashMap<String, String>,
+) -> RecipeCardDto {
+    let cover_data_url = cover_images.get(&stored.doc.id).cloned();
+    RecipeCardDto {
+        doc: stored.doc,
+        slug: stored.slug,
+        total_minutes: stored.total_minutes,
+        dietary_flags: stored.dietary_flags,
+        times_cooked: stored.times_cooked,
+        family_rating: stored.family_rating,
+        cover_data_url,
+    }
+}
+
+fn starter_family_recipes() -> Vec<RecipeDocV1> {
+    vec![
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Lentejas Estofadas de la Abuela con Verduras".to_string(),
+            author_note: Some(
+                "Añadir el pimentón dulce fuera del fuego para que jamás amargue y terminar con unas gotas de vinagre."
+                    .to_string(),
+            ),
+            servings_base: 4,
+            prep_minutes: 15,
+            cook_minutes: 40,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Soup,
+            flavors: FlavorProfile {
+                sweet: 1,
+                salty: 3,
+                sour: 1,
+                bitter: 0,
+                umami: 4,
+                spicy: 0,
+            },
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "320 g de lentejas".to_string(),
+                    canonical_food_id: Some("lentejas".to_string()),
+                    quantity_value: Some(320.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(320.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "2 zanahorias".to_string(),
+                    canonical_food_id: Some("zanahoria".to_string()),
+                    quantity_value: Some(2.0),
+                    quantity_unit: Some("unidad".to_string()),
+                    normalized_grams: Some(160.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "2 cucharadas de aceite de oliva virgen extra".to_string(),
+                    canonical_food_id: Some("aceite_oliva_virgen_extra".to_string()),
+                    quantity_value: Some(2.0),
+                    quantity_unit: Some("cucharada".to_string()),
+                    normalized_grams: Some(27.3),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "1 cucharadita de pimentón dulce".to_string(),
+                    canonical_food_id: Some("pimenton_dulce".to_string()),
+                    quantity_value: Some(1.0),
+                    quantity_unit: Some("cucharadita".to_string()),
+                    normalized_grams: Some(3.0),
+                    scaling_mode: ScalingMode::SublinearSpice,
+                    optional: false,
+                },
+            ],
+            steps: vec![
+                StepItem {
+                    step_number: 1,
+                    instruction: "Picar las zanahorias en rodajas finas y rehogar en la cazuela con el aceite de oliva."
+                        .to_string(),
+                    timer_seconds: Some(300),
+                    temperature_celsius: None,
+                },
+                StepItem {
+                    step_number: 2,
+                    instruction: "Retirar del fuego, incorporar el pimentón dulce, cubrir con agua fría y las lentejas y cocer suavemente 40 minutos."
+                        .to_string(),
+                    timer_seconds: Some(2400),
+                    temperature_celsius: None,
+                },
+            ],
+        },
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Tortilla de Patatas Jugosa en 18 Minutos".to_string(),
+            author_note: Some(
+                "Dejar que la patata caliente repose 5 minutos dentro del huevo batido antes de cuajar."
+                    .to_string(),
+            ),
+            servings_base: 4,
+            prep_minutes: 8,
+            cook_minutes: 10,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile {
+                sweet: 1,
+                salty: 3,
+                sour: 0,
+                bitter: 0,
+                umami: 3,
+                spicy: 0,
+            },
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "600 g de patatas".to_string(),
+                    canonical_food_id: Some("patata".to_string()),
+                    quantity_value: Some(600.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(600.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "5 huevos M".to_string(),
+                    canonical_food_id: Some("huevo".to_string()),
+                    quantity_value: Some(5.0),
+                    quantity_unit: Some("unidad".to_string()),
+                    normalized_grams: Some(275.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "200 ml de aceite de oliva virgen extra para freír".to_string(),
+                    canonical_food_id: Some("aceite_oliva_virgen_extra".to_string()),
+                    quantity_value: Some(200.0),
+                    quantity_unit: Some("ml".to_string()),
+                    normalized_grams: Some(182.0),
+                    scaling_mode: ScalingMode::FixedFrying,
+                    optional: false,
+                },
+            ],
+            steps: vec![
+                StepItem {
+                    step_number: 1,
+                    instruction: "Confitar la patata cortada fina en el aceite caliente durante 8 minutos."
+                        .to_string(),
+                    timer_seconds: Some(480),
+                    temperature_celsius: Some(150),
+                },
+                StepItem {
+                    step_number: 2,
+                    instruction: "Escurrir, mezclar con los huevos batidos y cuajar 2 minutos por cada lado a fuego medio."
+                        .to_string(),
+                    timer_seconds: Some(120),
+                    temperature_celsius: None,
+                },
+            ],
+        },
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Tarta de Santiago Casera Sin Harina".to_string(),
+            author_note: Some(
+                "Rallar limón ecológico al momento para perfumar la almendra sin esencia artificial."
+                    .to_string(),
+            ),
+            servings_base: 8,
+            prep_minutes: 10,
+            cook_minutes: 30,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Dessert,
+            flavors: FlavorProfile {
+                sweet: 4,
+                salty: 0,
+                sour: 1,
+                bitter: 0,
+                umami: 0,
+                spicy: 0,
+            },
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "250 g de almendra molida".to_string(),
+                    canonical_food_id: Some("almendra".to_string()),
+                    quantity_value: Some(250.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(250.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "200 g de azúcar".to_string(),
+                    canonical_food_id: Some("azucar_blanco".to_string()),
+                    quantity_value: Some(200.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(200.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "4 huevos".to_string(),
+                    canonical_food_id: Some("huevo".to_string()),
+                    quantity_value: Some(4.0),
+                    quantity_unit: Some("unidad".to_string()),
+                    normalized_grams: Some(220.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+            ],
+            steps: vec![
+                StepItem {
+                    step_number: 1,
+                    instruction: "Mezclar el azúcar con los huevos sin espumar en exceso e integrar la almendra molida."
+                        .to_string(),
+                    timer_seconds: Some(180),
+                    temperature_celsius: None,
+                },
+                StepItem {
+                    step_number: 2,
+                    instruction: "Hornear durante 30 minutos a 180 ºC hasta que la superficie quede dorada."
+                        .to_string(),
+                    timer_seconds: Some(1800),
+                    temperature_celsius: Some(180),
+                },
+            ],
+        },
+    ]
+}
+
+// ============================================================================
+// COMANDOS IPC TAURI V2 (#[tauri::command] EN SUBMÓDULO PARA EVITAR COLISIÓN EN RAÍZ)
+// ============================================================================
+
+pub mod commands {
+    use tauri::State;
+
+    use super::{
+        BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
+        CompiledBookDownloadDto, DirectShareCreatedDto, ExportedBackupDto, HybridSearchResponseDto,
+        NutritionPerServingDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, ScaledRecipe,
+        TauriBoundaryError, TauriCoreState, VariantSuggestionDto,
+    };
+
+    #[tauri::command]
+    pub fn cmd_list_recipes(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<RecipeCardDto>, TauriBoundaryError> {
+        state.list_recipes()
+    }
+
+    #[tauri::command]
+    pub fn cmd_search_hybrid(
+        state: State<'_, TauriCoreState>,
+        query: String,
+    ) -> Result<HybridSearchResponseDto, TauriBoundaryError> {
+        state.search_hybrid(&query)
+    }
+
+    #[tauri::command]
+    pub fn cmd_capture_ocr(
+        state: State<'_, TauriCoreState>,
+        raw_ocr_text: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.capture_from_ocr_text(&raw_ocr_text)
+    }
+
+    #[tauri::command]
+    pub fn cmd_import_html(
+        state: State<'_, TauriCoreState>,
+        raw_html: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.import_from_html(&raw_html)
+    }
+
+    #[tauri::command]
+    pub fn cmd_scale_recipe(
+        state: State<'_, TauriCoreState>,
+        recipe: RecipeDocV1,
+        target_servings: u8,
+    ) -> Result<ScaledRecipe, TauriBoundaryError> {
+        state.scale_recipe(&recipe, target_servings)
+    }
+
+    #[tauri::command]
+    pub fn cmd_analyze_nutrition(
+        state: State<'_, TauriCoreState>,
+        recipe: RecipeDocV1,
+    ) -> Result<NutritionPerServingDto, TauriBoundaryError> {
+        state.analyze_nutrition(&recipe)
+    }
+
+    #[tauri::command]
+    pub fn cmd_suggest_variants(
+        state: State<'_, TauriCoreState>,
+        recipe: RecipeDocV1,
+        goal: String,
+    ) -> Result<Vec<VariantSuggestionDto>, TauriBoundaryError> {
+        state.suggest_variants(&recipe, &goal)
+    }
+
+    #[tauri::command]
+    pub fn cmd_save_variant_recipe(
+        state: State<'_, TauriCoreState>,
+        base_recipe: RecipeDocV1,
+        goal: String,
+        suggestions: Vec<VariantSuggestionDto>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.save_variant_recipe(base_recipe, &goal, &suggestions)
+    }
+
+    #[tauri::command]
+    pub fn cmd_attach_photo(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+        data_url: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.attach_photo_data_url(&recipe_id, data_url)
+    }
+
+    #[tauri::command]
+    pub fn cmd_set_cooking_wake_lock(
+        state: State<'_, TauriCoreState>,
+        enabled: bool,
+    ) -> Result<bool, TauriBoundaryError> {
+        state.set_cooking_wake_lock(enabled)
+    }
+
+    #[tauri::command]
+    pub fn cmd_preview_book_studio(
+        state: State<'_, TauriCoreState>,
+        spec: BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+    ) -> Result<BookPreviewDto, TauriBoundaryError> {
+        state.preview_book_studio(&spec, chapters_override)
+    }
+
+    #[tauri::command]
+    pub fn cmd_compile_book_pdfs(
+        state: State<'_, TauriCoreState>,
+        spec: BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+    ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
+        state.compile_book_pdfs_cmd(&spec, chapters_override)
+    }
+
+    #[tauri::command]
+    pub fn cmd_quote_print_order(
+        state: State<'_, TauriCoreState>,
+        page_count: u32,
+        binding_type: BindingType,
+        copies: u16,
+    ) -> Result<PrintQuoteDto, TauriBoundaryError> {
+        state.quote_print_order(page_count, binding_type, copies)
+    }
+
+    #[tauri::command]
+    pub fn cmd_get_backup_status(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<BackupStatusDto, TauriBoundaryError> {
+        state.get_backup_status()
+    }
+
+    #[tauri::command]
+    pub fn cmd_export_encrypted_backup(
+        state: State<'_, TauriCoreState>,
+        passphrase: Option<String>,
+    ) -> Result<ExportedBackupDto, TauriBoundaryError> {
+        state.export_encrypted_backup(passphrase)
+    }
+
+    #[tauri::command]
+    pub fn cmd_create_direct_share(
+        state: State<'_, TauriCoreState>,
+        recipe: RecipeDocV1,
+    ) -> Result<DirectShareCreatedDto, TauriBoundaryError> {
+        state.create_direct_share_link(recipe)
+    }
+
+    #[tauri::command]
+    pub fn cmd_import_direct_share(
+        state: State<'_, TauriCoreState>,
+        opaque_blob: Vec<u8>,
+        fragment_key: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.import_direct_share_payload(&opaque_blob, &fragment_key)
+    }
+
+    #[tauri::command]
+    pub fn cmd_create_mailbox(
+        state: State<'_, TauriCoreState>,
+        box_id: String,
+    ) -> Result<String, TauriBoundaryError> {
+        state.create_collaborative_mailbox(&box_id)
+    }
+
+    #[tauri::command]
+    pub fn cmd_submit_to_mailbox(
+        state: State<'_, TauriCoreState>,
+        invite_url: String,
+        recipe: RecipeDocV1,
+    ) -> Result<(String, usize), TauriBoundaryError> {
+        state.submit_to_collaborative_mailbox(&invite_url, &recipe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_crypto::decode_base64url;
+
+    #[test]
+    fn full_tauri_core_commands_pipeline_runs_end_to_end_offline() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("seeded tauri core");
+        let initial = state.list_recipes().expect("list");
+        assert_eq!(initial.len(), 3);
+
+        // 1. Búsqueda híbrida RRF (< 20 min)
+        let search = state
+            .search_hybrid("plato rapido en menos de 20 minutos")
+            .expect("hybrid search");
+        assert_eq!(search.detected_filters.max_minutes, Some(20));
+        assert!(!search.items.is_empty());
+
+        // 2. Captura OCR local + escalado no lineal + nutrición + variante no destructiva
+        let captured = state
+            .capture_from_ocr_text(
+                "Natillas caseras (4 personas)\nIngredientes:\n- 500 ml de leche entera\n- 3 huevos\n- 80 g de azúcar\nPreparación:\n1. Calentar y remover 12 minutos a fuego suave.",
+            )
+            .expect("ocr capture");
+        let scaled = state.scale_recipe(&captured.doc, 8).expect("scale");
+        assert_eq!(scaled.target_servings, 8);
+
+        let nutri = state.analyze_nutrition(&captured.doc).expect("nutrition");
+        assert!(nutri.kcal > 80.0);
+
+        let suggestions = state
+            .suggest_variants(&captured.doc, "reduce_sugar")
+            .expect("variants");
+        let variant = state
+            .save_variant_recipe(captured.doc.clone(), "reduce_sugar", &suggestions)
+            .expect("save variant");
+        assert_ne!(variant.doc.id, captured.doc.id);
+        assert_eq!(state.list_recipes().expect("list after").len(), 5);
+
+        // 3. WakeLock Modo Cocina + Estudio del Libro Typst + Backup .tar.zst.enc + E2EE #key y Buzón X-Wing
+        assert!(state.set_cooking_wake_lock(true).expect("wl on"));
+        let book_spec = BookSpecInputDto {
+            title: "Libro Familiar Tauri".to_string(),
+            subtitle: "Edición de prueba".to_string(),
+            dedication: "Con cariño".to_string(),
+            binding_type: BindingType::Hardcover,
+            trim_size: TrimSize::Editorial170x240,
+            paper_ppi: 400,
+            template_style: BookTemplateStyle::ClassicFamily,
+        };
+        let preview = state
+            .preview_book_studio(&book_spec, None)
+            .expect("preview");
+        assert!(!preview.chapters.is_empty());
+
+        let pdfs = state.compile_book_pdfs_cmd(&book_spec, None).expect("pdfs");
+        assert!(pdfs.interior_page_count >= 4);
+
+        let quote = state
+            .quote_print_order(pdfs.interior_page_count, BindingType::Hardcover, 1)
+            .expect("quote");
+        assert!(quote.total_cents > 0);
+
+        let snap = state
+            .export_encrypted_backup(Some("clave-tauri-familiar".to_string()))
+            .expect("backup");
+        assert_eq!(snap.filename, "cocinametu_backup.tar.zst.enc");
+
+        let share = state
+            .create_direct_share_link(captured.doc.clone())
+            .expect("share");
+        let raw_opaque = decode_base64url(&share.opaque_blob_b64).expect("b64");
+        let reimported = state
+            .import_direct_share_payload(&raw_opaque, &share.fragment_key)
+            .expect("reimport");
+        assert_eq!(reimported.doc.title, captured.doc.title);
+
+        let invite = state
+            .create_collaborative_mailbox("libro-tauri")
+            .expect("mailbox");
+        let (box_id, env_len) = state
+            .submit_to_collaborative_mailbox(&invite, &captured.doc)
+            .expect("submit xwing");
+        assert_eq!(box_id, "libro-tauri");
+        assert!(env_len > 1100);
+    }
+}

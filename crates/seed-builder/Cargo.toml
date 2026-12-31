@@ -12,3 +12,4 @@ recetario-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+wasm-bindgen-cli-support.workspace = true

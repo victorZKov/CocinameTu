@@ -1,0 +1,10 @@
+{
+  "name": "CocinameTu — Recetario Familiar Local-First",
+  "short_name": "CocinameTu",
+  "description": "Recetario familiar offline-first con cifrado híbrido post-cuántico en WebAssembly.",
+  "lang": "es",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF8F5",
+  "theme_color": "#FF6B35"
+}

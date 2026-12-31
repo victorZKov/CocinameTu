@@ -1,0 +1,15 @@
+{
+  "name": "@recetario/tauri-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@recetario/ui-shared": "workspace:*",
+    "@tauri-apps/api": "^2.2.0"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@recetario/web-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "cargo build -p wasm-web --target wasm32-unknown-unknown --release && cargo run -p seed-builder --bin build_pwa_wasm",
+    "dev": "pnpm run wasm && vite",
+    "precheck": "test -f src/wasm-pkg/wasm_web.js || pnpm run wasm",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
+    "prebuild": "pnpm run wasm",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@recetario/ui-shared": "workspace:*"
+  }
+}
