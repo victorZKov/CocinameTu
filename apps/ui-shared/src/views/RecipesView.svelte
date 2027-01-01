@@ -2,6 +2,7 @@
   import Icon from '../components/Icon.svelte';
   import RecipeRow from '../components/RecipeRow.svelte';
   import type { RecetarioBackend, RecipeCardItem } from '../types.js';
+  import { userMessage } from '../userMessage.js';
 
   interface Props {
     backend: RecetarioBackend;
@@ -22,19 +23,28 @@
   let query = $state('');
   let kind = $state<string | null>(null);
   let found = $state<RecipeCardItem[] | null>(null);
+  let searchError = $state<string | null>(null);
   let lastSearch = 0;
 
   $effect(() => {
     void recipes;
     const text = [query.trim(), kind ?? ''].filter(Boolean).join(' ');
     const id = ++lastSearch;
+    searchError = null;
     if (!text) {
       found = null;
       return;
     }
-    void backend.searchHybrid(text, kind).then((result) => {
-      if (id === lastSearch) found = result.items;
-    });
+    void (async () => {
+      try {
+        const result = await backend.searchHybrid(text, kind);
+        if (id === lastSearch) found = result.items;
+      } catch (err) {
+        if (id !== lastSearch) return;
+        found = null;
+        searchError = userMessage(err, 'No se ha podido buscar ahora mismo. Prueba otra vez.');
+      }
+    })();
   });
 
   let shown = $derived(found ?? recipes);
@@ -70,6 +80,10 @@
         </button>
       {/each}
     </div>
+  {/if}
+
+  {#if searchError}
+    <p class="error-text" role="alert">{searchError}</p>
   {/if}
 
   {#if shown.length > 0}

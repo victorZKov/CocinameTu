@@ -51,7 +51,16 @@
   });
 
   async function loadComputers(): Promise<void> {
-    computers = ((await backend.listLinkedBrowsers?.()) ?? []).filter((entry) => !entry.revoked);
+    try {
+      const list = (await backend.listLinkedBrowsers?.()) ?? [];
+      if (panel === 'computer') {
+        computers = list.filter((entry) => !entry.revoked);
+      }
+    } catch (err) {
+      if (panel === 'computer') {
+        error = userMessage(err, 'No se han podido consultar los ordenadores conectados.');
+      }
+    }
   }
 
   function setLarge(next: boolean): void {
