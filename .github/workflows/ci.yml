@@ -29,6 +29,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Dockerfile image pins and shell pipes (check-dockerfile-pins)
+        run: ./scripts/check-dockerfile-pins.sh
+
       - name: Ensure Rust stable toolchain, components and wasm32 target
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
