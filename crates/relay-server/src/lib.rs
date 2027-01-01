@@ -288,12 +288,12 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
                 .get(handle_get_print_file),
         )
         .fallback(web_static::handle_static_or_spa_fallback)
-        .layer(middleware::from_fn(web_static::security_headers_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn(web_static::security_headers_middleware))
         .with_state(state)
 }
 
