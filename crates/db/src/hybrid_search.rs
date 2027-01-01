@@ -7,6 +7,8 @@ use std::sync::OnceLock;
 pub const VECTOR_DIMS: usize = 256;
 pub const VECTOR_BLOB_BYTES: usize = VECTOR_DIMS * 4;
 pub const DEFAULT_RRF_K: f64 = 60.0;
+/// Similitud coseno mínima para que un candidato vectorial entre en el ranking híbrido RRF.
+pub const DEFAULT_MIN_VECTOR_COSINE_SIMILARITY: f64 = 0.18;
 
 /// Restricciones explícitas extraídas determinísticamente de una consulta en lenguaje natural (`< 1 ms`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -178,6 +180,20 @@ pub fn extract_explicit_filters(raw_query: &str) -> ExtractedQuery {
             }
         }
     }
+    if working.contains(" rapido ")
+        || working.contains(" rapida ")
+        || working.contains(" rapidos ")
+        || working.contains(" rapidas ")
+    {
+        if filters.max_total_minutes.is_none() {
+            filters.max_total_minutes = Some(30);
+        }
+        working = working
+            .replace(" rapido ", " ")
+            .replace(" rapida ", " ")
+            .replace(" rapidos ", " ")
+            .replace(" rapidas ", " ");
+    }
 
     // 2. Picante y perfil de sabor
     if working.contains(" sin picante ")
@@ -274,6 +290,20 @@ pub fn extract_explicit_filters(raw_query: &str) -> ExtractedQuery {
             }
         }
     }
+    if working.contains(" rapido ")
+        || working.contains(" rapida ")
+        || working.contains(" rapidos ")
+        || working.contains(" rapidas ")
+    {
+        if filters.max_total_minutes.is_none() {
+            filters.max_total_minutes = Some(30);
+        }
+        working = working
+            .replace(" rapido ", " ")
+            .replace(" rapida ", " ")
+            .replace(" rapidos ", " ")
+            .replace(" rapidas ", " ");
+    }
 
     // 4. Categoría explícita cuando el usuario pide claramente el tipo de plato
     if working.contains(" postre ") || working.contains(" postres ") {
@@ -293,7 +323,11 @@ pub fn extract_explicit_filters(raw_query: &str) -> ExtractedQuery {
         filters.category = Some(DishCategory::Drink);
     }
 
-    let cleaned_lexical = working.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned_lexical = working
+        .split_whitespace()
+        .filter(|&w| w != "plato" && w != "platos")
+        .collect::<Vec<_>>()
+        .join(" ");
 
     let semantic_query = if cleaned_lexical.is_empty() {
         norm.clone()

@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use hybrid_search::{
     blob_cosine_similarity, decode_f32_vec_le, encode_f32_vec_le, extract_explicit_filters,
     recipe_matches_filters, ExtractedQuery, HybridSearchHit, SearchFilters, VectorSearchHit,
-    DEFAULT_RRF_K, VECTOR_BLOB_BYTES, VECTOR_DIMS,
+    DEFAULT_MIN_VECTOR_COSINE_SIMILARITY, DEFAULT_RRF_K, VECTOR_BLOB_BYTES, VECTOR_DIMS,
 };
 use recetario_domain::{
     new_uuid_v7, normalize_search_text, CulinaryRole, CulinarySubstitution, Difficulty,
@@ -880,6 +880,9 @@ impl Database {
             let ing_text: String = row.get(6)?;
             let sim: f64 = row.get(7)?;
             let dist: f64 = row.get(8)?;
+            if !sim.is_finite() || sim < DEFAULT_MIN_VECTOR_COSINE_SIMILARITY {
+                continue;
+            }
 
             let category = DishCategory::from_str(&cat_str)?;
             let total_minutes =
@@ -996,8 +999,11 @@ impl Database {
                 });
         }
 
-        if merged.is_empty() && query_embedding.is_none() {
+        if extracted.lexical_query.is_empty() {
             for stored in self.list_active_recipes()? {
+                if merged.contains_key(&stored.doc.id) {
+                    continue;
+                }
                 let ing_text = stored
                     .doc
                     .ingredients

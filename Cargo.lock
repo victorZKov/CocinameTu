@@ -4478,6 +4478,7 @@ name = "recetario-db"
 version = "0.1.0"
 dependencies = [
  "recetario-domain",
+ "recetario-local-embed",
  "regex",
  "rusqlite",
  "serde",
