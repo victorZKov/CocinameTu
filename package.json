@@ -10,9 +10,6 @@
     "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build"
   },
   "devDependencies": {
-    "@fontsource-variable/fraunces": "^5.1.1",
-    "@fontsource-variable/jetbrains-mono": "^5.1.1",
-    "@fontsource-variable/plus-jakarta-sans": "^5.1.1",
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "@tauri-apps/cli": "^2.13.1",
     "svelte": "^5.20.0",
