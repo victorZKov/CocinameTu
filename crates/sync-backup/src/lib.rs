@@ -323,13 +323,18 @@ pub fn restore_snapshot_bytes_atomic(
     }
 
     // Comprobar apertura limpia de la base restaurada
-    {
+    let check_res = (|| -> Result<(), BackupError> {
         let check_db = Database::open(&staged_db)?;
         let _ = check_db.list_active_recipes()?;
         // Limpiar archivos WAL/SHM temporales del staging antes del rename atómico
         let _ = check_db
             .connection()
             .execute_batch("PRAGMA journal_mode = DELETE;");
+        Ok(())
+    })();
+    if let Err(err) = check_res {
+        let _ = fs::remove_file(&staged_db);
+        return Err(err);
     }
 
     let dest_media = target_media_dir.as_ref();
@@ -600,5 +605,73 @@ mod tests {
         assert!(import_cocina_file(&dir.join("no-existe.cocina"), None).is_err());
 
         fs::remove_dir_all(&dir).expect("limpiar");
+    }
+
+    #[test]
+    fn restore_rejects_snapshot_with_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("cry24-restore-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let src_db_path = dir.join("src.sqlite");
+        let snapshot_bytes = {
+            let db = Database::open(&src_db_path).expect("open src db");
+            db.connection()
+                .execute_batch(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 0);",
+                )
+                .expect("bump schema version");
+            let (bytes, _) =
+                create_snapshot_bytes(&db, None, &BackupProtection::PlainTarZst).expect("snapshot");
+            bytes
+        };
+
+        // 1. Si no existe destino, devuelve error y no crea la base de destino.
+        let missing_dest_db = dir.join("dest_missing").join("recetario.sqlite");
+        let missing_dest_media = dir.join("dest_missing").join("media");
+        let err = restore_snapshot_bytes_atomic(
+            &snapshot_bytes,
+            &missing_dest_db,
+            &missing_dest_media,
+            None,
+        )
+        .expect_err("must reject newer schema snapshot");
+        assert!(matches!(
+            err,
+            BackupError::Db(DbError::SchemaTooNew { found: 99, .. })
+        ));
+        assert!(!missing_dest_db.exists());
+
+        // 2. Si existe destino con datos, devuelve error y deja la base intacta.
+        let existing_dest_db = dir.join("dest_existing").join("recetario.sqlite");
+        let existing_dest_media = dir.join("dest_existing").join("media");
+        fs::create_dir_all(existing_dest_db.parent().expect("parent")).expect("mkdir");
+        {
+            let mut db = Database::open(&existing_dest_db).expect("open dest");
+            db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                "Receta intacta",
+            )))
+            .expect("save existing recipe");
+        }
+        let original_bytes = fs::read(&existing_dest_db).expect("read original dest");
+        let err2 = restore_snapshot_bytes_atomic(
+            &snapshot_bytes,
+            &existing_dest_db,
+            &existing_dest_media,
+            None,
+        )
+        .expect_err("must reject newer schema snapshot over existing db");
+        assert!(matches!(
+            err2,
+            BackupError::Db(DbError::SchemaTooNew { found: 99, .. })
+        ));
+        assert_eq!(
+            fs::read(&existing_dest_db).expect("read after"),
+            original_bytes
+        );
+        let db_after = Database::open(&existing_dest_db).expect("reopen dest");
+        let recipes_after = db_after.list_active_recipes().expect("list");
+        assert_eq!(recipes_after.len(), 1);
+        assert_eq!(recipes_after[0].doc.title, "Receta intacta");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

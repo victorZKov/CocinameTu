@@ -73,6 +73,9 @@ pub enum DbError {
         existing_recipe_id: String,
         existing_title: String,
     },
+
+    #[error("esta base de datos fue creada por una versión más nueva de la aplicación (versión de esquema {found}, máximo soportado {supported})")]
+    SchemaTooNew { found: i32, supported: i32 },
 }
 
 impl From<rusqlite::Error> for DbError {
@@ -211,6 +214,14 @@ impl Database {
             [],
             |row| row.get(0),
         )?;
+
+        let supported_version = MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap_or(0);
+        if current_version > supported_version {
+            return Err(DbError::SchemaTooNew {
+                found: current_version,
+                supported: supported_version,
+            });
+        }
 
         for (version, sql) in MIGRATIONS {
             if current_version < *version {
@@ -1575,5 +1586,72 @@ mod tests {
         assert_eq!(existing.source_ref, "");
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn open_rejects_database_with_newer_schema_version() {
+        let dir = std::env::temp_dir().join(format!("cry24-too-new-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+        let supported = MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap_or(0);
+        {
+            let db = Database::open(&path).expect("open initial");
+            db.connection()
+                .execute_batch(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 0);",
+                )
+                .expect("insert version 99");
+        }
+
+        let err = Database::open(&path).err().expect("must reject version 99");
+        assert_eq!(
+            err,
+            DbError::SchemaTooNew {
+                found: 99,
+                supported,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_accepts_database_at_current_schema_version() {
+        let dir = std::env::temp_dir().join(format!("cry24-current-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+        let supported = MIGRATIONS.iter().map(|(v, _)| *v).max().unwrap_or(0);
+
+        let initial_rows: Vec<(i32, i64)> = {
+            let db = Database::open(&path).expect("open initial");
+            let mut stmt = db
+                .connection()
+                .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
+                .expect("prepare");
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect")
+        };
+        assert_eq!(
+            initial_rows.last().map(|(v, _)| *v),
+            Some(supported),
+            "la base inicial debe quedar en la última migración conocida"
+        );
+
+        let reopened = Database::open(&path).expect("reopen at current schema version");
+        let reopened_rows: Vec<(i32, i64)> = {
+            let mut stmt = reopened
+                .connection()
+                .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
+                .expect("prepare");
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("query")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect")
+        };
+        assert_eq!(reopened_rows, initial_rows);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
