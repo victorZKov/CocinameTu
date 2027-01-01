@@ -32,6 +32,10 @@ jobs:
       - name: Check Dockerfile image pins and shell pipes (check-dockerfile-pins)
         run: ./scripts/check-dockerfile-pins.sh
 
+      # El servicio del runner puede arrancar sin la carpeta de Rust en el PATH.
+      - name: Add cargo binaries to PATH
+        run: echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
       - name: Ensure Rust stable toolchain, components and wasm32 target
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown

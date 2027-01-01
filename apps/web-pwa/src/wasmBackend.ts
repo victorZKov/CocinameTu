@@ -398,6 +398,8 @@ export class WasmPwaBackend implements RecetarioBackend {
               await this.ensureOpened();
               await this.pullEncryptedSyncDeltas();
               await this.persistIfConfigured();
+              // Quien conecta su móvil ya contestó allí al asistente.
+              saveSetupDone();
               onPaired({
                 channelId: paired.channel_id,
                 deviceLabel: paired.device_label,
