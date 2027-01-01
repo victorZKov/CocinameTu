@@ -133,16 +133,38 @@ impl Database {
             },
         }
 
+        let batch_err = |title: &str, err: DbError| -> DbError {
+            match err {
+                conflict @ DbError::ImportConflictUnresolved { .. } => conflict,
+                other => DbError::Sqlite(format!(
+                    "No se ha guardado ningún cambio del paquete porque falló la receta «{title}»: {other}"
+                )),
+            }
+        };
+
         let mut candidates_by_id: HashMap<String, StoredRecipe> = HashMap::new();
         let mut plans = Vec::with_capacity(items.len());
 
         for (raw_input, resolution) in items {
             let mut normalized_input = raw_input.clone();
+            let recipe_title = normalized_input.doc.title.clone();
             deduplicate_ingredient_ids_within_doc(&mut normalized_input.doc);
-            normalized_input.doc.validate()?;
+            if let Err(err) = normalized_input.doc.validate() {
+                let db_err = DbError::from(err);
+                return Err(if items.len() > 1 {
+                    batch_err(&recipe_title, db_err)
+                } else {
+                    db_err
+                });
+            }
             if let Some(rating) = normalized_input.family_rating {
                 if !(1..=5).contains(&rating) {
-                    return Err(DbError::InvalidRating(rating));
+                    let db_err = DbError::InvalidRating(rating);
+                    return Err(if items.len() > 1 {
+                        batch_err(&recipe_title, db_err)
+                    } else {
+                        db_err
+                    });
                 }
             }
 
@@ -246,8 +268,11 @@ impl Database {
             match plan {
                 PlannedItem::Immediate(outcome) => outcomes.push(outcome),
                 PlannedItem::WriteNew { mut input, kind } => {
-                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)?;
-                    let stored = Self::save_recipe_in_tx(&tx, &input)?;
+                    let title = input.doc.title.clone();
+                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)
+                        .map_err(|err| batch_err(&title, err))?;
+                    let stored = Self::save_recipe_in_tx(&tx, &input)
+                        .map_err(|err| batch_err(&title, err))?;
                     outcomes.push(match kind {
                         WriteKind::New => ImportOutcome::SavedNew(stored),
                         WriteKind::Variant => ImportOutcome::SavedAsVariant(stored),
@@ -257,20 +282,26 @@ impl Database {
                     mut input,
                     existing,
                 } => {
+                    let title = input.doc.title.clone();
                     let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
+                    let raw_existing = serde_json::to_string(&existing.doc)
+                        .map_err(|err| batch_err(&title, DbError::from(err)))?;
                     tx.execute(
                         "INSERT INTO recipe_history (id, recipe_id, raw_json, shared_by, reason, replaced_at)
                          VALUES (?1, ?2, ?3, ?4, 'import_update', ?5)",
                         params![
                             new_uuid_v7(),
                             existing.doc.id,
-                            serde_json::to_string(&existing.doc)?,
+                            raw_existing,
                             existing.shared_by,
                             now,
                         ],
-                    )?;
-                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)?;
-                    let stored = Self::save_recipe_in_tx(&tx, &input)?;
+                    )
+                    .map_err(|err| batch_err(&title, DbError::from(err)))?;
+                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)
+                        .map_err(|err| batch_err(&title, err))?;
+                    let stored = Self::save_recipe_in_tx(&tx, &input)
+                        .map_err(|err| batch_err(&title, err))?;
                     outcomes.push(ImportOutcome::UpdatedExisting(stored));
                 }
             }

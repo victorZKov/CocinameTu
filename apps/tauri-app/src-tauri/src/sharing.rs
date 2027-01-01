@@ -1147,7 +1147,16 @@ impl TauriCoreState {
                 entry.doc.clone(),
                 SourceType::Shared,
                 ExtractionEngine::RustHeuristic,
-            )?;
+            )
+            .map_err(|err| {
+                sharing_error(
+                    "import_recipe_invalid",
+                    &format!(
+                        "No se ha guardado ningún cambio del paquete porque la receta «{}» no se pudo preparar: {err}",
+                        entry.doc.title
+                    ),
+                )
+            })?;
             input.shared_by = bundle.shared_by.clone();
             selected_indices.push(index);
             batch_items.push((input, resolution));
@@ -1156,10 +1165,14 @@ impl TauriCoreState {
         let outcomes = db
             .import_shared_recipes_batch(&batch_items)
             .map_err(|err| match err {
-                DbError::ImportConflictUnresolved { existing_title, .. } => sharing_error(
-                    "conflict_unresolved",
-                    &format!("Elige qué hacer con «{existing_title}» antes de guardar."),
-                ),
+                DbError::ImportConflictUnresolved { existing_title, .. } => {
+                    let message = if batch_items.len() > 1 {
+                        format!("Elige qué hacer con «{existing_title}» antes de guardar. No se ha guardado ningún cambio del paquete.")
+                    } else {
+                        format!("Elige qué hacer con «{existing_title}» antes de guardar. No se ha guardado ningún cambio.")
+                    };
+                    sharing_error("conflict_unresolved", &message)
+                }
                 other => TauriBoundaryError::Db(other.to_string()),
             })?;
 
@@ -1838,5 +1851,197 @@ mod tests {
         assert_eq!(recovered.saved_new, 3);
         assert_eq!(state.list_recipes().expect("list").len(), count_before + 6);
         let _ = existing;
+    }
+
+    #[test]
+    fn failed_import_saves_nothing() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let _local_tortilla = state
+            .capture_from_ocr_text(
+                "Tortilla de patatas (4 personas)\nIngredientes:\n- 500 g de patata\n- 4 huevos\nPreparación:\n1. Freír las patatas y cuajar 10 minutos.",
+            )
+            .expect("local tortilla");
+        let initial_count = state.list_recipes().expect("initial list").len();
+
+        let sender = TauriCoreState::new_in_memory_seeded().expect("sender");
+        let r1 = sender
+            .capture_from_ocr_text(
+                "Pisto manchego (4 personas)\nIngredientes:\n- 300 g de calabacín\n- 300 g de tomate\nPreparación:\n1. Pochar las verduras 25 minutos.",
+            )
+            .expect("r1");
+        let r2 = sender
+            .capture_from_ocr_text(
+                "Ensaladilla rusa (4 personas)\nIngredientes:\n- 400 g de patata\n- 150 g de zanahoria\nPreparación:\n1. Cocer y mezclar 20 minutos.",
+            )
+            .expect("r2");
+        let r3_conflict = sender
+            .capture_from_ocr_text(
+                "Tortilla de patatas (4 personas)\nIngredientes:\n- 600 g de patata\n- 5 huevos\n- 1 cebolla\nPreparación:\n1. Freír con cebolla y cuajar 12 minutos.",
+            )
+            .expect("r3");
+
+        let bundle = SharedPackView {
+            bundle_title: Some("Comida de domingo".to_string()),
+            shared_by: Some("Tío Pedro".to_string()),
+            exported_at: 1_700_000_200,
+            recipes: vec![
+                SharedRecipeView {
+                    doc: r1.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: r2.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: r3_conflict.doc.clone(),
+                    cover_data_url: None,
+                },
+            ],
+        }
+        .into_bundle()
+        .expect("bundle");
+
+        let preview = state.register_import_preview(bundle).expect("preview");
+        let unresolved_decisions = vec![
+            ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 1,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::Save,
+            },
+        ];
+
+        // 1. La 3ª receta tiene conflicto sin resolver: no se guarda ninguna de las 3 y el error
+        //    identifica claramente la receta problemática y que no se guardó ningún cambio.
+        let err = state
+            .apply_import(&preview.import_token, &unresolved_decisions)
+            .expect_err("third recipe conflict must fail whole bundle");
+        match &err {
+            TauriBoundaryError::Sharing { code, message } => {
+                assert_eq!(code, "conflict_unresolved");
+                assert!(
+                    message.contains("Tortilla de patatas"),
+                    "error message must name problematic recipe: {message}"
+                );
+                assert!(
+                    message.contains("No se ha guardado ningún cambio"),
+                    "error message must state nothing was saved: {message}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        assert_eq!(
+            state.list_recipes().expect("list after err").len(),
+            initial_count
+        );
+
+        // 2. Al resolver el conflicto de la 3ª, el reintento importa las 3 sin duplicados.
+        let resolved_decisions = vec![
+            ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 1,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::SaveAsFamilyVariant,
+            },
+        ];
+        let result = state
+            .apply_import(&preview.import_token, &resolved_decisions)
+            .expect("resolved retry succeeds");
+        assert_eq!((result.saved_new, result.saved_as_variant), (2, 1));
+        assert_eq!(
+            state.list_recipes().expect("list after retry").len(),
+            initial_count + 3
+        );
+
+        // 3. Error de escritura en la 3ª receta de otro paquete: tampoco guarda nada y el error
+        //    nombra la receta problemática e indica que no se guardó ningún cambio del paquete.
+        let s1 = sender
+            .capture_from_ocr_text(
+                "Crema de calabaza (4 personas)\nIngredientes:\n- 600 g de calabaza\nPreparación:\n1. Cocer y triturar 25 minutos.",
+            )
+            .expect("s1");
+        let s2 = sender
+            .capture_from_ocr_text(
+                "Berenjenas rellenas (4 personas)\nIngredientes:\n- 2 berenjenas\nPreparación:\n1. Hornear 30 minutos.",
+            )
+            .expect("s2");
+        let s3 = sender
+            .capture_from_ocr_text(
+                "Tarta de manzana fallida (6 personas)\nIngredientes:\n- 4 manzanas\nPreparación:\n1. Hornear 40 minutos.",
+            )
+            .expect("s3");
+        let bundle_db_fail = SharedPackView {
+            bundle_title: Some("Postres y cremas".to_string()),
+            shared_by: Some("Prima Marta".to_string()),
+            exported_at: 1_700_000_300,
+            recipes: vec![
+                SharedRecipeView {
+                    doc: s1.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: s2.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: s3.doc.clone(),
+                    cover_data_url: None,
+                },
+            ],
+        }
+        .into_bundle()
+        .expect("bundle_db_fail");
+        let preview_fail = state
+            .register_import_preview(bundle_db_fail)
+            .expect("preview_fail");
+
+        {
+            let guard = state.inner.lock().expect("lock");
+            guard
+                .db
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_third_recipe
+                     BEFORE INSERT ON recipes
+                     WHEN NEW.title = 'Tarta de manzana fallida'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'disk full');
+                     END;",
+                )
+                .expect("trigger");
+        }
+        let db_err = state
+            .apply_import(&preview_fail.import_token, &unresolved_decisions)
+            .expect_err("third recipe write failure must abort batch");
+        match db_err {
+            TauriBoundaryError::Db(msg) => {
+                assert!(
+                    msg.contains("Tarta de manzana fallida"),
+                    "db error must name failing recipe: {msg}"
+                );
+                assert!(
+                    msg.contains("No se ha guardado ningún cambio del paquete"),
+                    "db error must state nothing was saved: {msg}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        assert_eq!(
+            state.list_recipes().expect("list unchanged").len(),
+            initial_count + 3
+        );
     }
 }
