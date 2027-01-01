@@ -30,6 +30,21 @@ Si modificas los datos base de [`crates/seed-builder`](./crates/seed-builder), r
 cargo run -p seed-builder -- --output assets/nutrition_seed.sqlite
 ```
 
+## Actualización de Digests en el `Dockerfile`
+
+Todas las imágenes externas del [`Dockerfile`](./Dockerfile) (`rust`, `node` y `debian`) deben estar fijadas por digest multi-arquitectura (`@sha256:...`) y nunca instalar herramientas mediante tuberías hacia un intérprete (`curl ... | bash`). Para actualizar una etiqueta:
+
+1. Consulta el digest de la lista de manifiestos multi-arquitectura publicada en Docker Hub:
+   ```bash
+   docker buildx imagetools inspect rust:1.93-bookworm | grep Digest
+   docker buildx imagetools inspect node:22.24.0-bookworm-slim | grep Digest
+   docker buildx imagetools inspect debian:bookworm-slim | grep Digest
+   ```
+2. Actualiza simultáneamente el comentario de etiqueta, la referencia `etiqueta@sha256:<digest>` en el `Dockerfile` y ejecuta la comprobación local:
+   ```bash
+   ./scripts/check-dockerfile-pins.sh
+   ```
+
 ## Comunicación de Vulnerabilidades de Seguridad
 
 **No abras incidencias ni Pull Requests públicos para reportar fallos de seguridad.** Consulta [`SECURITY.md`](./SECURITY.md) para enviar un aviso confidencial mediante el formulario privado de vulnerabilidades de GitHub.
