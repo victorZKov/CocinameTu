@@ -661,6 +661,29 @@ struct PersistedDeviceVault {
     /// ni se usa para restaurar la vinculación.
     #[serde(default, skip_serializing)]
     sync_key_b64: Option<String>,
+    /// Enlaces enviados al servidor, para poder anularlos después de recargar la web.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    share_links: Vec<PersistedShareLink>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedShareLink {
+    view: PersistedShareLinkView,
+    delete_secret: String,
+}
+
+/// Los mismos campos que `ShareLinkView` de la interfaz.
+#[derive(Serialize, Deserialize)]
+struct PersistedShareLinkView {
+    share_id: String,
+    share_url: String,
+    label: String,
+    recipe_ids: Vec<String>,
+    recipe_count: u32,
+    public_hint_title: Option<String>,
+    created_at_unix: u64,
+    expires_at_unix: u64,
+    can_revoke: bool,
 }
 
 /// Contenido de un delta que entrega la interfaz. El emisor y el contador los asigna este crate.
@@ -818,10 +841,12 @@ pub fn verify_channel_revocation_core(revoke_secret_b64: &str) -> bool {
 pub fn seal_device_vault_core(
     device_token: &str,
     recipes_json: &str,
+    share_links_json: &str,
 ) -> Result<Vec<u8>, WasmWebError> {
     let vault = PersistedDeviceVault {
         recipes_json: recipes_json.to_string(),
         sync_key_b64: None,
+        share_links: serde_json::from_str(share_links_json)?,
     };
     let plain = serde_json::to_vec(&vault)?;
     Ok(seal_direct_share_with_key(
@@ -842,6 +867,7 @@ pub fn open_device_vault_core(
     let vault: PersistedDeviceVault = serde_json::from_slice(&plain)?;
     Ok(serde_json::to_string(&serde_json::json!({
         "recipes_json": vault.recipes_json,
+        "share_links": vault.share_links,
         "needs_rewrite": vault.sync_key_b64.is_some()
     }))?)
 }
@@ -1075,8 +1101,13 @@ pub fn wasm_open_active_sync_delta(opaque_blob: &[u8]) -> Result<String, JsValue
 }
 
 #[wasm_bindgen]
-pub fn wasm_seal_device_vault(device_token: &str, recipes_json: &str) -> Result<Vec<u8>, JsValue> {
-    seal_device_vault_core(device_token, recipes_json).map_err(|e| to_js_error(&e))
+pub fn wasm_seal_device_vault(
+    device_token: &str,
+    recipes_json: &str,
+    share_links_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    seal_device_vault_core(device_token, recipes_json, share_links_json)
+        .map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]
@@ -1696,7 +1727,7 @@ mod sync_counter_tests {
         let (_guard, key) = start_session();
         open_active_sync_delta_core(&blob(&key, CHANNEL, SyncSender::Mobile, 1))
             .expect("delta del móvil");
-        let vault = seal_device_vault_core("tok", "[]").expect("sellar bóveda");
+        let vault = seal_device_vault_core("tok", "[]", "[]").expect("sellar bóveda");
         let plain = open_direct_share(&vault, &device_vault_key("tok")).expect("leer bóveda");
         let stored: serde_json::Value = serde_json::from_slice(&plain).expect("JSON");
         assert_eq!(stored, serde_json::json!({ "recipes_json": "[]" }));

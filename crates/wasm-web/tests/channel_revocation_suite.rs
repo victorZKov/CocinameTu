@@ -46,7 +46,7 @@ fn verify_channel_revocation_accepts_only_matching_secret() {
     ));
 
     // La vinculación no se guarda: tras abrir la bóveda no hay sesión vinculada.
-    let vault = seal_device_vault_core("token-del-equipo", "[]").expect("sellar bóveda");
+    let vault = seal_device_vault_core("token-del-equipo", "[]", "[]").expect("sellar bóveda");
     destroy_web_session_core();
     assert!(!verify_channel_revocation_core(&secret));
     open_device_vault_core("token-del-equipo", &vault).expect("abrir bóveda");

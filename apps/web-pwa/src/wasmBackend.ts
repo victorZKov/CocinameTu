@@ -155,7 +155,7 @@ interface SealedShareLink {
   recipe_count: number;
 }
 
-/** Enlace creado en esta sesión, con lo necesario para anularlo. */
+/** Enlace creado desde esta web, con lo necesario para anularlo. */
 interface StoredShareLink {
   view: ShareLinkView;
   deleteSecret: string;
@@ -295,7 +295,7 @@ export interface WasmPwaBackendDeps {
   readSavedPersistenceMode: () => WebPersistenceMode;
   savePersistenceMode: (mode: WebPersistenceMode) => void;
   openDeviceVault: (token: string, encrypted: Uint8Array) => string;
-  sealDeviceVault: (token: string, recipesJson: string) => Uint8Array;
+  sealDeviceVault: (token: string, recipesJson: string, shareLinksJson: string) => Uint8Array;
   buildRecipeCardJson: (docJson: string, catalogJson: string) => string;
   parseOcrRecipe: (rawText: string, catalogJson: string) => string;
   buildWrittenRecipe: (fieldsJson: string, existingJson: string, catalogJson: string) => string;
@@ -339,7 +339,10 @@ export class WasmPwaBackend implements RecetarioBackend {
   private lastPersistError: string | null = null;
   /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
-  /** Enlaces creados en esta sesión, el más reciente primero. No se guardan al cerrar la página. */
+  /**
+   * Enlaces creados, el más reciente primero. Con «Guardar mis recetas aquí» se guardan junto a las
+   * recetas los que están en el servidor.
+   */
   private shareLinks: StoredShareLink[] = [];
   /** Envíos abiertos y pendientes de guardar, por `import_token`. */
   private pendingImports = new Map<string, string>();
@@ -477,6 +480,7 @@ export class WasmPwaBackend implements RecetarioBackend {
           const token = this.deps.getOrCreateDeviceWrapToken();
           const restored = JSON.parse(this.deps.openDeviceVault(token, encrypted)) as {
             recipes_json: string;
+            share_links?: Array<{ view: ShareLinkView; delete_secret: string }>;
             needs_rewrite?: boolean;
           };
           const parsedRecipes = JSON.parse(restored.recipes_json) as RecipeCardItem[];
@@ -484,6 +488,7 @@ export class WasmPwaBackend implements RecetarioBackend {
             this.recipes = parsedRecipes;
             this.vaultCorruptOrUnreadable = false;
             this.unreadableVaultBytes = null;
+            this.restoreShareLinks(restored.share_links ?? []);
             this.notifyState();
             if (restored.needs_rewrite) {
               // La copia anterior tenía la clave de la vinculación: se guarda otra vez sin ella.
@@ -512,12 +517,33 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.notifyState();
   }
 
+  private restoreShareLinks(saved: Array<{ view: ShareLinkView; delete_secret: string }>): void {
+    const nowUnix = Math.floor(Date.now() / 1000);
+    const known = new Set(this.shareLinks.map((link) => link.view.share_id));
+    const restored = saved
+      .filter((link) => link.view.expires_at_unix > nowUnix && !known.has(link.view.share_id))
+      .map((link) => ({ view: link.view, deleteSecret: link.delete_secret, sessionOnly: false }));
+    this.shareLinks = [...this.shareLinks, ...restored];
+  }
+
+  /** `true` si los enlaces que se creen ahora no se podrán anular después de cerrar la página. */
+  forgetsShareLinksOnClose(): boolean {
+    return this.persistenceMode === 'ephemeral_ram' || this.vaultCorruptOrUnreadable;
+  }
+
   private async persistIfConfigured(): Promise<void> {
     if (this.persistenceMode !== 'remember_encrypted') return;
     if (this.vaultCorruptOrUnreadable) return;
     try {
       const token = this.deps.getOrCreateDeviceWrapToken();
-      const encrypted = this.deps.sealDeviceVault(token, JSON.stringify(this.recipes));
+      const serverLinks = this.shareLinks
+        .filter((link) => !link.sessionOnly)
+        .map((link) => ({ view: link.view, delete_secret: link.deleteSecret }));
+      const encrypted = this.deps.sealDeviceVault(
+        token,
+        JSON.stringify(this.recipes),
+        JSON.stringify(serverLinks),
+      );
       await this.deps.writeEncryptedVaultBytes(encrypted);
       this.lastPersistError = null;
       this.notifyState();
@@ -1436,6 +1462,8 @@ export class WasmPwaBackend implements RecetarioBackend {
       { view, deleteSecret: sealed.delete_secret_b64, sessionOnly: !uploaded },
       ...this.shareLinks,
     ];
+    // Si no se puede guardar, el aviso de error ya sale y el enlace creado se entrega igualmente.
+    await this.persistIfConfigured().catch(() => undefined);
     return { ...view };
   }
 
@@ -1475,6 +1503,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     }
     this.localShares.delete(shareId);
     this.shareLinks = this.shareLinks.filter((l) => l.view.share_id !== shareId);
+    await this.persistIfConfigured().catch(() => undefined);
   }
 
   async exportCocinaFile(

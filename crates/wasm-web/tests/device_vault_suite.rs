@@ -36,7 +36,7 @@ fn persisted_vault_does_not_contain_sync_key() {
     assert!(active_sync_channel_token_core().is_ok());
 
     // Con la sesión vinculada, lo guardado solo lleva las recetas.
-    let vault = seal_device_vault_core(TOKEN, "[]").expect("sellar bóveda");
+    let vault = seal_device_vault_core(TOKEN, "[]", "[]").expect("sellar bóveda");
     let plain = open_direct_share(&vault, &vault_key()).expect("leer con la clave del navegador");
     let stored: serde_json::Value = serde_json::from_slice(&plain).expect("JSON");
     assert_eq!(stored, serde_json::json!({ "recipes_json": "[]" }));
@@ -62,7 +62,34 @@ fn persisted_vault_does_not_contain_sync_key() {
     .expect("JSON");
     assert_eq!(
         opened,
-        serde_json::json!({ "recipes_json": "[\"paella\"]", "needs_rewrite": true })
+        serde_json::json!({
+            "recipes_json": "[\"paella\"]",
+            "share_links": [],
+            "needs_rewrite": true
+        })
     );
     assert!(active_sync_channel_token_core().is_err());
+}
+
+#[test]
+fn vault_keeps_created_share_links() {
+    let links = serde_json::json!([{
+        "view": {
+            "share_id": "0123456789abcdef0123456789abcdef",
+            "share_url": "https://cocinametu.es/s/0123456789abcdef0123456789abcdef#clave",
+            "label": "Paella",
+            "recipe_ids": ["r-1"],
+            "recipe_count": 1,
+            "public_hint_title": null,
+            "created_at_unix": 1_800_000_000_u64,
+            "expires_at_unix": 1_807_776_000_u64,
+            "can_revoke": true
+        },
+        "delete_secret": "secreto-de-borrado"
+    }]);
+    let vault = seal_device_vault_core(TOKEN, "[]", &links.to_string()).expect("sellar bóveda");
+    let opened: serde_json::Value =
+        serde_json::from_str(&open_device_vault_core(TOKEN, &vault).expect("abrir bóveda"))
+            .expect("JSON");
+    assert_eq!(opened["share_links"], links);
 }

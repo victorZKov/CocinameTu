@@ -47,6 +47,7 @@
   let copiedShareId = $state<string | null>(null);
   let activeLinks = $state<ShareLinkView[]>([]);
   let confirmRevokeId = $state<string | null>(null);
+  let linksForgotten = $state(false);
 
   let qr = $state<OfflineQrView | null>(null);
 
@@ -68,6 +69,7 @@
   $effect(() => {
     if (open && !wasOpen) {
       resetSheet();
+      linksForgotten = backend.forgetsShareLinksOnClose?.() ?? false;
       void loadActiveLinks();
     }
     wasOpen = open;
@@ -311,6 +313,13 @@
         </div>
         <button type="button" class="close-btn" aria-label="Cerrar" onclick={onClose}>✕</button>
       </header>
+
+      {#if linksForgotten && (channel === null || channel === 'link' || (channel === 'qr' && qr && !qr.fits))}
+        <p class="hint">
+          Si envías un enlace y después cierras o recargas esta página, ya no podrás hacer que deje de
+          verse desde aquí.
+        </p>
+      {/if}
 
       {#if channel === null}
         <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={sendNow}>

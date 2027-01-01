@@ -565,6 +565,8 @@ export interface RecetarioBackend {
   listShareLinks(recipeId?: string | null): Promise<ShareLinkView[]>;
   /** Borra el paquete del servidor: el enlace deja de funcionar. */
   revokeShareLink(shareId: string): Promise<void>;
+  /** `true` si un enlace creado ahora no se podrá anular después de cerrar la página. */
+  forgetsShareLinksOnClose?(): boolean;
   /** Genera un archivo `.cocina`; con contraseña, solo se abre con ella. */
   exportCocinaFile(request: ShareRequest, passphrase: string | null): Promise<CocinaFileExport>;
   /** Genera el QR que contiene la receta completa (una sola receta, sin foto). */

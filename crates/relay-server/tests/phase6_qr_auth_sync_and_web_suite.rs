@@ -346,7 +346,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     assert_eq!(posted.seq, 2);
 
     // Verificar sellado de bóveda OPFS/IndexedDB ("Recordar en este equipo") y borrado zeroize en RAM
-    let vault_blob = seal_device_vault_core("tok-opfs-test-99", "[{\"title\":\"Paella\"}]")
+    let vault_blob = seal_device_vault_core("tok-opfs-test-99", "[{\"title\":\"Paella\"}]", "[]")
         .expect("sellar OPFS");
     destroy_web_session_core();
     assert!(

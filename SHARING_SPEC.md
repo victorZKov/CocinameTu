@@ -193,7 +193,7 @@ Al abrir un enlace `/s/{id}#key`, escanear un QR `COCINA1:` o abrir un archivo `
    * Entradas: botón «Compartir» en la ficha de la receta; «Importar recetas» en la cabecera de inicio y en Ajustes.
 4. **Diferencias de la versión web (`apps/web-pwa`):**
    * La página `/s/{id}#{clave}` muestra el envío completo (todas sus recetas) y abre `ImportBundleModal` con el enlace de la propia página para guardarlas.
-   * La lista de enlaces activos vive en la memoria de la pestaña: al recargar se pierde y esos enlaces ya no se pueden anular desde la web. En la app de escritorio se guardan en SQLite.
+   * Con «Guardar mis recetas aquí», la web guarda junto a las recetas los enlaces subidos al servidor (identificador, enlace completo, título, recetas, caducidad y secreto de borrado), así que se pueden anular después de recargar; los caducados se quitan al restaurar. Lo guardado no está protegido frente a quien pueda leer el perfil del navegador (`SPEC.md` §10). Con «Borrarlas de aquí» la lista vive solo en la memoria de la pestaña, y la hoja de envío avisa antes de crear el enlace. «Borrar ahora mis recetas de aquí» y el cambio a «Borrarlas de aquí» borran también la copia guardada de los secretos. En la app de escritorio se guardan en SQLite.
    * "Actualizar mi receta" no guarda historial de la versión anterior en la web; conserva la valoración, las veces cocinada y la foto local si la recibida no trae.
    * Si la web se sirve sin el servidor de enlaces (`POST /v1/share` responde `404` o `405`), el enlace solo se puede abrir en ese mismo navegador y la interfaz lo indica. Si falla la red no se crea ningún enlace.
    * Un enlace de otro servidor se descarga de su origen y depende de que ese servidor permita la petición desde el navegador (CORS).
