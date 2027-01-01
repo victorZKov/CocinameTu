@@ -477,32 +477,101 @@ fn stage_and_verify_sqlite(sqlite_bytes: &[u8], staged_db: &Path) -> Result<(), 
     Ok(())
 }
 
-fn write_media_files_to_dir(
+fn append_sibling_suffix(path: &Path, suffix: &str) -> Result<PathBuf, BackupError> {
+    let trimmed = path.components().collect::<PathBuf>();
+    let parent = trimmed.parent().unwrap_or_else(|| Path::new(""));
+    let name = trimmed.file_name().ok_or_else(|| {
+        BackupError::InvalidArchive(format!("ruta de destino inválida: '{}'", path.display()))
+    })?;
+    let mut out_name = OsString::from(name);
+    out_name.push(suffix);
+    Ok(parent.join(out_name))
+}
+
+struct RestoreStagingGuard {
+    staged_db: PathBuf,
+    backup_db: PathBuf,
+    staged_media_dir: PathBuf,
+    backup_media_dir: PathBuf,
+    dest_db: PathBuf,
+    dest_media: PathBuf,
+    had_prior_db: bool,
+    db_swapped: bool,
+    committed: bool,
+}
+
+impl RestoreStagingGuard {
+    fn commit(mut self) {
+        self.committed = true;
+        remove_sqlite_with_sidecars(&self.backup_db);
+        if self.backup_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.backup_media_dir);
+        }
+    }
+}
+
+impl Drop for RestoreStagingGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.backup_media_dir.exists() {
+            if self.dest_media.exists() {
+                let _ = fs::remove_dir_all(&self.dest_media);
+            }
+            let _ = fs::rename(&self.backup_media_dir, &self.dest_media);
+        }
+        if self.db_swapped {
+            if self.had_prior_db && self.backup_db.exists() {
+                let _ = fs::rename(&self.backup_db, &self.dest_db);
+            } else if !self.had_prior_db {
+                remove_sqlite_with_sidecars(&self.dest_db);
+            }
+        }
+        remove_sqlite_with_sidecars(&self.staged_db);
+        remove_sqlite_with_sidecars(&self.backup_db);
+        if self.staged_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.staged_media_dir);
+        }
+        if self.backup_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.backup_media_dir);
+        }
+    }
+}
+
+fn stage_media_files_to_dir(
     manifest: &SnapshotManifest,
     blobs: &BTreeMap<String, Vec<u8>>,
-    dest_media: &Path,
+    staged_media_dir: &Path,
 ) -> Result<(), BackupError> {
-    fs::create_dir_all(dest_media)?;
+    fs::create_dir_all(staged_media_dir)?;
     for mf in &manifest.media_files {
         if let Some(blob_data) = blobs.get(&mf.blob_blake3) {
-            let final_media_path = dest_media.join(&mf.rel_path);
-            if let Some(parent) = final_media_path.parent() {
+            let staged_file = staged_media_dir.join(&mf.rel_path);
+            if let Some(parent) = staged_file.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let tmp_media = final_media_path.with_extension(format!("tmp.{}", new_uuid_v7()));
-            {
-                let mut f = File::create(&tmp_media)?;
-                f.write_all(blob_data)?;
-                f.sync_all()?;
-            }
-            fs::rename(&tmp_media, &final_media_path)?;
+            let mut f = File::create(&staged_file)?;
+            f.write_all(blob_data)?;
+            f.sync_all()?;
         }
     }
     Ok(())
 }
 
-/// Restaura de forma atómica y verificada un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
+/// Restaura de forma verificada y reversible un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
 /// sobre una ruta de base de datos **cerrada**.
+///
+/// Garantías de atomicidad y limpieza:
+/// - Todo el contenido (base SQLite verificada y archivos multimedia) se escribe primero en rutas
+///   provisionales hermanas del destino (`<destino>.staging.<uuid>`), sin tocar `target_db_path` ni
+///   `target_media_dir` mientras pueda fallar la validación o la escritura.
+/// - El reemplazo se ejecuta en dos pasos seguidos y reversibles: primero renombra la base provisional
+///   sobre `target_db_path` (guardando respaldo temporal de la anterior) y después sustituye
+///   `target_media_dir` desde su directorio provisional; si el segundo paso falla, restaura la base
+///   anterior antes de devolver error.
+/// - Un guardián `Drop` elimina siempre los archivos provisionales (`staging`, `-wal`, `-shm` y
+///   respaldos temporales) tanto en caso de éxito como de error.
 ///
 /// Precondiciones exigidas al destino (`target_db_path`):
 /// - No deben existir archivos auxiliares activos `<destino>-wal` ni `<destino>-shm`.
@@ -534,8 +603,25 @@ pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
     passphrase: Option<&str>,
     max_uncompressed_bytes: usize,
 ) -> Result<RestoreReport, BackupError> {
+    restore_snapshot_bytes_atomic_inner(
+        raw_archive_bytes,
+        target_db_path.as_ref(),
+        target_media_dir.as_ref(),
+        passphrase,
+        max_uncompressed_bytes,
+        || Ok(()),
+    )
+}
+
+fn restore_snapshot_bytes_atomic_inner(
+    raw_archive_bytes: &[u8],
+    dest_db: &Path,
+    dest_media: &Path,
+    passphrase: Option<&str>,
+    max_uncompressed_bytes: usize,
+    before_media_swap: impl FnOnce() -> Result<(), BackupError>,
+) -> Result<RestoreReport, BackupError> {
     let payload = parse_and_verify_snapshot(raw_archive_bytes, passphrase, max_uncompressed_bytes)?;
-    let dest_db = target_db_path.as_ref();
 
     ensure_destination_not_in_use(dest_db)?;
 
@@ -544,20 +630,52 @@ pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
             fs::create_dir_all(parent)?;
         }
     }
-    let staged_db = dest_db.with_extension(format!("staging.{}", new_uuid_v7()));
+    if let Some(parent) = dest_media.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let uuid = new_uuid_v7();
+    let staged_db = append_sibling_suffix(dest_db, &format!(".staging.{uuid}"))?;
+    let backup_db = append_sibling_suffix(dest_db, &format!(".backup.{uuid}"))?;
+    let staged_media_dir = append_sibling_suffix(dest_media, &format!(".staging.{uuid}"))?;
+    let backup_media_dir = append_sibling_suffix(dest_media, &format!(".backup.{uuid}"))?;
+
+    let mut guard = RestoreStagingGuard {
+        staged_db: staged_db.clone(),
+        backup_db: backup_db.clone(),
+        staged_media_dir: staged_media_dir.clone(),
+        backup_media_dir: backup_media_dir.clone(),
+        dest_db: dest_db.to_path_buf(),
+        dest_media: dest_media.to_path_buf(),
+        had_prior_db: false,
+        db_swapped: false,
+        committed: false,
+    };
+
     stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+    stage_media_files_to_dir(&payload.manifest, &payload.blobs, &staged_media_dir)?;
 
-    if let Err(err) = ensure_destination_not_in_use(dest_db) {
-        remove_sqlite_with_sidecars(&staged_db);
-        return Err(err);
+    ensure_destination_not_in_use(dest_db)?;
+
+    if dest_db.is_file() {
+        fs::copy(dest_db, &backup_db)?;
+        guard.had_prior_db = true;
     }
 
-    write_media_files_to_dir(&payload.manifest, &payload.blobs, target_media_dir.as_ref())?;
+    // Paso 1: sustituir la base de datos de destino por la base validada en staging
+    fs::rename(&staged_db, dest_db)?;
+    guard.db_swapped = true;
 
-    if let Err(err) = fs::rename(&staged_db, dest_db) {
-        remove_sqlite_with_sidecars(&staged_db);
-        return Err(BackupError::Io(err));
+    // Paso 2: sustituir los archivos multimedia desde el directorio provisional hermano
+    before_media_swap()?;
+    if dest_media.exists() {
+        fs::rename(dest_media, &backup_media_dir)?;
     }
+    fs::rename(&staged_media_dir, dest_media)?;
+
+    guard.commit();
 
     Ok(RestoreReport {
         restored_media_files: payload.manifest.media_files.len(),
@@ -581,11 +699,34 @@ pub fn restore_snapshot_bytes_into_database(
         MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
     )?;
 
-    let staged_db =
-        std::env::temp_dir().join(format!("cocinametu_live_staging_{}.sqlite", new_uuid_v7()));
-    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+    let dest_media = target_media_dir.as_ref();
+    if let Some(parent) = dest_media.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
 
-    let backup_res = (|| -> Result<(), BackupError> {
+    let uuid = new_uuid_v7();
+    let staged_db = std::env::temp_dir().join(format!("cocinametu_live_staging_{uuid}.sqlite"));
+    let staged_media_dir = append_sibling_suffix(dest_media, &format!(".staging.{uuid}"))?;
+    let backup_media_dir = append_sibling_suffix(dest_media, &format!(".backup.{uuid}"))?;
+
+    let guard = RestoreStagingGuard {
+        staged_db: staged_db.clone(),
+        backup_db: PathBuf::new(),
+        staged_media_dir: staged_media_dir.clone(),
+        backup_media_dir: backup_media_dir.clone(),
+        dest_db: PathBuf::new(),
+        dest_media: dest_media.to_path_buf(),
+        had_prior_db: false,
+        db_swapped: false,
+        committed: false,
+    };
+
+    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+    stage_media_files_to_dir(&payload.manifest, &payload.blobs, &staged_media_dir)?;
+
+    {
         let src_db = Database::open_readonly(&staged_db)?;
         {
             let backup = Backup::new(src_db.connection(), target_db.connection_mut())
@@ -597,12 +738,15 @@ pub fn restore_snapshot_bytes_into_database(
         let _ = target_db
             .connection()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        Ok(())
-    })();
+    }
     remove_sqlite_with_sidecars(&staged_db);
-    backup_res?;
 
-    write_media_files_to_dir(&payload.manifest, &payload.blobs, target_media_dir.as_ref())?;
+    if dest_media.exists() {
+        fs::rename(dest_media, &backup_media_dir)?;
+    }
+    fs::rename(&staged_media_dir, dest_media)?;
+
+    guard.commit();
 
     let restored_db_path = target_db
         .connection()
@@ -1197,6 +1341,185 @@ mod tests {
             .map(|r| r.doc.title)
             .collect();
         assert_eq!(reopened_titles, ["Del backup en vivo"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_restore_leaves_destination_untouched() {
+        let dir = std::env::temp_dir().join(format!("cry23-untouched-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        // Caso 1: fallo al renombrar la base (la ruta de destino es un directorio no vacío)
+        let dest = dir.join("dest1");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        let dest_db = dest.join("recetario.sqlite");
+        fs::create_dir_all(&dest_db).expect("mkdir dest_db");
+        fs::write(dest_db.join("ocupado"), b"x").expect("write marker");
+
+        assert!(
+            restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).is_err(),
+            "la restauración debe fallar si dest_db es un directorio no vacío"
+        );
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read media"),
+            b"ANTIGUA"
+        );
+
+        // Caso 2: fallo en el segundo paso (tras sustituir la base) revierte la base anterior y deja media intacta
+        let dest2 = dir.join("dest2");
+        let dest2_media = dest2.join("media");
+        fs::create_dir_all(&dest2_media).expect("mkdir dest2_media");
+        fs::write(dest2_media.join("cover.webp"), b"ANTIGUA").expect("write old media 2");
+        let dest2_db = dest2.join("recetario.sqlite");
+        {
+            let mut db = Database::open(&dest2_db).expect("open dest2_db");
+            db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                "Receta original",
+            )))
+            .expect("save original");
+        }
+
+        let err = restore_snapshot_bytes_atomic_inner(
+            &snap,
+            &dest2_db,
+            &dest2_media,
+            None,
+            MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+            || {
+                Err(BackupError::Io(std::io::Error::other(
+                    "fallo simulado al sustituir media",
+                )))
+            },
+        )
+        .expect_err("must fail on step 2");
+        assert!(matches!(err, BackupError::Io(_)));
+        assert_eq!(
+            fs::read(dest2_media.join("cover.webp")).expect("read media 2"),
+            b"ANTIGUA"
+        );
+        let db2 = Database::open(&dest2_db).expect("reopen dest2_db");
+        let titles: Vec<String> = db2
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta original"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_restore_removes_staging_files() {
+        let dir = std::env::temp_dir().join(format!("cry23-clean-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        let dest_db = dest.join("recetario.sqlite");
+        fs::create_dir_all(&dest_db).expect("mkdir dest_db");
+        fs::write(dest_db.join("ocupado"), b"x").expect("write marker");
+
+        assert!(restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).is_err());
+
+        let leftovers: Vec<String> = fs::read_dir(&dest)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("staging") || name.contains("backup"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no deben quedar archivos ni directorios provisionales: {leftovers:?}"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn successful_restore_replaces_media_and_database() {
+        let dir = std::env::temp_dir().join(format!("cry23-ok-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Receta restaurada",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        fs::write(dest_media.join("obsoleta.webp"), b"SOBRA").expect("write obsolete media");
+        let dest_db = dest.join("recetario.sqlite");
+        {
+            let mut old_db = Database::open(&dest_db).expect("open old_db");
+            old_db
+                .save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                    "Receta vieja",
+                )))
+                .expect("save old");
+        }
+
+        let report =
+            restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).expect("restore ok");
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read new media"),
+            b"NUEVA"
+        );
+        assert!(!dest_media.join("obsoleta.webp").exists());
+
+        let db = Database::open(&dest_db).expect("open restored db");
+        let titles: Vec<String> = db
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta restaurada"]);
+
+        let leftovers: Vec<String> = fs::read_dir(&dest)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("staging") || name.contains("backup"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no deben quedar archivos provisionales tras restauración exitosa: {leftovers:?}"
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
