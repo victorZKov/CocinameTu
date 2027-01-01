@@ -322,8 +322,8 @@ html[data-letra='grande'] {
 
 .rounds {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(4.6rem, 1fr));
-  gap: 0.5rem;
+  grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr));
+  gap: 0.4rem;
 }
 
 .round {

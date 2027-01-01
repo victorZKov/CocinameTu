@@ -117,13 +117,13 @@ fn write_count(value: f64) -> String {
     let units = value.trunc();
     let part = match value - units {
         f if f < 0.1 => "",
-        f if f < 0.4 => "1/4",
-        f if f < 0.6 => "1/2",
-        _ => "3/4",
+        f if f < 0.4 => "¼",
+        f if f < 0.6 => "½",
+        _ => "¾",
     };
     match (units > 0.0, part.is_empty()) {
         (true, true) => format!("{units}"),
-        (true, false) => format!("{units} {part}"),
+        (true, false) => format!("{units}{part}"),
         _ => part.to_string(),
     }
 }
@@ -489,12 +489,13 @@ mod tests {
                 0.5,
                 "1 cebolla grande, picada",
             ),
-            ("1 cebolla", 0.5, "1/2 cebolla"),
+            ("1 cebolla", 0.5, "½ cebolla"),
             ("medio limón", 2.0, "1 limón"),
             ("Un limón", 3.0, "3 limones"),
-            ("1/2 vaso de leche", 3.0, "1 1/2 vasos de leche"),
+            ("1/2 vaso de leche", 3.0, "1½ vasos de leche"),
             ("1 1/2 cucharadas de azúcar", 2.0, "3 cucharadas de azúcar"),
             ("½ calabacín", 4.0, "2 calabacines"),
+            ("1½ vasos de leche", 2.0, "3 vasos de leche"),
             ("2-3 zanahorias", 2.0, "4 o 6 zanahorias"),
             ("2 o 3 zanahorias", 2.0, "4 o 6 zanahorias"),
             ("Harina: 250 g", 2.0, "Harina: 500 g"),

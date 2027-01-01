@@ -465,10 +465,56 @@ fn clean_ocr_artifacts(raw: &str) -> String {
                     prev_space = false;
                 }
             }
-            collapsed
+            restore_misread_one(collapsed)
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Un "1" escrito a mano se lee a menudo como `(`, `I`, `l` o `|`: "( litro de leche", "Irama de canela".
+/// Sin corregirlo, ese ingrediente se queda sin cantidad y no cambia con el número de personas.
+fn restore_misread_one(line: String) -> String {
+    const COUNTED: [&str; 27] = [
+        "litro",
+        "kilo",
+        "kg",
+        "rama",
+        "ramita",
+        "vaso",
+        "taza",
+        "cucharada",
+        "cucharadita",
+        "pizca",
+        "diente",
+        "hoja",
+        "cebolla",
+        "zanahoria",
+        "huevo",
+        "limon",
+        "pimiento",
+        "tomate",
+        "puerro",
+        "cabeza",
+        "manojo",
+        "lata",
+        "sobre",
+        "barra",
+        "trozo",
+        "puñado",
+        "chorizo",
+    ];
+    let Some(rest) = line.strip_prefix(['(', 'I', 'l', '|', '!']) else {
+        return line;
+    };
+    let word = normalize_search_text(rest.split_whitespace().next().unwrap_or_default());
+    if COUNTED
+        .iter()
+        .any(|name| normalize_search_text(name) == word)
+    {
+        format!("1 {}", rest.trim_start())
+    } else {
+        line
+    }
 }
 
 fn is_ocr_noise_line(line: &str) -> bool {
@@ -2362,7 +2408,7 @@ mod tests {
     #[test]
     fn photo_text_with_misread_header_and_glued_numbers_keeps_ingredients_and_steps_apart() {
         let text =
-            "Arroz con leche\nPara 6 personas\nIngredientes:\n150 g de arroz\n120 g de azúcar\n\
+            "Arroz con leche\nPara 6 personas\nIngredientes:\n( litro de leche\n150 g de arroz\nIrama de canela\n\
                     Preparació:\n1. Hervir la leche.\n2. Añadir el arroz y cocer 40 minutos.\n\
                     3.Echar el azúcar y remover 5 minutos.";
         let catalog = FoodCatalogIndex::new(default_food_catalog());
@@ -2370,7 +2416,13 @@ mod tests {
         let Ok(parsed) = parsed else {
             panic!("la receta debería leerse");
         };
-        assert_eq!(parsed.ingredients.len(), 2);
+        let amounts: Vec<Option<f64>> = parsed
+            .ingredients
+            .iter()
+            .map(|i| i.quantity_value)
+            .collect();
+        assert_eq!(amounts, vec![Some(1.0), Some(150.0), Some(1.0)]);
+        assert_eq!(parsed.ingredients[0].display_text, "1 litro de leche");
         assert_eq!(parsed.steps.len(), 3);
         assert_eq!(
             parsed.steps[2].instruction,
