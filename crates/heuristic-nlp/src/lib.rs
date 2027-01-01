@@ -39,7 +39,10 @@ struct CompiledPatterns {
     step_numbered: Regex,
     inline_steps_split: Regex,
     temp_degrees: Regex,
-    time_hour_and_half: Regex,
+    time_hour_fraction: Regex,
+    time_quarter_hours: Regex,
+    time_media_hora: Regex,
+    time_una_hora: Regex,
     time_range_min: Regex,
     time_hours: Regex,
     time_minutes: Regex,
@@ -74,8 +77,17 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                 temp_degrees: Regex::new(
                     r"(?i)\b(\d{2,3})\s*(?:º\s*c|°\s*c|ºc|°c|o\s*c\b|º|°|grados(?:\s*cent[ií]grados|\s*celsius)?)",
                 )?,
-                time_hour_and_half: Regex::new(
-                    r"(?i)\b(\d+|una)\s*(?:horas?|hrs?|h)\s+y\s+media\b",
+                time_hour_fraction: Regex::new(
+                    r"(?i)\b(?:(\d+|una)\s+)?(?:horas?|hrs?|h)\s+(y\s+media|y\s+cuarto|menos\s+cuarto)\b",
+                )?,
+                time_quarter_hours: Regex::new(
+                    r"(?i)\b(?:(\d+|un|uno|una|dos|tres|cuatro)\s+)?cuartos?\s+de\s+hora\b",
+                )?,
+                time_media_hora: Regex::new(
+                    r"(?i)\bmedia\s+hora\b",
+                )?,
+                time_una_hora: Regex::new(
+                    r"(?i)\buna\s+hora\b",
                 )?,
                 time_range_min: Regex::new(
                     r"(?i)\b(\d{1,3})\s*(?:[-–a]|y)\s*(\d{1,3})\s*(?:minutos?|mins?|min\.?)\b",
@@ -1351,7 +1363,8 @@ fn build_steps(raw_step_lines: &[String], pat: &CompiledPatterns) -> Vec<StepIte
     steps
 }
 
-/// Extrae el tiempo de cocción/reposo en segundos de una instrucción en español.
+/// Extrae el tiempo de cocción/reposo en segundos de una instrucción en español,
+/// sumando todas las duraciones no solapadas encontradas en el paso (con aritmética saturada).
 pub fn parse_timer_seconds(instruction: &str) -> Option<u32> {
     let pat = patterns().ok()?;
     extract_timer_seconds_inner(instruction, pat)
@@ -1361,64 +1374,149 @@ fn extract_timer_seconds(instruction: &str, pat: &CompiledPatterns) -> Option<u3
     extract_timer_seconds_inner(instruction, pat)
 }
 
-fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Option<u32> {
-    let norm = normalize_search_text(instruction);
-    let mut total_seconds = 0_u32;
-    let mut matched_hour_half = false;
-
-    // 1. "1 hora y media" / "una hora y media"
-    if let Some(cap) = pat.time_hour_and_half.captures(instruction) {
-        let h_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("1");
-        let h: u32 = if h_raw.eq_ignore_ascii_case("una") {
-            1
-        } else {
-            h_raw.parse().unwrap_or(1)
-        };
-        total_seconds = total_seconds.saturating_add(h.saturating_mul(3600).saturating_add(1800));
-        matched_hour_half = true;
-    } else if norm.contains("tres cuartos de hora") {
-        total_seconds = total_seconds.saturating_add(2700);
-    } else if norm.contains("un cuarto de hora") || norm.contains("cuarto de hora") {
-        total_seconds = total_seconds.saturating_add(900);
-    } else if norm.contains("media hora") {
-        total_seconds = total_seconds.saturating_add(1800);
-    } else if norm.contains("una hora") && !norm.contains("una hora y") {
-        total_seconds = total_seconds.saturating_add(3600);
+fn mask_spans_in_text(text: &mut String, spans: &[(usize, usize)]) {
+    for &(start, end) in spans {
+        if start <= end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            let spaces = " ".repeat(end - start);
+            text.replace_range(start..end, &spaces);
+        }
     }
+}
 
-    // 2. Horas numéricas ("2 horas", "1,5 h") si no se capturó ya como "hora y media"
-    if !matched_hour_half {
-        for cap in pat.time_hours.captures_iter(instruction) {
-            if let Some(m) = cap.get(1) {
-                if let Some(hours) = parse_spanish_number_token(m.as_str()) {
-                    let secs = (hours * 3600.0).round() as u32;
-                    total_seconds = total_seconds.saturating_add(secs);
-                }
+fn parse_hm_dot_notation(token: &str) -> Option<u32> {
+    let (hh_str, mm_str) = token.split_once('.')?;
+    if mm_str.len() != 2 || !mm_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh = hh_str.parse::<u32>().ok()?;
+    let mm = mm_str.parse::<u32>().ok()?;
+    if mm >= 60 {
+        return None;
+    }
+    Some(
+        hh.saturating_mul(3600)
+            .saturating_add(mm.saturating_mul(60)),
+    )
+}
+
+fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Option<u32> {
+    let mut working = instruction.to_string();
+    let mut total_seconds = 0_u32;
+
+    // 1. "(N|una)? hora(s) y media | y cuarto | menos cuarto"
+    let mut matched_spans = Vec::new();
+    for cap in pat.time_hour_fraction.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let h: u32 = match cap.get(1).map(|m| m.as_str()) {
+            None => 1,
+            Some(s) if s.eq_ignore_ascii_case("una") => 1,
+            Some(s) => s.parse().unwrap_or(1),
+        };
+        let suffix = cap
+            .get(2)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let base = h.saturating_mul(3600);
+        let secs = if suffix.contains("media") {
+            base.saturating_add(1800)
+        } else if suffix.contains("menos") {
+            base.saturating_sub(900)
+        } else {
+            base.saturating_add(900)
+        };
+        total_seconds = total_seconds.saturating_add(secs);
+        matched_spans.push((full.start(), full.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 2. "(N|tres|un)? cuarto(s) de hora"
+    matched_spans.clear();
+    for cap in pat.time_quarter_hours.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let count: u32 = match cap.get(1).map(|m| m.as_str().to_lowercase()).as_deref() {
+            None | Some("un" | "uno" | "una") => 1,
+            Some("dos") => 2,
+            Some("tres") => 3,
+            Some("cuatro") => 4,
+            Some(num) => num.parse().unwrap_or(1),
+        };
+        total_seconds = total_seconds.saturating_add(count.saturating_mul(900));
+        matched_spans.push((full.start(), full.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 3. "media hora" y "una hora"
+    matched_spans.clear();
+    for m in pat.time_media_hora.find_iter(&working) {
+        total_seconds = total_seconds.saturating_add(1800);
+        matched_spans.push((m.start(), m.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    matched_spans.clear();
+    for m in pat.time_una_hora.find_iter(&working) {
+        total_seconds = total_seconds.saturating_add(3600);
+        matched_spans.push((m.start(), m.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 4. Horas numéricas ("2 horas", "1,5 h", "1.30 h")
+    matched_spans.clear();
+    for cap in pat.time_hours.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        if let Some(m) = cap.get(1) {
+            if let Some(secs) = parse_hm_dot_notation(m.as_str()) {
+                total_seconds = total_seconds.saturating_add(secs);
+                matched_spans.push((full.start(), full.end()));
+            } else if let Some(hours) = parse_spanish_number_token(m.as_str()) {
+                let secs = (hours * 3600.0).round() as u32;
+                total_seconds = total_seconds.saturating_add(secs);
+                matched_spans.push((full.start(), full.end()));
             }
         }
     }
+    mask_spans_in_text(&mut working, &matched_spans);
 
-    // 3. Rangos de minutos ("20-25 min", "25 a 30 minutos") -> límite superior
-    if let Some(cap) = pat.time_range_min.captures(instruction) {
+    // 5. Rangos de minutos ("20-25 min", "25 a 30 minutos") -> límite superior
+    matched_spans.clear();
+    for cap in pat.time_range_min.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
         let upper = cap
             .get(2)
             .and_then(|m| m.as_str().parse::<u32>().ok())
             .unwrap_or(0);
         if upper > 0 {
             total_seconds = total_seconds.saturating_add(upper.saturating_mul(60));
+            matched_spans.push((full.start(), full.end()));
         }
-    } else {
-        for cap in pat.time_minutes.captures_iter(instruction) {
-            if let Some(m) = cap.get(1) {
-                if let Ok(mins) = m.as_str().parse::<u32>() {
-                    total_seconds = total_seconds.saturating_add(mins.saturating_mul(60));
-                }
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 6. Minutos individuales ("10 minutos", "30min")
+    matched_spans.clear();
+    for cap in pat.time_minutes.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        if let Some(m) = cap.get(1) {
+            if let Ok(mins) = m.as_str().parse::<u32>() {
+                total_seconds = total_seconds.saturating_add(mins.saturating_mul(60));
+                matched_spans.push((full.start(), full.end()));
             }
         }
     }
+    mask_spans_in_text(&mut working, &matched_spans);
 
-    // 4. Segundos explícitos ("30 segundos", "45 seg")
-    for cap in pat.time_seconds.captures_iter(instruction) {
+    // 7. Segundos explícitos ("30 segundos", "45 seg")
+    for cap in pat.time_seconds.captures_iter(&working) {
         if let Some(m) = cap.get(1) {
             if let Ok(secs) = m.as_str().parse::<u32>() {
                 total_seconds = total_seconds.saturating_add(secs);
