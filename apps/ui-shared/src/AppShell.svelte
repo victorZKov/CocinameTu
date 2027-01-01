@@ -9,6 +9,7 @@
     AddWay,
     AppTab,
     AppView,
+    ImportPreview,
     ImportResult,
     NutritionPerServingView,
     RecetarioBackend,
@@ -51,6 +52,9 @@
   let savingVariant = $state(false);
   let sending = $state(false);
   let receiving = $state(false);
+  let pendingSyncPreviews = $state.raw<ImportPreview[]>([]);
+  let activeSyncPreview = $derived(pendingSyncPreviews[0] ?? null);
+  let importOpen = $derived(receiving || activeSyncPreview !== null);
 
   let ways = $derived<AddWay[]>([
     ...(backend.recognizePhoto ? (['photo'] as const) : []),
@@ -152,6 +156,33 @@
     notify('No se han podido abrir tus recetas. Cierra la aplicación y vuelve a abrirla.');
   }
 
+  function enqueueSyncConflicts(previews: ImportPreview[]): void {
+    if (previews.length === 0) return;
+    pendingSyncPreviews = [...pendingSyncPreviews, ...previews];
+  }
+
+  async function pullSyncAtStartup(): Promise<void> {
+    if (!backend.pullLinkedBrowsersSync) return;
+    try {
+      const res = await backend.pullLinkedBrowsersSync();
+      if (res.saved_new > 0 || res.deleted > 0) {
+        await refresh();
+        if (res.saved_new > 0) {
+          notify(
+            res.saved_new === 1
+              ? 'Ha llegado 1 receta nueva desde tu ordenador'
+              : `Han llegado ${res.saved_new} recetas nuevas desde tu ordenador`,
+          );
+        }
+      }
+      if (res.import_previews.length > 0) {
+        enqueueSyncConflicts(res.import_previews);
+      }
+    } catch {
+      // Sin conexión al arrancar: se reintentará al abrir Ordenadores conectados.
+    }
+  }
+
   async function start(): Promise<void> {
     const state = await backend.setup();
     if (!state.done) {
@@ -159,7 +190,10 @@
       history.replaceState({ view }, '');
     }
     setup = state;
-    if (!state.locked) await refresh();
+    if (!state.locked) {
+      await refresh();
+      void pullSyncAtStartup();
+    }
   }
 
   $effect(() => {
@@ -177,7 +211,10 @@
   async function unlock(): Promise<void> {
     await backend.unlock?.();
     if (setup) setup = { ...setup, locked: false };
-    if (!ready) await refresh().catch(cannotOpen);
+    if (!ready) {
+      await refresh().catch(cannotOpen);
+      void pullSyncAtStartup();
+    }
   }
 
   // Al volver tras un rato fuera se pide otra vez la huella. Hacer una foto o contestar un mensaje no
@@ -468,6 +505,7 @@
             onBack={back}
             onNotify={notify}
             onRestored={refresh}
+            onSyncConflicts={enqueueSyncConflicts}
             extra={extraSettings}
           />
         {:else if view.name === 'recipe' && current}
@@ -510,8 +548,15 @@
 
 <ImportBundleModal
   {backend}
-  open={receiving}
-  onClose={() => (receiving = false)}
+  open={importOpen}
+  initialPreview={activeSyncPreview}
+  onClose={() => {
+    if (activeSyncPreview !== null) {
+      pendingSyncPreviews = pendingSyncPreviews.slice(1);
+    } else {
+      receiving = false;
+    }
+  }}
   onImported={received}
 />
 

@@ -29,8 +29,8 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 pub use sharing::{
-    ConflictMatch, ImportConflict, ImportOutcome, ImportResolution, RecipeHistoryEntry,
-    ShareLinkRecord,
+    ConflictMatch, ImportConflict, ImportOutcome, ImportResolution, LinkedBrowserRow,
+    RecipeHistoryEntry, ShareLinkRecord,
 };
 use thiserror::Error;
 
@@ -248,6 +248,7 @@ impl Database {
 
         ensure_food_catalog_provenance_columns(&mut self.conn)?;
         ensure_app_settings_table(&mut self.conn)?;
+        ensure_linked_browsers_table(&mut self.conn)?;
 
         Ok(())
     }
@@ -1434,6 +1435,23 @@ fn ensure_app_settings_table(conn: &mut Connection) -> Result<(), DbError> {
         "CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+fn ensure_linked_browsers_table(conn: &mut Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS linked_browsers (
+            channel_id TEXT PRIMARY KEY,
+            device_label TEXT NOT NULL,
+            relay_base_url TEXT NOT NULL,
+            sync_key_b64 TEXT NOT NULL,
+            revoke_secret_b64 TEXT NOT NULL,
+            paired_at_unix INTEGER NOT NULL,
+            last_synced_seq INTEGER NOT NULL DEFAULT 1,
+            last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+            revoked INTEGER NOT NULL DEFAULT 0
         );",
     )?;
     Ok(())

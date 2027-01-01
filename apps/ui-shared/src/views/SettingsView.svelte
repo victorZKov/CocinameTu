@@ -10,10 +10,12 @@
   import { applyLargeText, readLargeText } from '../textSize.js';
   import type {
     AppView,
+    ImportPreview,
     LinkedBrowserView,
     RecetarioBackend,
     RecipeCardItem,
     SetupState,
+    SyncPullResult,
   } from '../types.js';
   import { unlockWith } from '../unlockWay.js';
   import { userMessage } from '../userMessage.js';
@@ -30,6 +32,7 @@
     onBack: () => void;
     onNotify: (message: string) => void;
     onRestored?: () => Promise<void> | void;
+    onSyncConflicts?: (previews: ImportPreview[]) => void;
     /** Ajustes propios de la web. */
     extra?: Snippet;
   }
@@ -44,6 +47,7 @@
     onBack,
     onNotify,
     onRestored,
+    onSyncConflicts,
     extra,
   }: Props = $props();
 
@@ -59,6 +63,8 @@
   let askRestoreConfirm = $state(false);
   let restored = $state(false);
   let computers = $state<LinkedBrowserView[]>([]);
+  let syncing = $state(false);
+  let syncStatus = $state('');
   let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
   let canRestore = $derived(Boolean(backend.restoreBackup));
 
@@ -72,14 +78,71 @@
     restorePassphrase = '';
     askRestoreConfirm = false;
     restored = false;
-    if (panel === 'computer') void loadComputers();
+    syncStatus = '';
+    if (panel === 'computer') void loadComputers(true);
   });
 
-  async function loadComputers(): Promise<void> {
+  function formatSyncSummary(res: SyncPullResult): string {
+    const parts: string[] = [];
+    if (res.saved_new > 0) {
+      parts.push(
+        res.saved_new === 1 ? '1 receta nueva recibida' : `${res.saved_new} recetas nuevas recibidas`,
+      );
+    }
+    if (res.conflicts_count > 0) {
+      parts.push(
+        res.conflicts_count === 1
+          ? '1 receta con cambios por revisar'
+          : `${res.conflicts_count} recetas con cambios por revisar`,
+      );
+    }
+    if (res.deleted > 0) {
+      parts.push(res.deleted === 1 ? '1 receta borrada' : `${res.deleted} recetas borradas`);
+    }
+    return parts.length > 0 ? parts.join(' · ') : 'Todo está al día.';
+  }
+
+  async function syncFromComputers(silentOnEmpty: boolean): Promise<void> {
+    if (!backend.pullLinkedBrowsersSync || syncing) return;
+    syncing = true;
+    error = '';
+    try {
+      const res = await backend.pullLinkedBrowsersSync();
+      if (panel !== 'computer') return;
+      if (res.revoked_channels.length > 0) {
+        const list = (await backend.listLinkedBrowsers?.()) ?? [];
+        computers = list.filter((entry) => !entry.revoked);
+      }
+      if (res.saved_new > 0 || res.deleted > 0) {
+        await onRestored?.();
+      }
+      if (res.import_previews.length > 0) {
+        onSyncConflicts?.(res.import_previews);
+      }
+      const hasChanges = res.saved_new > 0 || res.conflicts_count > 0 || res.deleted > 0;
+      if (hasChanges || !silentOnEmpty) {
+        syncStatus = formatSyncSummary(res);
+      }
+      if (hasChanges) {
+        onNotify(syncStatus);
+      }
+    } catch (err) {
+      if (panel === 'computer' && !silentOnEmpty) {
+        error = userMessage(err, 'No se han podido comprobar los cambios del ordenador.');
+      }
+    } finally {
+      syncing = false;
+    }
+  }
+
+  async function loadComputers(pullChanges = false): Promise<void> {
     try {
       const list = (await backend.listLinkedBrowsers?.()) ?? [];
       if (panel === 'computer') {
         computers = list.filter((entry) => !entry.revoked);
+        if (pullChanges && computers.length > 0) {
+          void syncFromComputers(true);
+        }
       }
     } catch (err) {
       if (panel === 'computer') {
@@ -333,6 +396,19 @@
     </label>
     {#if computers.length > 0}
       <h2>Ordenadores conectados</h2>
+      {#if backend.pullLinkedBrowsersSync}
+        <button
+          type="button"
+          class="btn-pill btn-plain wide"
+          disabled={syncing || busy}
+          onclick={() => void syncFromComputers(false)}
+        >
+          {syncing ? 'Comprobando cambios…' : 'Traer cambios del ordenador'}
+        </button>
+        {#if syncStatus}
+          <p role="status">{syncStatus}</p>
+        {/if}
+      {/if}
       <ul class="rows">
         {#each computers as computer (computer.channel_id)}
           <li class="row">

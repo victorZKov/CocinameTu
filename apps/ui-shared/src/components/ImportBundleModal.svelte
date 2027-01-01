@@ -17,11 +17,13 @@
     open: boolean;
     /** Enlace ya conocido (por ejemplo, el de la página abierta): se abre directamente. */
     initialText?: string | null;
+    /** Vista previa ya abierta (por ejemplo, cambios en conflicto llegados desde otro dispositivo). */
+    initialPreview?: ImportPreview | null;
     onClose: () => void;
     onImported: (result: ImportResult) => void;
   }
 
-  let { backend, open, initialText = null, onClose, onImported }: Props = $props();
+  let { backend, open, initialText = null, initialPreview = null, onClose, onImported }: Props = $props();
 
   type Step = 'source' | 'passphrase' | 'review' | 'done';
 
@@ -79,13 +81,28 @@
       : 0,
   );
 
+  function loadReadyPreview(nextPreview: ImportPreview): void {
+    preview = nextPreview;
+    const initial: Record<number, ImportChoice> = {};
+    for (const entry of nextPreview.recipes) {
+      initial[entry.index] = defaultChoice(entry);
+    }
+    choices = initial;
+    step = 'review';
+    void loadCalories(nextPreview);
+  }
+
   $effect(() => {
     if (open && !wasOpen) {
       resetModal();
-      const known = initialText?.trim();
-      if (known) {
-        pastedText = known;
-        void analyse({ kind: 'text', text: known });
+      if (initialPreview) {
+        loadReadyPreview(initialPreview);
+      } else {
+        const known = initialText?.trim();
+        if (known) {
+          pastedText = known;
+          void analyse({ kind: 'text', text: known });
+        }
       }
     }
     if (!open && wasOpen) {
@@ -145,14 +162,7 @@
         errorText = 'La contraseña no es correcta. Inténtalo de nuevo.';
         return;
       }
-      preview = outcome.preview;
-      const initial: Record<number, ImportChoice> = {};
-      for (const entry of outcome.preview.recipes) {
-        initial[entry.index] = defaultChoice(entry);
-      }
-      choices = initial;
-      step = 'review';
-      void loadCalories(outcome.preview);
+      loadReadyPreview(outcome.preview);
     } catch (err) {
       step = pendingFileB64 && step === 'passphrase' ? 'passphrase' : 'source';
       errorText = userMessage(

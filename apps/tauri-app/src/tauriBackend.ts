@@ -27,6 +27,7 @@ import type {
   ShareRequest,
   SourceType,
   SubstitutionGoal,
+  SyncPullResult,
   TrimSize,
   VariantSuggestionItem,
   WrittenRecipe,
@@ -323,5 +324,9 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async revokeLinkedBrowser(channelId: string): Promise<LinkedBrowserView> {
     return invoke<LinkedBrowserView>('cmd_revoke_linked_browser', { channelId });
+  }
+
+  async pullLinkedBrowsersSync(): Promise<SyncPullResult> {
+    return invoke<SyncPullResult>('cmd_pull_linked_browsers_sync');
   }
 }

@@ -364,6 +364,16 @@ export interface LinkedBrowserView {
   revoked: boolean;
 }
 
+export interface SyncPullResult {
+  saved_new: number;
+  already_present: number;
+  deleted: number;
+  conflicts_count: number;
+  import_previews: ImportPreview[];
+  revoked_channels: string[];
+  updated_recipes: RecipeCardItem[];
+}
+
 export interface RecetarioBackend {
   readonly runtimeKind: 'tauri' | 'wasm-pwa';
   /** Puede leer recetas de otras páginas web. Un navegador no lo permite. */
@@ -469,4 +479,5 @@ export interface RecetarioBackend {
   ): Promise<LinkedBrowserView>;
   listLinkedBrowsers?(): Promise<LinkedBrowserView[]>;
   revokeLinkedBrowser?(channelId: string): Promise<LinkedBrowserView>;
+  pullLinkedBrowsersSync?(): Promise<SyncPullResult>;
 }
