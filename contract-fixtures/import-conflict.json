@@ -1,0 +1,21 @@
+[
+  {
+    "kind": "new"
+  },
+  {
+    "kind": "identical",
+    "existing_recipe_id": "01950000-0000-7000-8000-000000000001"
+  },
+  {
+    "kind": "changed",
+    "existing_recipe_id": "01950000-0000-7000-8000-000000000001",
+    "existing_title": "Gazpacho andaluz tradicional",
+    "matched_by": "recipe_id"
+  },
+  {
+    "kind": "changed",
+    "existing_recipe_id": "01950000-0000-7000-8000-000000000002",
+    "existing_title": "Gazpacho andaluz tradicional",
+    "matched_by": "slug_and_title"
+  }
+]

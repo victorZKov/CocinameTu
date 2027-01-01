@@ -1,0 +1,49 @@
+{
+  "doc": {
+    "schema_version": 1,
+    "id": "01950000-0000-7000-8000-000000000001",
+    "title": "Gazpacho andaluz tradicional",
+    "author_note": "Servir bien frío con picatostes.",
+    "servings_base": 4,
+    "prep_minutes": 15,
+    "cook_minutes": 0,
+    "difficulty": "easy",
+    "category": "soup",
+    "flavors": {
+      "sweet": 2,
+      "salty": 2,
+      "sour": 3,
+      "bitter": 0,
+      "umami": 3,
+      "spicy": 1
+    },
+    "ingredients": [
+      {
+        "id": "01950000-0000-7000-8000-000000000101",
+        "display_text": "1 kg de tomates maduros",
+        "canonical_food_id": "tomato",
+        "quantity_value": 1000.0,
+        "quantity_unit": "g",
+        "normalized_grams": 1000.0,
+        "scaling_mode": "linear",
+        "optional": false
+      }
+    ],
+    "steps": [
+      {
+        "step_number": 1,
+        "instruction": "Tritura todo hasta obtener una crema fina.",
+        "timer_seconds": 180,
+        "temperature_celsius": null
+      }
+    ]
+  },
+  "slug": "gazpacho-andaluz-tradicional",
+  "total_minutes": 15,
+  "dietary_flags": ["vegano", "sin_gluten"],
+  "times_cooked": 6,
+  "family_rating": 5,
+  "cover_data_url": null,
+  "shared_by": "Abuela Carmen",
+  "variant_of_recipe_id": null
+}

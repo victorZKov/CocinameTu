@@ -1,0 +1,13 @@
+{
+  "kcal": 215.5,
+  "protein_g": 4.2,
+  "carbs_g": 18.0,
+  "sugars_g": 9.5,
+  "fat_g": 13.8,
+  "saturated_fat_g": 1.9,
+  "fiber_g": 3.4,
+  "sodium_mg": 320.0,
+  "allergens": ["gluten"],
+  "dietary_badges": ["vegano"],
+  "confidence_coverage": 0.92
+}

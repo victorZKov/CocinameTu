@@ -1,0 +1,8 @@
+{
+  "channel_id": "chan-01950000",
+  "device_label": "Chrome en macOS",
+  "relay_base_url": "https://cocinametu.es",
+  "paired_at_unix": 1735640000,
+  "last_synced_seq": 42,
+  "revoked": false
+}

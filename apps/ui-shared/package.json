@@ -13,7 +13,8 @@
     "./styles/bento.css": "./src/styles/bento.css"
   },
   "scripts": {
-    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json"
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
+    "test": "vitest run"
   },
   "peerDependencies": {
     "svelte": "^5.0.0"

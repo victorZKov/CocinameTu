@@ -1,0 +1,17 @@
+[
+  {
+    "status": "ready",
+    "preview": {
+      "import_token": "tok_01950000",
+      "bundle_title": "Navidad en casa",
+      "shared_by": "Abuela Carmen",
+      "recipes": []
+    }
+  },
+  {
+    "status": "passphrase_required"
+  },
+  {
+    "status": "wrong_passphrase"
+  }
+]

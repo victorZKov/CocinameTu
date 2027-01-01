@@ -1,0 +1,9 @@
+{
+  "runtime_label": "tauri-native",
+  "local_ai_status": "apple_fm_ready",
+  "biometric_available": true,
+  "wake_lock_active": false,
+  "last_backup_iso": "2026-12-31T10:15:00Z",
+  "active_recipes_count": 12,
+  "mailbox_invite_url": "https://cocinametu.es/m/familia#abc123"
+}

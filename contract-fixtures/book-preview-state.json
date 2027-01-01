@@ -1,0 +1,31 @@
+{
+  "title": "Los sabores de casa",
+  "subtitle": "Recetas familiares reunidas",
+  "dedication": "Para quienes siempre dejan sitio en la mesa.",
+  "binding_type": "hardcover",
+  "trim_size": "editorial_170x240",
+  "paper_ppi": 440,
+  "template_style": "classic_family",
+  "estimated_pages": 64,
+  "spine_width_mm": 7.6,
+  "gutter_mm": 22.0,
+  "chapters": [
+    {
+      "title": "Cuchara y sopas",
+      "subtitle": "Platos de temporada",
+      "recipe_ids": ["01950000-0000-7000-8000-000000000001"]
+    }
+  ],
+  "audited_photos": 1,
+  "minimum_observed_dpi": 240.0,
+  "all_photos_pass_dpi": false,
+  "dpi_warnings": [
+    {
+      "recipe_id": "01950000-0000-7000-8000-000000000001",
+      "recipe_title": "Gazpacho andaluz tradicional",
+      "effective_dpi": 240.0,
+      "minimum_required_dpi": 300.0,
+      "message_es": "La foto tiene 240 DPI efectivos; se recomiendan al menos 300 DPI para imprimir."
+    }
+  ]
+}
