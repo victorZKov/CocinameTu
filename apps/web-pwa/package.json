@@ -10,6 +10,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
     "prebuild": "pnpm run wasm",
     "build": "vite build",
+    "pretest": "test -f src/wasm-pkg/wasm_web.js || pnpm run wasm",
     "test": "vitest run"
   },
   "dependencies": {
