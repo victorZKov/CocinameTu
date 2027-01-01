@@ -512,4 +512,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn data_dir_does_not_depend_on_home_env() {
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("HOME", prev),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+
+        let _guard = HomeGuard(std::env::var_os("HOME"));
+        let base = temp_dir("no-home-env");
+        let app_data = base.join("platform_app_data");
+        let env_home = base.join("env_home");
+        let env_legacy = env_home.join(LEGACY_DIR_NAME);
+        std::fs::create_dir_all(&env_legacy).expect("create env legacy");
+        std::fs::write(env_legacy.join(DB_FILENAME), b"from-env-home").expect("write env db");
+
+        // Con HOME apuntando a otra ruta o ausente, siempre devuelve `app_data` sin leer `HOME`.
+        std::env::set_var("HOME", &env_home);
+        let resolved_with_home =
+            resolve_and_migrate_data_root(app_data.clone(), None).expect("resolve with HOME set");
+        assert_eq!(resolved_with_home, app_data);
+        assert!(!app_data.join(DB_FILENAME).exists());
+
+        std::env::remove_var("HOME");
+        let resolved_without_home =
+            resolve_and_migrate_data_root(app_data.clone(), None).expect("resolve without HOME");
+        assert_eq!(resolved_without_home, app_data);
+        assert!(app_data.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
