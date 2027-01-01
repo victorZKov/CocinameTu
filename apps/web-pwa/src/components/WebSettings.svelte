@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ConfirmDialog, Icon } from '@recetario/ui-shared';
+  import { ConfirmDialog, Icon, userMessage } from '@recetario/ui-shared';
   import type { WasmPwaBackend } from '../wasmBackend.js';
   import PhoneCodeDialog from './PhoneCodeDialog.svelte';
 
@@ -15,16 +15,34 @@
   let keep = $state(backend.getPersistenceMode() === 'remember_encrypted');
   let connecting = $state(false);
   let confirming = $state(false);
+  let error = $state('');
+  let persistenceSeq = 0;
 
   function setKeep(next: boolean): void {
+    const request = ++persistenceSeq;
+    const previous = keep;
     keep = next;
-    void backend.setPersistenceMode(next ? 'remember_encrypted' : 'ephemeral_ram');
+    error = '';
+    void (async () => {
+      try {
+        await backend.setPersistenceMode(next ? 'remember_encrypted' : 'ephemeral_ram');
+      } catch (err) {
+        if (request !== persistenceSeq) return;
+        keep = previous;
+        error = userMessage(err, 'No se ha podido cambiar cómo se guardan tus recetas aquí.');
+      }
+    })();
   }
 
   async function wipe(): Promise<void> {
     confirming = false;
-    await backend.logoutAndWipeLocalData();
-    onGoHome();
+    error = '';
+    try {
+      await backend.logoutAndWipeLocalData();
+      onGoHome();
+    } catch (err) {
+      error = userMessage(err, 'No se han podido borrar las recetas de este navegador.');
+    }
   }
 </script>
 
@@ -69,6 +87,10 @@
     </button>
   </li>
 </ul>
+
+{#if error}
+  <p class="error-text" role="alert">{error}</p>
+{/if}
 
 <PhoneCodeDialog
   {backend}

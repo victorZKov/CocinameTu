@@ -166,7 +166,11 @@
   });
 
   async function reloadSetup(): Promise<void> {
-    setup = await backend.setup();
+    try {
+      setup = await backend.setup();
+    } catch (err) {
+      notify(userMessage(err, 'No se ha podido actualizar el estado de la aplicación.'));
+    }
   }
 
   async function unlock(): Promise<void> {
@@ -184,9 +188,14 @@
       if (document.hidden) {
         hiddenAt = Date.now();
       } else if (hiddenAt > 0 && Date.now() - hiddenAt > AWAY_MS && setup?.lock) {
-        void backend.lockNow?.().then((locked) => {
-          if (locked && setup) setup = { ...setup, locked: true };
-        });
+        void (async () => {
+          try {
+            const locked = await backend.lockNow?.();
+            if (locked && setup) setup = { ...setup, locked: true };
+          } catch (err) {
+            notify(userMessage(err, 'No se ha podido bloquear la aplicación.'));
+          }
+        })();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -227,13 +236,18 @@
     suggestions = [];
     const item = recipes.find((entry) => entry.doc.id === id);
     if (!item) return;
-    const [nextScaled, nextNutrition] = await Promise.all([
-      backend.scaleRecipe(item.doc, item.doc.servings_base),
-      backend.analyzeNutrition(item.doc),
-    ]);
-    if (loadReq !== recipeLoadSeq || !('id' in view) || view.id !== id) return;
-    if (scaleReq === servingsScaleSeq) scaled = nextScaled;
-    nutrition = nextNutrition;
+    try {
+      const [nextScaled, nextNutrition] = await Promise.all([
+        backend.scaleRecipe(item.doc, item.doc.servings_base),
+        backend.analyzeNutrition(item.doc),
+      ]);
+      if (loadReq !== recipeLoadSeq || !('id' in view) || view.id !== id) return;
+      if (scaleReq === servingsScaleSeq) scaled = nextScaled;
+      nutrition = nextNutrition;
+    } catch (err) {
+      if (loadReq !== recipeLoadSeq || !('id' in view) || view.id !== id) return;
+      notify(userMessage(err, 'No se ha podido cargar la receta.'));
+    }
   }
 
   async function changeServings(servings: number): Promise<void> {
@@ -241,16 +255,28 @@
     if (!item) return;
     const loadReq = recipeLoadSeq;
     const scaleReq = ++servingsScaleSeq;
-    const next = await backend.scaleRecipe(item.doc, servings);
-    if (
-      loadReq !== recipeLoadSeq ||
-      scaleReq !== servingsScaleSeq ||
-      !('id' in view) ||
-      view.id !== item.doc.id
-    ) {
-      return;
+    try {
+      const next = await backend.scaleRecipe(item.doc, servings);
+      if (
+        loadReq !== recipeLoadSeq ||
+        scaleReq !== servingsScaleSeq ||
+        !('id' in view) ||
+        view.id !== item.doc.id
+      ) {
+        return;
+      }
+      scaled = next;
+    } catch (err) {
+      if (
+        loadReq !== recipeLoadSeq ||
+        scaleReq !== servingsScaleSeq ||
+        !('id' in view) ||
+        view.id !== item.doc.id
+      ) {
+        return;
+      }
+      notify(userMessage(err, 'No se han podido ajustar las cantidades.'));
     }
-    scaled = next;
   }
 
   async function attempt(fallback: string, action: () => Promise<void>): Promise<void> {
@@ -262,9 +288,11 @@
   }
 
   async function savedFromForm(item: RecipeCardItem, message: string): Promise<void> {
-    await refresh();
-    finishForm(item.doc.id);
-    notify(message);
+    await attempt('No se ha podido actualizar la lista de recetas.', async () => {
+      await refresh();
+      finishForm(item.doc.id);
+      notify(message);
+    });
   }
 
   function pickGoal(next: SubstitutionGoal): void {
@@ -315,9 +343,10 @@
   }
 
   function received(result: ImportResult): void {
-    void refresh().then(() => {
+    void attempt('No se ha podido actualizar la lista de recetas.', async () => {
+      await refresh();
       if ('id' in view && result.saved.some((item) => 'id' in view && item.doc.id === view.id)) {
-        void loadRecipe(view.id);
+        await loadRecipe(view.id);
       }
     });
   }

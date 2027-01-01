@@ -24,6 +24,7 @@
 
   let loading = $state(true);
   let errorMessage = $state<string | null>(null);
+  let scaleError = $state<string | null>(null);
   let pack = $state.raw<SharedPackCards | null>(null);
   let selected = $state(0);
   let scaled = $state.raw<ScaledRecipe | null>(null);
@@ -47,13 +48,20 @@
     const doc = card?.doc;
     if (!doc) return;
     const request = ++scaleSeq;
-    const next = await backend.scaleRecipe(doc, people);
-    if (request !== scaleSeq || card?.doc.id !== doc.id) return;
-    scaled = next;
+    scaleError = null;
+    try {
+      const next = await backend.scaleRecipe(doc, people);
+      if (request !== scaleSeq || card?.doc.id !== doc.id) return;
+      scaled = next;
+    } catch (err) {
+      if (request !== scaleSeq || card?.doc.id !== doc.id) return;
+      scaleError = userMessage(err, 'No se han podido ajustar las cantidades.');
+    }
   }
 
   function choose(index: number): void {
     scaleSeq += 1;
+    scaleError = null;
     selected = index;
     scaled = null;
     const doc = pack?.recipes[index]?.doc;
@@ -190,6 +198,9 @@
           value={scaled?.target_servings ?? card.doc.servings_base}
           onChange={(next) => void scaleTo(next)}
         />
+        {#if scaleError}
+          <p class="error-text" role="alert">{scaleError}</p>
+        {/if}
         <ul class="lines">
           {#each lines as line, i (i)}<li>{line}</li>{/each}
         </ul>
