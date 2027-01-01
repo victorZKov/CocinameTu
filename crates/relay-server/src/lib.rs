@@ -38,7 +38,7 @@ pub use print::{
     PrintQuoteRequest, PrintQuoteResponse, PRINT_FILE_TTL_SECONDS,
 };
 pub use qr_sync::{
-    ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
+    ApproveQrSessionRequest, ApproveQrSessionResponse, ChannelRevokedBody, CreateQrSessionRequest,
     CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
     QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, SyncLimits, SyncStoreError,
     DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_CHANNEL_IDLE_TTL, DEFAULT_SYNC_MAX_CHANNELS,

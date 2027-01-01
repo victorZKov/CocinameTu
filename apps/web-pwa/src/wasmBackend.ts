@@ -47,6 +47,7 @@ import {
 import seedData from './generated/catalog_seed.json';
 import initWasm, {
   wasm_active_sync_channel_token,
+  wasm_verify_channel_revocation,
   wasm_analyze_nutrition,
   wasm_apply_import,
   wasm_begin_qr_web_session,
@@ -646,6 +647,9 @@ export class WasmPwaBackend implements RecetarioBackend {
       { headers: { 'x-sync-token': syncToken } },
     );
     if (resp.status === 410) {
+      // Los datos locales solo se borran si el servidor prueba que el móvil anuló la vinculación.
+      // Un 410 sin esa prueba se trata como un fallo de sincronización y no borra nada.
+      if (!(await this.revocationIsProven(resp))) return { appliedDeltas: 0, revoked: false };
       await this.logoutAndWipeLocalData();
       return { appliedDeltas: 0, revoked: true };
     }
@@ -711,7 +715,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         body: copy.buffer,
       });
       if (resp.status === 410) {
-        await this.logoutAndWipeLocalData();
+        if (await this.revocationIsProven(resp)) await this.logoutAndWipeLocalData();
         return;
       }
       if (resp.ok) {
@@ -720,6 +724,22 @@ export class WasmPwaBackend implements RecetarioBackend {
       }
     } catch {
       // Operación offline tolerante a fallos de red
+    }
+  }
+
+  /**
+   * `true` solo si una respuesta 410 del canal trae el secreto con el que el móvil anuló la
+   * vinculación. La comparación con el hash recibido al vincular se hace en Wasm.
+   */
+  private async revocationIsProven(resp: Response): Promise<boolean> {
+    try {
+      const body = (await resp.json()) as { revoke_secret_b64?: unknown };
+      return (
+        typeof body.revoke_secret_b64 === 'string' &&
+        wasm_verify_channel_revocation(body.revoke_secret_b64)
+      );
+    } catch {
+      return false;
     }
   }
 

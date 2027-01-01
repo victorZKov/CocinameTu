@@ -5,9 +5,9 @@
 
 use recetario_crypto::{
     approve_qr_session_from_mobile, blake3_256, build_qr_pairing_uri, encode_base64url,
-    parse_qr_pairing_uri, verify_and_seal_for_mailbox, verify_sync_channel_token, CryptoError,
-    HybridSigningKeypair, QrPairingSecret, QrWebEphemeralSession, SyncChannelKey,
-    QR_PAIRING_SECRET_BYTES,
+    parse_qr_pairing_uri, verify_and_seal_for_mailbox, verify_revoke_secret,
+    verify_sync_channel_token, CryptoError, HybridSigningKeypair, QrPairingSecret,
+    QrWebEphemeralSession, SyncChannelKey, QR_PAIRING_SECRET_BYTES,
 };
 
 const SESSION_ID: &str = "qrs-0123456789abcdef0123";
@@ -109,6 +109,40 @@ fn channel_token_is_deterministic_and_differs_from_sync_key() {
         "no es base64url!",
         &approval.sync_token_hash_b64
     ));
+}
+
+/// El navegador obtiene de la aprobación cifrada el mismo hash del secreto de revocación que el
+/// móvil envía al servidor, y con él reconoce el secreto del móvil y ningún otro.
+#[test]
+fn handshake_carries_revoke_token_hash() {
+    let web = QrWebEphemeralSession::generate(SESSION_ID.to_string()).expect("sesión web");
+    let parsed = parse_qr_pairing_uri(&web.qr_uri()).expect("QR válido");
+    let mobile = HybridSigningKeypair::generate().expect("identidad del móvil");
+    let approval = approve_qr_session_from_mobile(
+        &parsed,
+        web.public_key_bytes(),
+        &mobile,
+        "ch-familia",
+        "Móvil de Ana",
+    )
+    .expect("aprobación");
+    let verified = web
+        .complete_handshake(&approval.sealed_handshake)
+        .expect("handshake");
+
+    assert_eq!(
+        verified.revoke_token_hash_b64,
+        approval.revoke_token_hash_b64
+    );
+    assert!(verify_revoke_secret(
+        &approval.revoke_secret_b64,
+        &verified.revoke_token_hash_b64
+    ));
+    assert!(!verify_revoke_secret(
+        &encode_base64url(&[7_u8; 32]),
+        &verified.revoke_token_hash_b64
+    ));
+    assert!(!verify_revoke_secret("", &verified.revoke_token_hash_b64));
 }
 
 #[test]

@@ -15,9 +15,9 @@ use recetario_crypto::{
     XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_relay_server::{
-    build_relay_router, ApiErrorBody, ApproveQrSessionRequest, CreateQrSessionRequest,
-    CreateQrSessionResponse, IpRateLimiter, ListSyncDeltasResponse, QrSyncHub, RelayAppState,
-    SyncLimits,
+    build_relay_router, ApiErrorBody, ApproveQrSessionRequest, ChannelRevokedBody,
+    CreateQrSessionRequest, CreateQrSessionResponse, IpRateLimiter, ListSyncDeltasResponse,
+    QrSyncHub, RelayAppState, SyncLimits,
 };
 use tower::ServiceExt;
 
@@ -696,4 +696,78 @@ async fn approval_requires_a_valid_sync_token_hash() {
         assert_eq!(error_code(&body), expected_code);
     }
     assert_eq!(relay.hub.sync_channel_count(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Prueba de la revocación para el navegador
+// ---------------------------------------------------------------------------
+
+/// Tras una revocación con el secreto correcto, `GET` y `POST` al canal responden 410 con ese
+/// secreto en el cuerpo. Antes de la revocación ninguna respuesta lo contiene.
+#[tokio::test]
+async fn revoked_channel_returns_revoke_secret_in_410_body() {
+    let relay = relay_with(SyncLimits::default(), 10_000);
+    let secret_b64 = encode_base64url(&REVOKE_SECRET);
+    let (status, body) = pair(&relay.app, "canal-prueba", Some(&[b'L'; 64])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+
+    // Antes de revocar: lecturas, escrituras y una revocación fallida no devuelven el secreto.
+    let (status, body) = list_deltas(&relay.app, "canal-prueba").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+    let (status, body) = post_delta(&relay.app, "canal-prueba", 64).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+    let (status, body) = send(
+        &relay.app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/v1/sync/canal-prueba")
+            .header("x-revoke-secret", encode_base64url(&[1_u8; 32]))
+            .body(Body::empty())
+            .expect("petición"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+    assert_eq!(
+        list_deltas(&relay.app, "canal-prueba").await.0,
+        StatusCode::OK,
+        "una revocación con otro secreto no revoca el canal"
+    );
+
+    let (status, body) = send(
+        &relay.app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/v1/sync/canal-prueba")
+            .header("x-revoke-secret", &secret_b64)
+            .body(Body::empty())
+            .expect("petición"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+
+    for (status, body) in [
+        list_deltas(&relay.app, "canal-prueba").await,
+        post_delta(&relay.app, "canal-prueba", 64).await,
+    ] {
+        assert_eq!(status, StatusCode::GONE);
+        let gone: ChannelRevokedBody = serde_json::from_slice(&body).expect("cuerpo 410");
+        assert_eq!(gone.error, "channel_revoked");
+        assert_eq!(gone.revoke_secret_b64.as_deref(), Some(secret_b64.as_str()));
+    }
+
+    // Sin el token del canal no hay 410 ni secreto.
+    let other_token = encode_base64url(&[0x44_u8; 32]);
+    for (status, body) in [
+        list_deltas_with_token(&relay.app, "canal-prueba", Some(&other_token)).await,
+        list_deltas_with_token(&relay.app, "canal-prueba", None).await,
+        post_delta_with_token(&relay.app, "canal-prueba", 64, Some(&other_token)).await,
+    ] {
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&body).contains(&secret_b64));
+    }
 }

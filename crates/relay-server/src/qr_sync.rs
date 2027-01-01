@@ -16,7 +16,7 @@ use recetario_crypto::{
 };
 use recetario_domain::new_uuid_v7;
 pub use recetario_domain::relay_protocol::{
-    ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
+    ApproveQrSessionRequest, ApproveQrSessionResponse, ChannelRevokedBody, CreateQrSessionRequest,
     CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
     RevokeSyncChannelResponse, SyncDeltaWire, SyncFetchQuery, SYNC_TOKEN_HEADER,
 };
@@ -116,6 +116,9 @@ struct SyncChannelEntry {
     sync_token_hash_b64: String,
     /// Instante de la revocación; `None` mientras el canal está activo.
     revoked_at: Option<Instant>,
+    /// Secreto con el que el móvil revocó el canal. Se devuelve en las respuestas `410` para que
+    /// el navegador compruebe la revocación; `None` mientras el canal está activo.
+    revoke_secret_b64: Option<String>,
     next_seq: u64,
     deltas: VecDeque<StoredSyncDelta>,
     /// Suma de los bytes de `deltas`.
@@ -199,6 +202,7 @@ impl SyncChannelStore {
                 revoke_token_hash_b64,
                 sync_token_hash_b64,
                 revoked_at: None,
+                revoke_secret_b64: None,
                 next_seq,
                 deltas,
                 stored_bytes: incoming,
@@ -320,6 +324,7 @@ impl SyncChannelStore {
         if ch.revoked_at.is_none() {
             ch.revoked_at = Some(now);
         }
+        ch.revoke_secret_b64 = Some(secret_b64.to_string());
         ch.deltas.clear();
         self.total_bytes = self.total_bytes.saturating_sub(ch.stored_bytes);
         ch.stored_bytes = 0;
@@ -429,6 +434,16 @@ impl QrSyncHub {
             .fetch(channel_id, token_b64, after_seq, now)
     }
 
+    /// Secreto de revocación de un canal revocado, si `token_b64` es el token del canal.
+    fn revocation_proof(&self, channel_id: &str, token_b64: &str) -> Option<String> {
+        let store = self.channels.lock().ok()?;
+        let ch = store.channels.get(channel_id)?;
+        if !verify_sync_channel_token(token_b64, &ch.sync_token_hash_b64) {
+            return None;
+        }
+        ch.revoke_secret_b64.clone()
+    }
+
     fn revoke_channel(
         &self,
         channel_id: &str,
@@ -513,6 +528,21 @@ fn sync_store_error_response(err: SyncStoreError) -> Response {
             "error interno",
         ),
     }
+}
+
+/// Respuesta `410` de un canal revocado a quien ha presentado su token. Incluye el secreto con el
+/// que el móvil lo revocó, para que el navegador compruebe que la revocación es del móvil antes
+/// de borrar sus datos.
+fn channel_revoked_response(revoke_secret_b64: Option<String>) -> Response {
+    (
+        StatusCode::GONE,
+        Json(ChannelRevokedBody {
+            error: "channel_revoked".to_string(),
+            detail: "este navegador fue desvinculado desde la app móvil".to_string(),
+            revoke_secret_b64,
+        }),
+    )
+        .into_response()
 }
 
 /// Token de canal de la cabecera `X-Sync-Token`, sin espacios alrededor. `None` si falta o está vacía.
@@ -953,6 +983,9 @@ pub async fn handle_post_sync_delta(
         .push_delta(&channel_id, token_b64, body, Instant::now())
     {
         Ok(seq) => seq,
+        Err(SyncStoreError::ChannelRevoked) => {
+            return channel_revoked_response(state.qr_hub.revocation_proof(&channel_id, token_b64))
+        }
         Err(err) => return sync_store_error_response(err),
     };
 
@@ -994,6 +1027,11 @@ pub async fn handle_get_sync_deltas(
             .fetch_deltas(&channel_id, token_b64, after, Instant::now())
         {
             Ok(found) => found,
+            Err(SyncStoreError::ChannelRevoked) => {
+                return channel_revoked_response(
+                    state.qr_hub.revocation_proof(&channel_id, token_b64),
+                )
+            }
             Err(err) => return sync_store_error_response(err),
         };
     let deltas = pending

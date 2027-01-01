@@ -299,6 +299,9 @@ pub fn render_qr_code_svg(payload: &str, border_modules: i32) -> Result<String, 
 struct QrHandshakeInner {
     channel_id: String,
     sync_key_b64: String,
+    /// `base64url(BLAKE3(secreto de revocación))`, el mismo valor que el móvil registra en el
+    /// servidor. Con él el navegador comprueba que una revocación la ha hecho el móvil.
+    revoke_token_hash_b64: String,
     device_label: String,
     mobile_verifying_key: HybridVerifyingKey,
     pairing_signature: HybridSignature,
@@ -334,6 +337,9 @@ pub struct QrWebEphemeralSession {
 pub struct VerifiedWebSyncChannel {
     pub channel_id: String,
     pub sync_key: SyncChannelKey,
+    /// `base64url(BLAKE3(secreto de revocación))`. Llega dentro de la aprobación cifrada, así que
+    /// el servidor no puede cambiarlo. Ver [`verify_revoke_secret`].
+    pub revoke_token_hash_b64: String,
     pub device_label: String,
     pub mobile_verifying_key: HybridVerifyingKey,
 }
@@ -421,6 +427,7 @@ impl QrWebEphemeralSession {
         Ok(VerifiedWebSyncChannel {
             channel_id: inner.channel_id,
             sync_key,
+            revoke_token_hash_b64: inner.revoke_token_hash_b64,
             device_label: inner.device_label,
             mobile_verifying_key: inner.mobile_verifying_key,
         })
@@ -481,6 +488,7 @@ pub fn approve_qr_session_from_mobile(
     let mut inner = QrHandshakeInner {
         channel_id: channel_id.to_string(),
         sync_key_b64: sync_key.to_base64url(),
+        revoke_token_hash_b64: revoke_token_hash_b64.clone(),
         device_label: device_label.to_string(),
         mobile_verifying_key,
         pairing_signature,

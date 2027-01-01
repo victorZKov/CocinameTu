@@ -24,6 +24,19 @@ pub struct ApiErrorBody {
     pub detail: String,
 }
 
+/// Cuerpo de las respuestas `410` de `GET` y `POST /v1/sync/{channel_id}` cuando el canal está
+/// revocado. Solo lo recibe quien ha presentado el token del canal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRevokedBody {
+    pub error: String,
+    pub detail: String,
+    /// Secreto de revocación que presentó el móvil en `DELETE /v1/sync/{channel_id}`. El navegador
+    /// comprueba su hash contra el que recibió al vincularse: es la prueba de que la revocación
+    /// la hizo el móvil. Tras la revocación el secreto ya no protege nada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoke_secret_b64: Option<String>,
+}
+
 /// Parámetros opcionales de `POST /v1/share`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 pub struct ShareUploadQuery {

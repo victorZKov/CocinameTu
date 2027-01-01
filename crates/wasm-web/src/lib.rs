@@ -625,6 +625,9 @@ struct ActiveWasmSyncState {
     channel_id: String,
     sync_key: SyncChannelKey,
     device_label: String,
+    /// Hash del secreto de revocación recibido en la aprobación. `None` en una sesión restaurada
+    /// de una bóveda guardada antes de que la aprobación lo incluyera.
+    revoke_token_hash_b64: Option<String>,
 }
 
 static PENDING_QR_SESSION: Mutex<Option<QrWebEphemeralSession>> = Mutex::new(None);
@@ -653,6 +656,8 @@ struct PersistedDeviceVault {
     sync_key_b64: String,
     device_label: String,
     recipes_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoke_token_hash_b64: Option<String>,
 }
 
 /// Inicia en RAM del navegador una sesión QR efímera `X-Wing` (`1.216` B) y genera el SVG del QR compacto.
@@ -700,6 +705,7 @@ pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, W
             channel_id: verified.channel_id,
             sync_key: verified.sync_key,
             device_label: verified.device_label,
+            revoke_token_hash_b64: Some(verified.revoke_token_hash_b64),
         });
     }
     Ok(serde_json::to_string(&summary)?)
@@ -748,6 +754,22 @@ pub fn active_sync_channel_token_core() -> Result<String, WasmWebError> {
         .to_string())
 }
 
+/// Comprueba que `revoke_secret_b64`, recibido en una respuesta `410` del servidor, es el secreto
+/// con el que el móvil revoca esta vinculación: su `BLAKE3` tiene que coincidir con el hash que
+/// llegó cifrado en la aprobación. El servidor no conoce ese secreto hasta que el móvil revoca,
+/// así que no puede fabricar la prueba.
+///
+/// Devuelve `false` si no hay vinculación activa o si la sesión no guarda el hash.
+pub fn verify_channel_revocation_core(revoke_secret_b64: &str) -> bool {
+    let Ok(guard) = ACTIVE_SYNC_SESSION.lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .and_then(|active| active.revoke_token_hash_b64.as_deref())
+        .is_some_and(|hash| recetario_crypto::verify_revoke_secret(revoke_secret_b64.trim(), hash))
+}
+
 /// Cifra el estado local para persistencia opcional ("Recordar en este equipo") en OPFS / IndexedDB.
 pub fn seal_device_vault_core(
     device_token: &str,
@@ -756,16 +778,18 @@ pub fn seal_device_vault_core(
     let guard = ACTIVE_SYNC_SESSION
         .lock()
         .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
-    let (channel_id, sync_key_b64, device_label) = match guard.as_ref() {
+    let (channel_id, sync_key_b64, device_label, revoke_token_hash_b64) = match guard.as_ref() {
         Some(a) => (
             a.channel_id.clone(),
             a.sync_key.to_base64url(),
             a.device_label.clone(),
+            a.revoke_token_hash_b64.clone(),
         ),
         None => (
             "local-standalone".to_string(),
             encode_base64url(&[0_u8; 32]),
             "Sesión Local".to_string(),
+            None,
         ),
     };
     let vault = PersistedDeviceVault {
@@ -773,6 +797,7 @@ pub fn seal_device_vault_core(
         sync_key_b64,
         device_label,
         recipes_json: recipes_json.to_string(),
+        revoke_token_hash_b64,
     };
     let key = ShareSymmetricKey::from_bytes(blake3_256(
         format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
@@ -798,6 +823,7 @@ pub fn open_device_vault_core(
                     channel_id: vault.channel_id.clone(),
                     sync_key,
                     device_label: vault.device_label.clone(),
+                    revoke_token_hash_b64: vault.revoke_token_hash_b64.clone(),
                 });
             }
         }
@@ -1012,6 +1038,11 @@ pub fn wasm_seal_active_sync_delta(delta_json: &str) -> Result<Vec<u8>, JsValue>
 #[wasm_bindgen]
 pub fn wasm_active_sync_channel_token() -> Result<String, JsValue> {
     active_sync_channel_token_core().map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_verify_channel_revocation(revoke_secret_b64: &str) -> bool {
+    verify_channel_revocation_core(revoke_secret_b64)
 }
 
 #[wasm_bindgen]
