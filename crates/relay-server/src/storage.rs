@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use recetario_crypto::{encode_base64url, BLAKE3_HASH_BYTES};
+use recetario_crypto::BLAKE3_HASH_BYTES;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,6 +18,14 @@ pub const DEFAULT_MAX_STORAGE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 pub const DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES: u64 = 256 * 1024 * 1024;
 /// Antigüedad a partir de la cual un fichero temporal huérfano (escritura interrumpida) se borra en la purga.
 const STALE_TEMP_FILE_SECONDS: i64 = 3_600;
+/// Sobres pendientes de recoger que admite un buzón a la vez.
+pub const DEFAULT_MAILBOX_MAX_ITEMS: u64 = 200;
+/// Bytes de sobres pendientes de recoger que admite un buzón a la vez (100 MiB).
+pub const DEFAULT_MAILBOX_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Sobres por página en el listado de un buzón cuando el cliente no indica `limit`.
+pub const DEFAULT_MAILBOX_PAGE_SIZE: usize = 50;
+/// Máximo de sobres por página en el listado de un buzón.
+pub const MAX_MAILBOX_PAGE_SIZE: usize = 100;
 /// Bytes aleatorios de un identificador opaco (128 bits -> 32 caracteres hexadecimales).
 const OPAQUE_ID_RANDOM_BYTES: usize = 16;
 
@@ -48,6 +56,11 @@ pub enum StorageError {
         used_bytes: u64,
         max_bytes: u64,
     },
+
+    #[error(
+        "el buzón está lleno: admite {max_items} sobres y {max_bytes} bytes pendientes de recoger"
+    )]
+    MailboxFull { max_items: u64, max_bytes: u64 },
 
     #[error("el identificador '{0}' ya existe en el almacén")]
     IdCollision(String),
@@ -103,21 +116,65 @@ pub struct StoredMailboxItem {
     pub expires_at_unix: i64,
 }
 
-/// Respuesta pública serializable para cada ítem opaco de un buzón.
+/// Metadatos de un sobre de buzón. No incluyen su contenido, que se descarga sobre a sobre.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxItemWire {
+pub struct MailboxItemMeta {
     pub item_id: String,
-    pub envelope_b64: String,
+    pub size_bytes: u64,
     pub created_at_unix: i64,
+    pub expires_at_unix: i64,
 }
 
-impl From<&StoredMailboxItem> for MailboxItemWire {
-    fn from(item: &StoredMailboxItem) -> Self {
+/// Una página del listado de un buzón, ordenada por `item_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxItemPage {
+    pub items: Vec<MailboxItemMeta>,
+    /// `item_id` que hay que pasar como `after` para pedir la página siguiente. `None` si no hay más.
+    pub next_after: Option<String>,
+}
+
+/// Tope de sobres y de bytes pendientes de recoger en cada buzón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxLimits {
+    pub max_items: u64,
+    pub max_bytes: u64,
+}
+
+impl Default for MailboxLimits {
+    fn default() -> Self {
         Self {
-            item_id: item.item_id.clone(),
-            envelope_b64: encode_base64url(&item.sealed_envelope),
-            created_at_unix: item.created_at_unix,
+            max_items: DEFAULT_MAILBOX_MAX_ITEMS,
+            max_bytes: DEFAULT_MAILBOX_MAX_BYTES,
         }
+    }
+}
+
+impl MailboxLimits {
+    /// `Err(MailboxFull)` si un sobre de `incoming_bytes` no cabe en un buzón que ya tiene
+    /// `items` sobres y `bytes` bytes.
+    fn check(self, items: u64, bytes: u64, incoming_bytes: u64) -> Result<(), StorageError> {
+        if items >= self.max_items || bytes.saturating_add(incoming_bytes) > self.max_bytes {
+            return Err(StorageError::MailboxFull {
+                max_items: self.max_items,
+                max_bytes: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Corta `rows` (que trae como mucho `limit + 1` elementos) a una página de `limit`.
+fn mailbox_page(mut rows: Vec<MailboxItemMeta>, limit: usize) -> MailboxItemPage {
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_after = if has_more {
+        rows.last().map(|item| item.item_id.clone())
+    } else {
+        None
+    };
+    MailboxItemPage {
+        items: rows,
+        next_after,
     }
 }
 
@@ -254,12 +311,24 @@ pub trait BlindStorage: Send + Sync {
         now_unix: i64,
     ) -> Result<(), StorageError>;
 
-    /// Lista los sobres vigentes del buzón, del más antiguo al más reciente.
+    /// Lista los metadatos de los sobres vigentes del buzón, ordenados por `item_id` (que crece
+    /// con la hora de llegada). Devuelve como mucho `limit` sobres posteriores a `after`.
+    /// No lee el contenido de ningún sobre.
     fn list_mailbox_items(
         &self,
         box_id: &str,
         now_unix: i64,
-    ) -> Result<Vec<StoredMailboxItem>, StorageError>;
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<MailboxItemPage, StorageError>;
+
+    /// Contenido de un sobre vigente. `None` si el buzón o el sobre no existen o ha caducado.
+    fn get_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError>;
 
     /// Confirmación de recepción: borra un sobre si `BLAKE3(owner_secret)` coincide con el hash del buzón.
     fn delete_mailbox_item(
@@ -449,6 +518,7 @@ impl MemoryInner {
 pub struct InMemoryBlindStorage {
     inner: Mutex<MemoryInner>,
     max_total_bytes: u64,
+    mailbox_limits: MailboxLimits,
 }
 
 impl Default for InMemoryBlindStorage {
@@ -466,7 +536,14 @@ impl InMemoryBlindStorage {
         Self {
             inner: Mutex::new(MemoryInner::default()),
             max_total_bytes,
+            mailbox_limits: MailboxLimits::default(),
         }
+    }
+
+    /// Cambia el tope de sobres y de bytes de cada buzón.
+    pub fn with_mailbox_limits(mut self, limits: MailboxLimits) -> Self {
+        self.mailbox_limits = limits;
+        self
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, MemoryInner>, StorageError> {
@@ -606,9 +683,21 @@ impl BlindStorage for InMemoryBlindStorage {
     ) -> Result<(), StorageError> {
         ensure_safe_id(&item.item_id)?;
         let mut guard = self.lock()?;
-        if !guard.mailboxes.contains_key(box_id) {
+        let Some(mailbox) = guard.mailboxes.get(box_id) else {
             return Err(StorageError::MailboxNotFound(box_id.to_string()));
-        }
+        };
+        let live_items = mailbox
+            .items
+            .iter()
+            .filter(|stored| stored.expires_at_unix > now_unix);
+        let (items, bytes) = live_items.fold((0_u64, 0_u64), |(items, bytes), stored| {
+            (
+                items + 1,
+                bytes.saturating_add(len_u64(&stored.sealed_envelope)),
+            )
+        });
+        self.mailbox_limits
+            .check(items, bytes, len_u64(&item.sealed_envelope))?;
         guard.ensure_capacity(
             len_u64(&item.sealed_envelope),
             self.max_total_bytes,
@@ -627,17 +716,44 @@ impl BlindStorage for InMemoryBlindStorage {
         &self,
         box_id: &str,
         now_unix: i64,
-    ) -> Result<Vec<StoredMailboxItem>, StorageError> {
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<MailboxItemPage, StorageError> {
         let guard = self.lock()?;
         let Some(mailbox) = guard.mailboxes.get(box_id) else {
             return Err(StorageError::MailboxNotFound(box_id.to_string()));
         };
-        Ok(mailbox
+        let mut rows: Vec<MailboxItemMeta> = mailbox
             .items
             .iter()
             .filter(|item| item.expires_at_unix > now_unix)
-            .cloned()
-            .collect())
+            .filter(|item| after.is_none_or(|after| item.item_id.as_str() > after))
+            .map(|item| MailboxItemMeta {
+                item_id: item.item_id.clone(),
+                size_bytes: len_u64(&item.sealed_envelope),
+                created_at_unix: item.created_at_unix,
+                expires_at_unix: item.expires_at_unix,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        rows.truncate(limit.saturating_add(1));
+        Ok(mailbox_page(rows, limit))
+    }
+
+    fn get_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let guard = self.lock()?;
+        Ok(guard.mailboxes.get(box_id).and_then(|mailbox| {
+            mailbox
+                .items
+                .iter()
+                .find(|item| item.item_id == item_id && item.expires_at_unix > now_unix)
+                .map(|item| item.sealed_envelope.clone())
+        }))
     }
 
     fn delete_mailbox_item(
@@ -815,6 +931,7 @@ pub struct FilesystemBlindStorage {
     root: PathBuf,
     index: Mutex<Connection>,
     max_total_bytes: u64,
+    mailbox_limits: MailboxLimits,
 }
 
 impl FilesystemBlindStorage {
@@ -841,6 +958,7 @@ impl FilesystemBlindStorage {
             root: base,
             index: Mutex::new(conn),
             max_total_bytes,
+            mailbox_limits: MailboxLimits::default(),
         };
         let legacy = store.scan_legacy_files();
         if legacy.file_count > 0 {
@@ -905,6 +1023,12 @@ impl FilesystemBlindStorage {
 
     fn print_file_path(&self, order_id: &str, kind: PrintFileKind) -> PathBuf {
         self.print_order_dir(order_id).join(kind.file_name())
+    }
+
+    /// Cambia el tope de sobres y de bytes de cada buzón.
+    pub fn with_mailbox_limits(mut self, limits: MailboxLimits) -> Self {
+        self.mailbox_limits = limits;
+        self
     }
 
     fn lock_index(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
@@ -1437,6 +1561,14 @@ impl BlindStorage for FilesystemBlindStorage {
         if !Self::mailbox_exists(&conn, box_id)? {
             return Err(StorageError::MailboxNotFound(box_id.to_string()));
         }
+        let (items, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM mailbox_items
+             WHERE box_id = ?1 AND expires_at > ?2",
+            params![box_id, now_unix],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.mailbox_limits
+            .check(to_u64(items), to_u64(bytes), size_bytes)?;
         self.ensure_capacity(&conn, size_bytes, now_unix)?;
 
         let path = self.mailbox_item_path(box_id, &item.item_id);
@@ -1463,7 +1595,9 @@ impl BlindStorage for FilesystemBlindStorage {
         &self,
         box_id: &str,
         now_unix: i64,
-    ) -> Result<Vec<StoredMailboxItem>, StorageError> {
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<MailboxItemPage, StorageError> {
         if !is_safe_identifier(box_id) {
             return Err(StorageError::MailboxNotFound(box_id.to_string()));
         }
@@ -1472,32 +1606,60 @@ impl BlindStorage for FilesystemBlindStorage {
             return Err(StorageError::MailboxNotFound(box_id.to_string()));
         }
 
-        let rows: Vec<(String, i64, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT item_id, created_at, expires_at FROM mailbox_items
-                 WHERE box_id = ?1 AND expires_at > ?2
-                 ORDER BY created_at ASC, rowid ASC",
-            )?;
-            let mapped = stmt.query_map(params![box_id, now_unix], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            mapped.collect::<Result<_, _>>()?
-        };
+        // Una fila de más indica si queda otra página. El orden por `item_id` usa la clave
+        // primaria `(box_id, item_id)` y no depende de que el sobre de `after` siga existiendo.
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT item_id, size_bytes, created_at, expires_at FROM mailbox_items
+             WHERE box_id = ?1 AND expires_at > ?2 AND item_id > ?3
+             ORDER BY item_id ASC
+             LIMIT ?4",
+        )?;
+        let mapped = stmt.query_map(
+            params![box_id, now_unix, after.unwrap_or(""), fetch],
+            |row| {
+                Ok(MailboxItemMeta {
+                    item_id: row.get(0)?,
+                    size_bytes: to_u64(row.get(1)?),
+                    created_at_unix: row.get(2)?,
+                    expires_at_unix: row.get(3)?,
+                })
+            },
+        )?;
+        let rows: Vec<MailboxItemMeta> = mapped.collect::<Result<_, _>>()?;
+        Ok(mailbox_page(rows, limit))
+    }
 
-        let mut items = Vec::with_capacity(rows.len());
-        for (item_id, created_at_unix, expires_at_unix) in rows {
-            match fs::read(self.mailbox_item_path(box_id, &item_id)) {
-                Ok(sealed_envelope) => items.push(StoredMailboxItem {
-                    item_id,
-                    sealed_envelope,
-                    created_at_unix,
-                    expires_at_unix,
-                }),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
+    fn get_mailbox_item(
+        &self,
+        box_id: &str,
+        item_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if !is_safe_identifier(box_id) || !is_safe_identifier(item_id) {
+            return Ok(None);
         }
-        Ok(items)
+        // El índice se suelta antes de leer el fichero: la lectura de un sobre de hasta 5 MiB
+        // no retiene las demás operaciones del almacén.
+        let is_live = {
+            let conn = self.lock_index()?;
+            conn.query_row(
+                "SELECT 1 FROM mailbox_items
+                 WHERE box_id = ?1 AND item_id = ?2 AND expires_at > ?3",
+                params![box_id, item_id, now_unix],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        };
+        if !is_live {
+            return Ok(None);
+        }
+        match fs::read(self.mailbox_item_path(box_id, item_id)) {
+            Ok(sealed_envelope) => Ok(Some(sealed_envelope)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     fn delete_mailbox_item(

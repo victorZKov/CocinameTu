@@ -376,8 +376,9 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 | `GET /s/{id}` | Sirve la web con etiquetas OpenGraph: título genérico, o el título público si el emisor lo envió | Identificador |
 | `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes) | `box_id` + clave pública `X-Wing` |
 | `GET /v1/mailbox/{box_id}/pubkey` | Entrega la clave pública `X-Wing` (que el cliente valida contra `#blake3_256(pubkey)`) | Clave pública `X-Wing` (`1.216` bytes) |
-| `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar | Sobre cifrado opaco + tamaño |
-| `GET /v1/mailbox/{box_id}/items` | Lista/descarga los sobres cifrados pendientes del buzón para que el dueño los descifre en local | Sobres cifrados opacos |
+| `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar (como mucho 200 sobres y 100 MiB por buzón; después, `507 mailbox_full`) | Sobre cifrado opaco + tamaño |
+| `GET /v1/mailbox/{box_id}/items` | Lista, por páginas, los metadatos de los sobres pendientes del buzón (`limit`, `after`); no devuelve su contenido | Identificador, tamaño y fechas de cada sobre |
+| `GET /v1/mailbox/{box_id}/items/{item_id}` | Descarga un sobre cifrado para que el dueño lo descifre en local | Sobre cifrado opaco |
 | `POST /v1/print/quote` | Consulta coste de impresión + envío a través del trait `PrintProvider` (Lulu/Gelato) según páginas, formato y destino | Metadatos físicos del libro (páginas, tamaño, país) |
 | `POST /v1/print/checkout` | Inicia checkout y entrega el pedido al `PrintProvider` desacoplado. Sin imprenta configurada (`PRINT_CHECKOUT_BASE_URL`) responde `503 print_checkout_unavailable` | Metadatos de fabricación y URLs temporales |
 | `PUT` / `GET /v1/print/files/{order_id}/{interior\|cover}.pdf` | Guarda 72 horas y sirve los PDF de un pedido de imprenta, verificando su SHA-256 | PDF del libro |

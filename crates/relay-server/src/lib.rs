@@ -19,7 +19,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Stat
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use recetario_crypto::{
@@ -46,9 +46,11 @@ pub use qr_sync::{
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
-    InMemoryBlindStorage, LegacyFilesReport, MailboxItemWire, PrintFileKind, PrintOrderRecord,
-    PurgeReport, SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
-    DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
+    InMemoryBlindStorage, LegacyFilesReport, MailboxItemMeta, MailboxItemPage, MailboxLimits,
+    PrintFileKind, PrintOrderRecord, PurgeReport, SecretHash, ShareMeta, StorageError,
+    StoredMailboxItem, StoredShareBlob, DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES,
+    DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS, DEFAULT_MAILBOX_PAGE_SIZE,
+    DEFAULT_MAX_STORAGE_BYTES, MAX_MAILBOX_PAGE_SIZE,
 };
 pub use web_static::{
     validate_static_dir, HstsPolicy, HstsPolicyError, GENERIC_SHARE_OG_DESCRIPTION,
@@ -320,10 +322,24 @@ pub struct PostMailboxItemResponse {
     pub size_bytes: usize,
 }
 
+/// Respuesta de `GET /v1/mailbox/{box_id}/items`: una página de metadatos, sin el contenido de
+/// los sobres. Cada sobre se descarga con `GET /v1/mailbox/{box_id}/items/{item_id}`.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListMailboxItemsResponse {
     pub box_id: String,
-    pub items: Vec<MailboxItemWire>,
+    pub items: Vec<MailboxItemMeta>,
+    /// Valor que hay que enviar como `after` para pedir la página siguiente. Ausente si no hay más.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+}
+
+/// Parámetros de `GET /v1/mailbox/{box_id}/items`.
+#[derive(Debug, Deserialize)]
+struct ListMailboxItemsQuery {
+    /// Sobres por página: [`DEFAULT_MAILBOX_PAGE_SIZE`] si falta, como mucho [`MAX_MAILBOX_PAGE_SIZE`].
+    limit: Option<usize>,
+    /// `item_id` del último sobre de la página anterior.
+    after: Option<String>,
 }
 
 /// Respuesta de `PUT /v1/print/files/{order_id}/{interior|cover}.pdf`.
@@ -372,7 +388,7 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         )
         .route(
             "/v1/mailbox/{box_id}/items/{item_id}",
-            delete(handle_delete_mailbox_item),
+            get(handle_get_mailbox_item).delete(handle_delete_mailbox_item),
         )
         .route("/v1/qr/session", post(qr_sync::handle_create_qr_session))
         .route(
@@ -542,6 +558,11 @@ fn storage_error_response(err: &StorageError) -> Response {
             StatusCode::NOT_FOUND,
             "mailbox_not_found",
             "buzón no encontrado",
+        ),
+        StorageError::MailboxFull { .. } => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "mailbox_full",
+            "este buzón ya tiene el máximo de recetas pendientes de recoger; el organizador debe recogerlas antes de que lleguen más",
         ),
         other => {
             eprintln!("Error del almacén del relay: {other}");
@@ -1042,33 +1063,86 @@ async fn handle_post_mailbox_item(
     }
 }
 
+/// `GET /v1/mailbox/{box_id}/items?limit=&after=` — Página de metadatos de los sobres del buzón.
+/// No devuelve el contenido de los sobres: la respuesta ocupa unos cientos de bytes por sobre.
 async fn handle_list_mailbox_items(
     State(state): State<RelayAppState>,
     AxumPath(box_id): AxumPath<String>,
+    Query(query): Query<ListMailboxItemsQuery>,
 ) -> Response {
     if !is_safe_identifier(&box_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
     }
+    if query
+        .after
+        .as_deref()
+        .is_some_and(|after| !is_safe_identifier(after))
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_cursor",
+            "after debe ser el item_id del último sobre de la página anterior",
+        );
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_MAILBOX_PAGE_SIZE)
+        .clamp(1, MAX_MAILBOX_PAGE_SIZE);
 
     let box_key = mailbox_storage_key(&box_id);
     let now_unix = current_unix_seconds();
+    let after = query.after;
     let listed = run_storage(&state, move |storage| {
-        storage.list_mailbox_items(&box_key, now_unix)
+        storage.list_mailbox_items(&box_key, now_unix, after.as_deref(), limit)
     })
     .await;
 
     match listed {
-        Ok(items) => {
-            let wire: Vec<MailboxItemWire> = items.iter().map(MailboxItemWire::from).collect();
-            (
-                StatusCode::OK,
-                Json(ListMailboxItemsResponse {
-                    box_id,
-                    items: wire,
-                }),
-            )
-                .into_response()
-        }
+        Ok(page) => (
+            StatusCode::OK,
+            Json(ListMailboxItemsResponse {
+                box_id,
+                items: page.items,
+                next_after: page.next_after,
+            }),
+        )
+            .into_response(),
+        Err(err) => storage_error_response(&err),
+    }
+}
+
+/// `GET /v1/mailbox/{box_id}/items/{item_id}` — Descarga un sobre cifrado del buzón.
+async fn handle_get_mailbox_item(
+    State(state): State<RelayAppState>,
+    AxumPath((box_id, item_id)): AxumPath<(String, String)>,
+) -> Response {
+    if !is_safe_identifier(&box_id) || !is_safe_identifier(&item_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "box_id o item_id inválido",
+        );
+    }
+
+    let box_key = mailbox_storage_key(&box_id);
+    let now_unix = current_unix_seconds();
+    let fetched = run_storage(&state, move |storage| {
+        storage.get_mailbox_item(&box_key, &item_id, now_unix)
+    })
+    .await;
+
+    match fetched {
+        Ok(Some(sealed_envelope)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            sealed_envelope,
+        )
+            .into_response(),
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            "mailbox_item_not_found",
+            "buzón o sobre no encontrado",
+        ),
         Err(err) => storage_error_response(&err),
     }
 }

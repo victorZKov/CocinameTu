@@ -255,7 +255,26 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
     .expect("json");
     assert_eq!(listed.items.len(), 1);
 
-    let raw_env = decode_base64url(&listed.items[0].envelope_b64).expect("decode env");
+    // El listado trae solo metadatos; el sobre se descarga por su identificador.
+    let item_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/mailbox/{box_id}/items/{}",
+                    listed.items[0].item_id
+                ))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("get item");
+    assert_eq!(item_resp.status(), StatusCode::OK);
+    let raw_env = to_bytes(item_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes")
+        .to_vec();
     let decrypted_bytes = owner_kp
         .open_item(box_id, &raw_env)
         .expect("xwing decapsulate");

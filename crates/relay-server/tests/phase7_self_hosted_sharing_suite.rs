@@ -910,10 +910,19 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
         listed.iter().map(|i| i.item_id.clone()).collect::<Vec<_>>(),
         item_ids
     );
-    assert_eq!(
-        listed[0].envelope_b64,
-        encode_base64url(&opaque_blob(envelope_len, 31))
-    );
+    assert_eq!(listed[0].size_bytes, envelope_len as u64);
+    // El listado trae solo metadatos; el sobre se descarga por su identificador.
+    let (status, _, body) = send(
+        &relay.app,
+        request(
+            "GET",
+            &format!("/v1/mailbox/{box_id}/items/{}", item_ids[0]),
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), opaque_blob(envelope_len, 31).as_slice());
 
     let first_item_uri = format!("/v1/mailbox/{box_id}/items/{}", item_ids[0]);
     let first_item_path = box_dir.join("items").join(format!("{}.bin", item_ids[0]));
