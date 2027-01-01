@@ -927,7 +927,24 @@ fn extract_quantity_and_unit(
     let (qty, consumed) = parse_leading_quantity(&tokens);
     let rest_tokens = &tokens[consumed..];
 
-    let (unit, unit_consumed) = parse_leading_unit(rest_tokens);
+    let (unit, unit_consumed) = {
+        let direct = parse_leading_unit(rest_tokens);
+        if direct.0.is_some() {
+            direct
+        } else if qty.is_some()
+            && rest_tokens.len() >= 2
+            && normalize_search_text(rest_tokens[0]) == "de"
+        {
+            let after_de = parse_leading_unit(&rest_tokens[1..]);
+            if after_de.0.is_some() {
+                (after_de.0, after_de.1 + 1)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        }
+    };
     let mut final_qty = qty;
     // Si encontró unidad sin número delante ("pizca de sal", "chorrito de AOVE", "vaso de agua")
     if final_qty.is_none() && unit.is_some() {
@@ -1000,6 +1017,18 @@ fn parse_leading_quantity(tokens: &[&str]) -> (Option<f64>, usize) {
         }
         if (first_norm == "una" || first_norm == "1") && second_norm == "docena" {
             return (Some(12.0), 2);
+        }
+        if first_norm == "un" && second_norm == "cuarto" {
+            return (Some(0.25), 2);
+        }
+        if first_norm == "tres" && second_norm == "cuartos" {
+            return (Some(0.75), 2);
+        }
+        if first_norm == "un" && second_norm == "tercio" {
+            return (Some(1.0 / 3.0), 2);
+        }
+        if first_norm == "dos" && second_norm == "tercios" {
+            return (Some(2.0 / 3.0), 2);
         }
         // Número mixto sin "y": "1 1/2 vasos"
         if let (Some(whole), Some(frac)) = (
@@ -1892,5 +1921,57 @@ mod tests {
         let sal_pimienta =
             parse_ingredient_line("Sal y pimienta", &catalog).expect("sal y pimienta");
         assert_eq!(sal_pimienta.len(), 2);
+    }
+
+    #[test]
+    fn fraction_de_unit_keeps_unit() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ingrediente = |linea: &str| -> (Option<f64>, Option<String>, Option<f64>) {
+            let item = parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0);
+            (
+                item.quantity_value,
+                item.quantity_unit,
+                item.normalized_grams,
+            )
+        };
+
+        let (cantidad, unidad, gramos) = ingrediente("3/4 de taza de azúcar");
+        assert_eq!(cantidad, Some(0.75));
+        assert_eq!(unidad.as_deref(), Some("taza"));
+        assert!(gramos.is_some(), "unidad {unidad:?}, gramos {gramos:?}");
+
+        let (cantidad, unidad, _) = ingrediente("1/4 de litro de leche");
+        assert_eq!(cantidad, Some(0.25));
+        assert_eq!(unidad.as_deref(), Some("l"));
+
+        assert_eq!(
+            ingrediente("un cuarto de kilo de harina"),
+            (Some(0.25), Some("kg".to_string()), Some(250.0))
+        );
+
+        let (cantidad, unidad, gramos) = ingrediente("tres cuartos de taza de azúcar");
+        assert_eq!(cantidad, Some(0.75));
+        assert_eq!(unidad.as_deref(), Some("taza"));
+        assert!(gramos.is_some());
+
+        let (cantidad, unidad, _) = ingrediente("un tercio de taza de azúcar");
+        assert!(
+            cantidad.is_some_and(|v| (v - (1.0 / 3.0)).abs() < 1e-6),
+            "cantidad={cantidad:?}"
+        );
+        assert_eq!(unidad.as_deref(), Some("taza"));
+
+        // Regresiones preservadas
+        let (cantidad, unidad, gramos) = ingrediente("1/2 l de leche");
+        assert_eq!(cantidad, Some(0.5));
+        assert_eq!(unidad.as_deref(), Some("l"));
+        assert!(gramos.is_some());
+
+        assert_eq!(
+            ingrediente("medio kilo de harina"),
+            (Some(0.5), Some("kg".to_string()), Some(500.0))
+        );
     }
 }
