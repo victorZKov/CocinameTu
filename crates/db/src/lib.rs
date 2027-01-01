@@ -1334,27 +1334,25 @@ fn decode_substitution_row(row: &rusqlite::Row<'_>) -> Result<CulinarySubstituti
 }
 
 /// Construye una expresión `MATCH` de FTS5 segura (sin posibilidad de error de sintaxis por signos)
-/// eliminando preposiciones vacías y habilitando prefijos por palabra (`token*`).
+/// normalizando NFD/NFC, eliminando preposiciones vacías y habilitando prefijos por palabra (`token*`).
 pub fn build_fts5_match_expression(raw_query: &str) -> Option<String> {
-    let raw_tokens: Vec<String> = raw_query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let normalized = normalize_search_text(raw_query);
+    let raw_tokens: Vec<&str> = normalized.split_whitespace().collect();
 
     if raw_tokens.is_empty() {
         return None;
     }
 
-    let meaningful: Vec<&String> = raw_tokens
+    let meaningful: Vec<&str> = raw_tokens
         .iter()
-        .filter(|tok| !FTS_STOPWORDS_ES.contains(&tok.as_str()))
+        .copied()
+        .filter(|tok| !FTS_STOPWORDS_ES.contains(tok))
         .collect();
 
     let selected: Vec<&str> = if meaningful.is_empty() {
-        raw_tokens.iter().map(String::as_str).collect()
+        raw_tokens
     } else {
-        meaningful.into_iter().map(String::as_str).collect()
+        meaningful
     };
 
     let expr = selected
@@ -1369,15 +1367,15 @@ pub fn build_fts5_match_expression(raw_query: &str) -> Option<String> {
 /// Construye una expresión `MATCH` de FTS5 con operador `OR` para alimentar la rama léxica BM25 de RRF
 /// en consultas largas en lenguaje natural (ej. *"cena ligera con pescado o verdura"*).
 pub fn build_fts5_or_match_expression(raw_query: &str) -> Option<String> {
-    let raw_tokens: Vec<String> = raw_query
-        .split(|c: char| !c.is_alphanumeric())
+    let normalized = normalize_search_text(raw_query);
+    let raw_tokens: Vec<&str> = normalized
+        .split_whitespace()
         .filter(|tok| tok.len() >= 3)
-        .map(str::to_lowercase)
         .collect();
 
-    let meaningful: Vec<&String> = raw_tokens
-        .iter()
-        .filter(|tok| !FTS_STOPWORDS_ES.contains(&tok.as_str()))
+    let meaningful: Vec<&str> = raw_tokens
+        .into_iter()
+        .filter(|tok| !FTS_STOPWORDS_ES.contains(tok))
         .collect();
 
     if meaningful.is_empty() {

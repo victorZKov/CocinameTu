@@ -807,10 +807,14 @@ pub fn round_culinary(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-/// Elimina tildes/diacríticos comunes del español y lenguas europeas manteniendo la base ASCII.
+/// Elimina tildes/diacríticos comunes del español y lenguas europeas manteniendo la base ASCII,
+/// descartando marcas combinantes del bloque Unicode U+0300..=U+036F para tratar NFD igual que NFC.
 pub fn strip_diacritics(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         match ch {
             'á' | 'à' | 'ä' | 'â' | 'ã' => out.push('a'),
             'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => out.push('A'),
@@ -1455,5 +1459,33 @@ mod tests {
             }
             other => panic!("se esperaba UpdateExisting, recibido {other:?}"),
         }
+    }
+
+    #[test]
+    fn nfd_text_normalizes_like_nfc() {
+        // "albóndigas con pimentón" con las tildes como caracteres combinantes (U+0301).
+        assert_eq!(
+            normalize_search_text("albo\u{301}ndigas con pimento\u{301}n"),
+            "albondigas con pimenton"
+        );
+        assert_eq!(
+            normalize_search_text("albo\u{301}ndigas con pimento\u{301}n"),
+            normalize_search_text("albóndigas con pimentón")
+        );
+        // La eñe descompuesta ("n" + U+0303) y la diéresis ("u" + U+0308) coinciden con NFC.
+        assert_eq!(
+            normalize_search_text("can\u{303}a y pingu\u{308}ino"),
+            normalize_search_text("caña y pingüino")
+        );
+        assert_eq!(normalize_search_text("N\u{303}OQUIS"), "noquis");
+    }
+
+    #[test]
+    fn nfd_title_slugifies_like_nfc() {
+        assert_eq!(slugify("Pure\u{301} de calabaza"), "pure-de-calabaza");
+        assert_eq!(
+            slugify("Pure\u{301} de calabaza"),
+            slugify("Puré de calabaza")
+        );
     }
 }
