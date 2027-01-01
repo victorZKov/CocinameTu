@@ -552,3 +552,17 @@ async fn phase6_static_spa_routes_and_strict_security_headers() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn relay_exits_with_error_when_static_dir_is_missing_or_empty() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_recetario-relay-server"))
+        .env("RELAY_STATIC_DIR", "/ruta/que/no/existe")
+        .output()
+        .expect("ejecutar binario del relay");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RELAY_STATIC_DIR no es una carpeta con index.html: /ruta/que/no/existe"),
+        "mensaje de stderr inesperado:\n{stderr}"
+    );
+}
