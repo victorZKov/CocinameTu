@@ -23,3 +23,6 @@ wasm-bindgen.workspace = true
 getrandom = { workspace = true, features = ["wasm_js"] }
 getrandom_02 = { workspace = true, features = ["js"] }
 getrandom_04 = { workspace = true, features = ["wasm_js"] }
+
+[dev-dependencies]
+seed-builder.workspace = true

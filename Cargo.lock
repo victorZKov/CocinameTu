@@ -4479,7 +4479,6 @@ version = "0.1.0"
 dependencies = [
  "recetario-domain",
  "recetario-local-embed",
- "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7248,6 +7247,7 @@ dependencies = [
  "recetario-domain",
  "recetario-heuristic-nlp",
  "recetario-nutrition",
+ "seed-builder",
  "serde",
  "serde_json",
  "thiserror 2.0.28",

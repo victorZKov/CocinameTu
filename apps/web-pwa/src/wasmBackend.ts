@@ -537,7 +537,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.ensureSeeded();
     const t0 = performance.now();
     const docsJson = JSON.stringify(this.recipes.map((r) => r.doc));
-    const res = JSON.parse(wasm_search_recipes_json(docsJson, query)) as {
+    const res = JSON.parse(wasm_search_recipes_json(docsJson, query, CATALOG_JSON)) as {
       matched_ids: string[];
       max_minutes: number | null;
       category: DishCategory | null;
