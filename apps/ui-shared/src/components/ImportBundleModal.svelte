@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import { readFileAsBase64 } from '../browserFiles.js';
   import { userMessage } from '../userMessage.js';
   import CategoryIllustration from './CategoryIllustration.svelte';
@@ -49,8 +49,14 @@
   let videoEl: HTMLVideoElement | undefined = $state();
   let pressedOutside = false;
   let wasOpen = false;
+  let mounted = true;
   let cameraStream: MediaStream | null = null;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    mounted = false;
+    stopScanning();
+  });
 
   let step = $state<Step>('source');
   let busy = $state(false);
@@ -203,19 +209,30 @@
 
   async function startScanning(): Promise<void> {
     const Detector = qrDetectorConstructor();
-    if (!Detector) return;
+    if (!Detector || !open || !mounted) return;
     errorText = null;
+    let stream: MediaStream;
     try {
-      cameraStream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment' },
       });
     } catch {
-      errorText = 'No se pudo usar la cámara. Revisa que CocinameTu tenga permiso para usarla.';
+      if (mounted && open) {
+        errorText = 'No se pudo usar la cámara. Revisa que CocinameTu tenga permiso para usarla.';
+      }
       return;
     }
+    if (!mounted || !open) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      return;
+    }
+    stopScanning();
+    cameraStream = stream;
     scanning = true;
     await tick();
-    if (!videoEl) {
+    if (!mounted || !open || !videoEl) {
       stopScanning();
       return;
     }
@@ -224,14 +241,21 @@
       await videoEl.play();
     } catch {
       stopScanning();
-      errorText = 'No se pudo mostrar la imagen de la cámara.';
+      if (mounted && open) {
+        errorText = 'No se pudo mostrar la imagen de la cámara.';
+      }
+      return;
+    }
+    if (!mounted || !open || !scanning || !videoEl) {
+      stopScanning();
       return;
     }
     const detector = new Detector({ formats: ['qr_code'] });
     const readFrame = async (): Promise<void> => {
-      if (!scanning || !videoEl) return;
+      if (!scanning || !videoEl || !mounted || !open) return;
       try {
         const codes = await detector.detect(videoEl);
+        if (!scanning || !mounted || !open) return;
         const text = codes[0]?.rawValue;
         if (text) {
           stopScanning();
@@ -242,6 +266,7 @@
       } catch {
         // Fotograma sin código legible: se prueba con el siguiente.
       }
+      if (!scanning || !mounted || !open) return;
       scanTimer = setTimeout(() => void readFrame(), 250);
     };
     void readFrame();
@@ -252,6 +277,9 @@
     if (scanTimer !== null) {
       clearTimeout(scanTimer);
       scanTimer = null;
+    }
+    if (videoEl) {
+      videoEl.srcObject = null;
     }
     if (cameraStream) {
       for (const track of cameraStream.getTracks()) {
