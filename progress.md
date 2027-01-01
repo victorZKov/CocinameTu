@@ -70,7 +70,6 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] Resolución inteligente de duplicados/variantes en `crates/db` + componentes UI `ShareSheetBento.svelte` e `ImportBundleModal.svelte`
 
 Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
-- Buzón colaborativo: las apps crean buzones y envían recetas, pero ninguna descarga, descifra ni confirma los sobres recibidos, y la clave privada del buzón no se guarda al cerrar la app.
 - Lectura del código QR con cámara: solo donde el motor web ofrece `BarcodeDetector` (Android y navegadores Chromium). En iOS y macOS falta un lector nativo.
 - Imprenta con checkout alojado: el servidor tiene el adaptador y los endpoints de PDF, pero la app sigue usando el estimador local y el contrato con un proveedor real está sin verificar.
 - Los archivos `.cocina` no se abren con doble clic: hay que usar «Importar recetas».
@@ -87,7 +86,8 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - [x] Aviso legal (`/aviso-legal`) y privacidad (`/privacidad` y «Ajustes»), con el plazo de los envíos comprobado por un test
 - [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
 
-Ocultado porque no funcionaba: enviar recetas al libro de otra persona, precio de imprenta y copia en un NAS.
+Ocultado porque no funcionaba: precio de imprenta y copia en un NAS.
+Buzón familiar colaborativo (`APP-26`): la app nativa persiste en SQLite la semilla privada `X-Wing` de 32 bytes y el `owner_token` de confirmación, protege los buzones ya creados frente a registros repetidos o fallos de red, recoge y descifra los envíos paginados sin bloquear ante sobres ilegibles, y confirma el borrado en el servidor tras guardar o descartar cada receta.
 Sincronización bidireccional con navegadores vinculados (`/v1/sync/{channel_id}`): el móvil publica deltas diferenciales (altas, ediciones, importaciones y borrados con cola persistente en SQLite ante caídas de red) y descarga los cambios hechos en la web sin sobrescribir conflictos en silencio.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)

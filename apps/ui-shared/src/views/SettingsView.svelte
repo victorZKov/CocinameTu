@@ -3,6 +3,7 @@
   import { deliverFile, readFileAsBase64 } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import FamilyMailboxPanel from '../components/FamilyMailboxPanel.svelte';
   import Icon from '../components/Icon.svelte';
   import PrivacyText from '../components/PrivacyText.svelte';
   import { photoToLuma } from '../photo.js';
@@ -33,6 +34,7 @@
     onNotify: (message: string) => void;
     onRestored?: () => Promise<void> | void;
     onSyncConflicts?: (previews: ImportPreview[]) => void;
+    mailboxRefreshTick?: number;
     /** Ajustes propios de la web. */
     extra?: Snippet;
   }
@@ -48,6 +50,7 @@
     onNotify,
     onRestored,
     onSyncConflicts,
+    mailboxRefreshTick = 0,
     extra,
   }: Props = $props();
 
@@ -67,6 +70,7 @@
   let syncStatus = $state('');
   let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
   let canRestore = $derived(Boolean(backend.restoreBackup));
+  let canManageMailboxes = $derived(Boolean(backend.listMailboxes && backend.pickupMailbox));
 
   $effect(() => {
     void panel;
@@ -424,6 +428,18 @@
         {/each}
       </ul>
     {/if}
+  {:else if panel === 'mailbox' && canManageMailboxes}
+    <BackHeader {onBack} />
+    <h1>Recibir recetas de la familia</h1>
+    <p class="lead">
+      Crea un punto de entrega privado para tu libro y recoge aquí las recetas que te envíen.
+    </p>
+    <FamilyMailboxPanel
+      {backend}
+      refreshTick={mailboxRefreshTick}
+      {onNotify}
+      onPickupPreview={onSyncConflicts}
+    />
   {:else if panel === 'privacy'}
     <BackHeader {onBack} />
     <h1>Privacidad</h1>
@@ -485,6 +501,18 @@
             <span class="row-text">
               <strong>Ver las recetas en el ordenador</strong>
               <small>Con una foto a la pantalla</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
+        </li>
+      {/if}
+      {#if canManageMailboxes}
+        <li>
+          <button type="button" class="row" onclick={() => onGo('mailbox')}>
+            <span class="row-icon"><Icon name="inbox" /></span>
+            <span class="row-text">
+              <strong>Recibir recetas de la familia</strong>
+              <small>Recoge los envíos de tu libro familiar</small>
             </span>
             <span class="row-arrow"><Icon name="arrow" size={22} /></span>
           </button>

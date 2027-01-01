@@ -29,8 +29,8 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 pub use sharing::{
-    ConflictMatch, ImportConflict, ImportOutcome, ImportResolution, LinkedBrowserRow,
-    PendingSyncOp, PendingSyncOutboxRow, RecipeHistoryEntry, ShareLinkRecord,
+    CollaborativeMailboxRow, ConflictMatch, ImportConflict, ImportOutcome, ImportResolution,
+    LinkedBrowserRow, PendingSyncOp, PendingSyncOutboxRow, RecipeHistoryEntry, ShareLinkRecord,
 };
 use thiserror::Error;
 
@@ -250,6 +250,7 @@ impl Database {
         ensure_app_settings_table(&mut self.conn)?;
         ensure_linked_browsers_table(&mut self.conn)?;
         ensure_pending_sync_outbox_table(&mut self.conn)?;
+        ensure_collaborative_mailboxes_table(&mut self.conn)?;
 
         Ok(())
     }
@@ -1467,6 +1468,20 @@ fn ensure_pending_sync_outbox_table(conn: &mut Connection) -> Result<(), DbError
             updated_at INTEGER NOT NULL,
             revision INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (channel_id, recipe_id)
+        );",
+    )?;
+    Ok(())
+}
+
+fn ensure_collaborative_mailboxes_table(conn: &mut Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS collaborative_mailboxes (
+            box_id TEXT PRIMARY KEY,
+            relay_base_url TEXT NOT NULL,
+            secret_seed_b64 TEXT NOT NULL,
+            owner_token_b64 TEXT NOT NULL,
+            invite_url TEXT NOT NULL,
+            created_at INTEGER NOT NULL
         );",
     )?;
     Ok(())

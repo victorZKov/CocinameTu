@@ -149,7 +149,7 @@ pub enum CryptoError {
     Serialization(String),
 }
 
-fn fill_random_bytes(buf: &mut [u8]) -> Result<(), CryptoError> {
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), CryptoError> {
     getrandom::fill(buf).map_err(|e| CryptoError::Entropy(e.to_string()))
 }
 

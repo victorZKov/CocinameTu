@@ -109,6 +109,18 @@ pub struct PendingSyncOutboxRow {
     pub revision: i64,
 }
 
+/// Buzón familiar colaborativo (`X-Wing`) persistido en SQLite con su semilla privada de 32 bytes
+/// y el secreto de organizador para confirmar recepción en el servidor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollaborativeMailboxRow {
+    pub box_id: String,
+    pub relay_base_url: String,
+    pub secret_seed_b64: String,
+    pub owner_token_b64: String,
+    pub invite_url: String,
+    pub created_at: i64,
+}
+
 impl Database {
     /// Compara una receta entrante con el recetario local (`SHARING_SPEC.md` §5.3).
     ///
@@ -779,6 +791,82 @@ impl Database {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Registra o actualiza un buzón familiar colaborativo en SQLite.
+    pub fn upsert_collaborative_mailbox(
+        &mut self,
+        row: &CollaborativeMailboxRow,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO collaborative_mailboxes (
+                box_id, relay_base_url, secret_seed_b64, owner_token_b64, invite_url, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(box_id) DO UPDATE SET
+                relay_base_url = excluded.relay_base_url,
+                secret_seed_b64 = excluded.secret_seed_b64,
+                owner_token_b64 = excluded.owner_token_b64,
+                invite_url = excluded.invite_url,
+                created_at = excluded.created_at",
+            params![
+                row.box_id,
+                row.relay_base_url,
+                row.secret_seed_b64,
+                row.owner_token_b64,
+                row.invite_url,
+                row.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Obtiene un buzón colaborativo por `box_id` (sin distinguir mayúsculas/minúsculas).
+    pub fn get_collaborative_mailbox(
+        &self,
+        box_id: &str,
+    ) -> Result<Option<CollaborativeMailboxRow>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT box_id, relay_base_url, secret_seed_b64, owner_token_b64, invite_url, created_at
+                 FROM collaborative_mailboxes
+                 WHERE LOWER(box_id) = LOWER(?1)
+                 LIMIT 1",
+                params![box_id],
+                |row| {
+                    Ok(CollaborativeMailboxRow {
+                        box_id: row.get(0)?,
+                        relay_base_url: row.get(1)?,
+                        secret_seed_b64: row.get(2)?,
+                        owner_token_b64: row.get(3)?,
+                        invite_url: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Lista todos los buzones familiares propios del más reciente al más antiguo.
+    pub fn list_collaborative_mailboxes(&self) -> Result<Vec<CollaborativeMailboxRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT box_id, relay_base_url, secret_seed_b64, owner_token_b64, invite_url, created_at
+             FROM collaborative_mailboxes
+             ORDER BY created_at DESC, box_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CollaborativeMailboxRow {
+                    box_id: row.get(0)?,
+                    relay_base_url: row.get(1)?,
+                    secret_seed_b64: row.get(2)?,
+                    owner_token_b64: row.get(3)?,
+                    invite_url: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Recetas activas que pueden ser la misma que `incoming`: mismo `id`, mismo `slug`, o variante
@@ -1568,5 +1656,38 @@ mod tests {
             .expect("empty")
             .is_empty());
         assert_eq!(db.list_pending_sync_outbox("ch-2").expect("ch-2").len(), 2);
+    }
+
+    #[test]
+    fn collaborative_mailboxes_survive_reopen_and_lookup_is_case_insensitive() {
+        let dir = std::env::temp_dir().join(format!("mailboxes-db-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+
+        {
+            let mut db = Database::open(&path).expect("open");
+            db.upsert_collaborative_mailbox(&CollaborativeMailboxRow {
+                box_id: "Libro-Abuela".to_string(),
+                relay_base_url: "https://cocinametu.es".to_string(),
+                secret_seed_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                owner_token_b64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+                invite_url: "https://cocinametu.es/m/Libro-Abuela#hash".to_string(),
+                created_at: 1_735_700_000,
+            })
+            .expect("upsert");
+        }
+
+        let reopened = Database::open(&path).expect("reopen");
+        let found = reopened
+            .get_collaborative_mailbox("libro-abuela")
+            .expect("get")
+            .expect("exists");
+        assert_eq!(found.box_id, "Libro-Abuela");
+        assert_eq!(
+            reopened.list_collaborative_mailboxes().expect("list").len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

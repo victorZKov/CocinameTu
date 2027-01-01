@@ -20,12 +20,14 @@ use recetario_book_engine::{
     BookTemplateStyle, CuratableRecipe, TrimSize,
 };
 use recetario_crypto::{
-    approve_qr_session_from_mobile, encode_base64url, parse_qr_pairing_uri, seal_sync_delta,
-    verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, HybridSigningKeypair,
-    MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
+    approve_qr_session_from_mobile, blake3_256, decode_base64url, encode_base64url,
+    fill_random_bytes, parse_qr_pairing_uri, seal_sync_delta, verify_and_seal_for_mailbox,
+    Argon2BackupParams, CryptoError, HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle,
+    SyncChannelKey, SyncDeltaPayloadV1, XWING_SECRET_SEED_BYTES,
 };
 use recetario_db::{
-    Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput, StoredRecipe,
+    CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput,
+    StoredRecipe,
 };
 use recetario_domain::{
     new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
@@ -58,10 +60,11 @@ use tauri_plugin_local_ocr::{LocalOcr, LocalOcrError, OcrImageRequest, OcrRecogn
 use thiserror::Error;
 
 pub use sharing::{
-    CocinaFileExportDto, ImportChoiceDto, ImportDecisionDto, ImportPreviewDto,
-    ImportPreviewOutcomeDto, ImportPreviewRecipeDto, ImportResultDto, ImportSourceDto,
-    OfflineQrDto, ShareLinkDto, ShareRequestDto, SyncPullResultDto, SyncPushResultDto,
-    DEFAULT_RELAY_BASE_URL, MAX_SHARE_BLOB_BYTES, MAX_SYNC_PULL_BYTES,
+    CocinaFileExportDto, CollaborativeMailboxDto, ImportChoiceDto, ImportDecisionDto,
+    ImportPreviewDto, ImportPreviewOutcomeDto, ImportPreviewRecipeDto, ImportResultDto,
+    ImportSourceDto, MailboxPickupPreviewDto, MailboxUnreadableItemDto, OfflineQrDto, ShareLinkDto,
+    ShareRequestDto, SyncPullResultDto, SyncPushResultDto, DEFAULT_RELAY_BASE_URL,
+    MAX_MAILBOX_ITEM_BYTES, MAX_MAILBOX_LIST_BYTES, MAX_SHARE_BLOB_BYTES, MAX_SYNC_PULL_BYTES,
 };
 
 const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
@@ -392,6 +395,87 @@ impl CoreCell {
     }
 }
 
+pub(crate) struct CollaborativeMailboxRecord {
+    pub(crate) box_id: String,
+    pub(crate) relay_base_url: String,
+    pub(crate) keypair: MailboxKeypair,
+    pub(crate) owner_token_b64: zeroize::Zeroizing<String>,
+    pub(crate) invite_url: String,
+    pub(crate) created_at: i64,
+}
+
+pub(crate) fn collaborative_mailbox_row_from_record(
+    rec: &CollaborativeMailboxRecord,
+) -> CollaborativeMailboxRow {
+    let seed = rec.keypair.export_secret_seed();
+    CollaborativeMailboxRow {
+        box_id: rec.box_id.clone(),
+        relay_base_url: rec.relay_base_url.clone(),
+        secret_seed_b64: encode_base64url(seed.as_ref()),
+        owner_token_b64: rec.owner_token_b64.to_string(),
+        invite_url: rec.invite_url.clone(),
+        created_at: rec.created_at,
+    }
+}
+
+pub(crate) fn generate_owner_token_b64() -> Result<zeroize::Zeroizing<String>, TauriBoundaryError> {
+    use zeroize::Zeroize;
+    let mut raw = [0_u8; 32];
+    fill_random_bytes(&mut raw).map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+    let encoded = zeroize::Zeroizing::new(encode_base64url(&raw));
+    raw.zeroize();
+    Ok(encoded)
+}
+
+pub(crate) fn owner_token_hash_from_b64(token_b64: &str) -> Result<String, TauriBoundaryError> {
+    use zeroize::Zeroize;
+    let mut raw = decode_base64url(token_b64)
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+    let hash = encode_base64url(&blake3_256(&raw));
+    raw.zeroize();
+    Ok(hash)
+}
+
+fn mailboxes_from_db(
+    db: &Database,
+) -> Result<(HashMap<String, CollaborativeMailboxRecord>, Option<String>), TauriBoundaryError> {
+    use zeroize::Zeroize;
+    let rows = db
+        .list_collaborative_mailboxes()
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+    let last_invite = rows.first().map(|r| r.invite_url.clone());
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let mut raw_seed = decode_base64url(&row.secret_seed_b64)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        if raw_seed.len() != XWING_SECRET_SEED_BYTES {
+            let actual = raw_seed.len();
+            raw_seed.zeroize();
+            return Err(TauriBoundaryError::CryptoOrBackup(format!(
+                "semilla de buzón inválida: esperados {XWING_SECRET_SEED_BYTES} bytes, recibidos {actual}"
+            )));
+        }
+        let mut seed_arr = [0_u8; XWING_SECRET_SEED_BYTES];
+        seed_arr.copy_from_slice(&raw_seed);
+        raw_seed.zeroize();
+        let keypair = MailboxKeypair::from_secret_seed(seed_arr);
+        seed_arr.zeroize();
+        let key = row.box_id.to_ascii_lowercase();
+        map.insert(
+            key,
+            CollaborativeMailboxRecord {
+                box_id: row.box_id,
+                relay_base_url: row.relay_base_url,
+                keypair,
+                owner_token_b64: zeroize::Zeroizing::new(row.owner_token_b64),
+                invite_url: row.invite_url,
+                created_at: row.created_at,
+            },
+        );
+    }
+    Ok((map, last_invite))
+}
+
 pub(crate) struct CoreInner {
     pub(crate) db: Database,
     db_path: Option<PathBuf>,
@@ -405,12 +489,14 @@ pub(crate) struct CoreInner {
     device_signing_kp: HybridSigningKeypair,
     pub(crate) linked_browsers: Vec<LinkedBrowserRecord>,
     last_backup_iso: Option<String>,
-    mailboxes: HashMap<String, MailboxKeypair>,
-    last_mailbox_invite: Option<String>,
+    pub(crate) mailboxes: HashMap<String, CollaborativeMailboxRecord>,
+    pub(crate) last_mailbox_invite: Option<String>,
     /// Servidor al que se suben los enlaces compartidos y en el que se crean los buzones.
-    relay_base_url: String,
+    pub(crate) relay_base_url: String,
     /// Paquetes abiertos en la vista previa de importación, a la espera de la decisión del usuario.
     pending_imports: Vec<sharing::PendingImport>,
+    /// Mapea `import_token` -> `(box_key, item_ids)` para confirmar `DELETE .../items/{item_id}` tras guardar/descartar.
+    pub(crate) pending_mailbox_pickups: HashMap<String, (String, Vec<String>)>,
 }
 
 impl TauriCoreState {
@@ -511,6 +597,7 @@ impl TauriCoreState {
             .get_app_setting(APP_SETTING_LAST_BACKUP_ISO)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         let linked_browsers = linked_browsers_from_db(&db)?;
+        let (mailboxes, last_mailbox_invite) = mailboxes_from_db(&db)?;
 
         Ok(Self {
             inner: Arc::new(CoreCell::new(CoreInner {
@@ -526,10 +613,11 @@ impl TauriCoreState {
                 device_signing_kp,
                 linked_browsers,
                 last_backup_iso,
-                mailboxes: HashMap::new(),
-                last_mailbox_invite: None,
+                mailboxes,
+                last_mailbox_invite,
                 relay_base_url: DEFAULT_RELAY_BASE_URL.to_string(),
                 pending_imports: Vec::new(),
+                pending_mailbox_pickups: HashMap::new(),
             })),
         })
     }
@@ -1462,8 +1550,10 @@ impl TauriCoreState {
             ref mut last_backup_iso,
             ref mut pending_imports,
             ref mut linked_browsers,
+            ref mut mailboxes,
+            ref mut last_mailbox_invite,
+            ref mut pending_mailbox_pickups,
             wake_lock_active,
-            ref last_mailbox_invite,
             ..
         } = *guard;
 
@@ -1478,7 +1568,11 @@ impl TauriCoreState {
             .get_app_setting(APP_SETTING_LAST_BACKUP_ISO)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         *linked_browsers = linked_browsers_from_db(db)?;
+        let (restored_mailboxes, restored_invite) = mailboxes_from_db(db)?;
+        *mailboxes = restored_mailboxes;
+        *last_mailbox_invite = restored_invite;
         pending_imports.clear();
+        pending_mailbox_pickups.clear();
 
         Ok(BackupStatusDto {
             runtime_label: "Tauri v2 · SQLite Local Nativo".to_string(),
@@ -1493,14 +1587,32 @@ impl TauriCoreState {
 
     pub fn create_collaborative_mailbox(&self, box_id: &str) -> Result<String, TauriBoundaryError> {
         let clean_box = box_id.trim();
-        let kp = MailboxKeypair::generate()
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let box_key = clean_box.to_ascii_lowercase();
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        if let Some(existing) = guard.mailboxes.get(&box_key) {
+            return Ok(existing.invite_url.clone());
+        }
+        let kp = MailboxKeypair::generate()
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let owner_token_b64 = generate_owner_token_b64()?;
         let invite = kp.build_invite_link(&guard.relay_base_url, clean_box);
-        guard.mailboxes.insert(clean_box.to_string(), kp);
+        let rec = CollaborativeMailboxRecord {
+            box_id: clean_box.to_string(),
+            relay_base_url: guard.relay_base_url.clone(),
+            keypair: kp,
+            owner_token_b64,
+            invite_url: invite.clone(),
+            created_at: current_unix_seconds(),
+        };
+        let row = collaborative_mailbox_row_from_record(&rec);
+        guard
+            .db
+            .upsert_collaborative_mailbox(&row)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        guard.mailboxes.insert(box_key, rec);
         guard.last_mailbox_invite = Some(invite.clone());
         Ok(invite)
     }
@@ -1527,14 +1639,21 @@ impl TauriCoreState {
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let kp = guard.mailboxes.get(box_id).ok_or_else(|| {
-            TauriBoundaryError::CryptoOrBackup(format!("buzón local no registrado: {box_id}"))
-        })?;
+        let rec = guard
+            .mailboxes
+            .get(&box_id.to_ascii_lowercase())
+            .ok_or_else(|| {
+                TauriBoundaryError::CryptoOrBackup(format!("buzón local no registrado: {box_id}"))
+            })?;
         let recipe_bytes = serde_json::to_vec(recipe)
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        let envelope =
-            verify_and_seal_for_mailbox(kp.public_key_bytes(), frag_hash, box_id, &recipe_bytes)
-                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let envelope = verify_and_seal_for_mailbox(
+            rec.keypair.public_key_bytes(),
+            frag_hash,
+            box_id,
+            &recipe_bytes,
+        )
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         Ok((box_id.to_string(), envelope.len()))
     }
 
@@ -2522,12 +2641,13 @@ pub mod commands {
 
     use super::{
         BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
-        CocinaFileExportDto, CompiledBookDownloadDto, ExportedBackupDto, ExtractionEngine,
-        HybridSearchResponseDto, ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto,
-        ImportSourceDto, LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto,
-        ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, ScaledRecipe,
-        ShareLinkDto, ShareRequestDto, SourceType, SyncPullResultDto, TauriBoundaryError,
-        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
+        CocinaFileExportDto, CollaborativeMailboxDto, CompiledBookDownloadDto, ExportedBackupDto,
+        ExtractionEngine, HybridSearchResponseDto, ImportDecisionDto, ImportPreviewOutcomeDto,
+        ImportResultDto, ImportSourceDto, LinkedBrowserDto, MailboxPickupPreviewDto,
+        NutritionPerServingDto, OfflineQrDto, ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto,
+        RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, SourceType, SyncPullResultDto,
+        TauriBoundaryError, TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
+        BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -2880,6 +3000,9 @@ pub mod commands {
         let _ = state
             .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
             .await;
+        let _ = state
+            .confirm_pending_mailbox_pickup_items(&import_token)
+            .await;
         Ok(result)
     }
 
@@ -2889,6 +3012,30 @@ pub mod commands {
         box_id: String,
     ) -> Result<String, TauriBoundaryError> {
         state.create_collaborative_mailbox_via_relay(&box_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_list_mailboxes(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<CollaborativeMailboxDto>, TauriBoundaryError> {
+        state.list_collaborative_mailboxes().await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_pickup_mailbox(
+        state: State<'_, TauriCoreState>,
+        box_id: String,
+    ) -> Result<MailboxPickupPreviewDto, TauriBoundaryError> {
+        state.pickup_collaborative_mailbox(&box_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_discard_mailbox_items(
+        state: State<'_, TauriCoreState>,
+        box_id: String,
+        item_ids: Vec<String>,
+    ) -> Result<usize, TauriBoundaryError> {
+        state.delete_mailbox_items(&box_id, &item_ids).await
     }
 
     #[tauri::command]
