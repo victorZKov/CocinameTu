@@ -294,13 +294,16 @@ fn convert_schema_org_recipe(
     // Solo estimar tiempos cuando no hay `totalTime`, para respetar el total declarado por la receta
     if total_opt.is_none() {
         if cook_minutes == 0 {
-            let step_secs: u32 = steps.iter().filter_map(|s| s.timer_seconds).sum();
+            let step_secs: u32 = steps
+                .iter()
+                .filter_map(|s| s.timer_seconds)
+                .fold(0_u32, u32::saturating_add);
             if step_secs > 0 {
                 cook_minutes = u16::try_from(step_secs.div_ceil(60)).unwrap_or(30);
             }
         }
         if prep_minutes == 0 {
-            let est = (ingredients.len() * 2).clamp(5, 30);
+            let est = ingredients.len().saturating_mul(2).clamp(5, 30);
             prep_minutes = u16::try_from(est).unwrap_or(10);
         }
     }

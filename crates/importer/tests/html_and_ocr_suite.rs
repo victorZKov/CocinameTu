@@ -333,3 +333,16 @@ fn total_time_is_respected() {
     let doc = import_recipe_from_html(&sin_tiempos, &catalog).expect("importar");
     assert_eq!((doc.prep_minutes, doc.cook_minutes), (24, 0));
 }
+
+#[test]
+fn huge_step_timers_do_not_overflow_on_ocr_clean_or_html_import() {
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+    let raw_ocr = "Jamón curado\nIngredientes:\n- 1 kg de sal\nPreparación:\n1. Dejar curar 700000 horas.\n2. Dejar secar 700000 horas.";
+    let cleaned = clean_raw_ocr_text(raw_ocr);
+    let doc_ocr = parse_ocr_recipe(&cleaned, &catalog).expect("parse cleaned ocr");
+    assert_eq!(doc_ocr.steps.len(), 2);
+
+    let html = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"Jamón curado","recipeYield":"4","recipeIngredient":["1 kg de sal"],"recipeInstructions":[{"@type":"HowToStep","text":"Dejar curar 700000 horas."},{"@type":"HowToStep","text":"Dejar secar 700000 horas."}]}</script></head></html>"#;
+    let doc_html = import_recipe_from_html(html, &catalog).expect("import huge timer html");
+    assert_eq!(doc_html.steps.len(), 2);
+}

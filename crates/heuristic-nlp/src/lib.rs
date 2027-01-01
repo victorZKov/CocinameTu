@@ -390,7 +390,11 @@ pub fn parse_ocr_recipe(
     let flavors = infer_flavor_profile(&ingredients, catalog);
     let category = infer_dish_category(&final_title, &ingredients, &final_steps, catalog);
     let (prep_minutes, cook_minutes) = estimate_prep_and_cook_minutes(&ingredients, &final_steps);
-    let difficulty = infer_difficulty(&ingredients, &final_steps, prep_minutes + cook_minutes);
+    let difficulty = infer_difficulty(
+        &ingredients,
+        &final_steps,
+        prep_minutes.saturating_add(cook_minutes),
+    );
 
     let doc = RecipeDocV1 {
         schema_version: RECIPE_SCHEMA_VERSION_V1,
@@ -1370,7 +1374,7 @@ fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Opt
         } else {
             h_raw.parse().unwrap_or(1)
         };
-        total_seconds = total_seconds.saturating_add(h * 3600 + 1800);
+        total_seconds = total_seconds.saturating_add(h.saturating_mul(3600).saturating_add(1800));
         matched_hour_half = true;
     } else if norm.contains("tres cuartos de hora") {
         total_seconds = total_seconds.saturating_add(2700);
@@ -1401,13 +1405,13 @@ fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Opt
             .and_then(|m| m.as_str().parse::<u32>().ok())
             .unwrap_or(0);
         if upper > 0 {
-            total_seconds = total_seconds.saturating_add(upper * 60);
+            total_seconds = total_seconds.saturating_add(upper.saturating_mul(60));
         }
     } else {
         for cap in pat.time_minutes.captures_iter(instruction) {
             if let Some(m) = cap.get(1) {
                 if let Ok(mins) = m.as_str().parse::<u32>() {
-                    total_seconds = total_seconds.saturating_add(mins * 60);
+                    total_seconds = total_seconds.saturating_add(mins.saturating_mul(60));
                 }
             }
         }
@@ -1701,7 +1705,10 @@ fn estimate_prep_and_cook_minutes(
     ingredients: &[IngredientItem],
     steps: &[StepItem],
 ) -> (u16, u16) {
-    let total_timer_secs: u32 = steps.iter().filter_map(|s| s.timer_seconds).sum();
+    let total_timer_secs: u32 = steps
+        .iter()
+        .filter_map(|s| s.timer_seconds)
+        .fold(0_u32, u32::saturating_add);
     let cook_minutes = if total_timer_secs > 0 {
         let mins = total_timer_secs.div_ceil(60);
         u16::try_from(mins).unwrap_or(60)
@@ -1709,7 +1716,7 @@ fn estimate_prep_and_cook_minutes(
         0
     };
 
-    let base_prep = (ingredients.len() + steps.len()).clamp(5, 35);
+    let base_prep = ingredients.len().saturating_add(steps.len()).clamp(5, 35);
     let prep_minutes = u16::try_from(base_prep).unwrap_or(10);
     (prep_minutes, cook_minutes)
 }
