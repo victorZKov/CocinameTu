@@ -334,8 +334,28 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
             rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn(api_no_store_middleware))
         .layer(middleware::from_fn(web_static::security_headers_middleware))
         .with_state(state)
+}
+
+/// Prefijo de las rutas de la API. Sus respuestas dependen de un estado que cambia (caducidad,
+/// revocación, deltas nuevos), así que ninguna caché debe conservarlas.
+const API_PATH_PREFIX: &str = "/v1/";
+
+/// Añade `Cache-Control: no-store` a toda respuesta de la API que no fije su propia cabecera,
+/// incluidos los errores y los `429` del limitador. Sin ella, el navegador o un proxy intermedio
+/// pueden seguir entregando un enlace anulado o una lista de deltas antigua.
+async fn api_no_store_middleware(request: axum::extract::Request, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with(API_PATH_PREFIX);
+    let mut response = next.run(request).await;
+    if is_api && !response.headers().contains_key(header::CACHE_CONTROL) {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+    response
 }
 
 /// Lanza la tarea que purga lo caducado cada `every` (en producción, [`PURGE_INTERVAL`]).
@@ -742,7 +762,9 @@ async fn handle_get_share(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/octet-stream"),
-                (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+                // El enlace puede anularse o caducar en cualquier momento: la descarga no se
+                // guarda en ninguna caché, para que la anulación tenga efecto inmediato.
+                (header::CACHE_CONTROL, "no-store"),
             ],
             bytes,
         )

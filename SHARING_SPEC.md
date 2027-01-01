@@ -56,7 +56,7 @@ pub struct SharedRecipeEntry {
   | Petición | Respuesta |
   |---|---|
   | `POST /v1/share?delete_hash=&public_hint_title=&ttl_seconds=` (cuerpo: paquete cifrado) | `201 { id, size_bytes, expires_at_unix, revocable, public_hint_title }`. Errores: `400`, `413` (más de 5 MB), `429` (más de 30 subidas por minuto desde una IP) y `507` (cuota de disco agotada) |
-  | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: public, max-age=86400, immutable`; `404` si no existe o caducó |
+  | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: no-store`; `404` si no existe, caducó o se anuló |
   | `DELETE /v1/share/{id}` con `X-Delete-Secret` | `204`; `403` si el secreto no coincide o el enlace se creó sin `delete_hash`; `404` |
   | `GET /s/{id}` | HTML de la web con las etiquetas OpenGraph. Nunca responde `404`, para no revelar si un identificador existe |
 
@@ -118,7 +118,7 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP es la de la conexión cuando `RELAY_TRUSTED_PROXY_HOPS=0`, y en ese caso `X-Forwarded-For` se ignora porque la escribe quien hace la petición. Con `RELAY_TRUSTED_PROXY_HOPS=n` es el n-ésimo valor de `X-Forwarded-For` contando desde la derecha: cada proxy propio añade al final la dirección desde la que recibió la petición, así que solo esos `n` valores son fiables. Si la cabecera tiene menos de `n` valores o el valor no es una dirección IP, cuenta la dirección de la conexión.
   * Los canales de sincronización con navegadores vinculados (`/v1/qr/session/{id}/approve` y `/v1/sync/{channel_id}`) viven solo en memoria y tienen límites propios: 256 MiB entre todos (`RELAY_SYNC_MAX_MEMORY_MB`; lo que no cabe recibe `507 sync_storage_full`), 16 MiB y 64 bloques por canal (se descartan los más antiguos), 10.000 canales (`507 sync_channel_limit_reached`), eliminación tras 30 días sin lecturas ni escrituras y 24 horas después de una revocación. Las dos rutas de escritura cuentan para el límite de 30 subidas por minuto.
   * Tarea periódica (`tokio::time::interval` cada 6 horas) que elimina de disco y de `index.sqlite` todo registro con `expires_at < now`.
-  * Cabeceras HTTP `Cache-Control: public, max-age=86400, immutable` en `GET /v1/share/{id}` para que el propio Nginx/Caddy sirva descargas repetidas de un grupo familiar grande sin carga.
+  * Todas las respuestas de `/v1/*` llevan `Cache-Control: no-store` (la de los PDF de imprenta, `private, no-store`): ni el navegador ni el proxy inverso las conservan. Así un enlace anulado o caducado deja de descargarse en cuanto el servidor lo sabe, y un navegador vinculado recibe siempre la lista de cambios actual. El coste es que cada apertura de un enlace vuelve a descargar el paquete cifrado.
 * **Variables de entorno del servidor:**
 
   | Variable | Por defecto | Efecto |
