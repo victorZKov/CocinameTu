@@ -6,7 +6,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | :--- | :--- | :--- | :---: | :--- |
 | **Fase 0** | Inicialización limpia del workspace, higiene Open Source y CI local | `Cargo.toml`, `.github/workflows/ci.yml` | ✅ Completada | `cargo fmt`, `clippy -D warnings`, `cargo test` |
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
-| **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` por consulta híbrida RRF + suite HTML/OCR) |
+| **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` en test ignorado de latencia `hybrid_search_latency_budget` sobre máquina de desarrollo sin carga + suite HTML/OCR) |
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
 | **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV (el cliente S3 se retiró en la Fase 7), `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ✅ Completada | 38 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (`< 0.7 s` libro de 15 recetas con sangrado y lomo exactos) |
@@ -14,6 +14,13 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | **Fase 7** | Compartición 100 % autoalojada (almacén en disco con cuota y caducidad), paquete `ShareBundleV1`, enlaces anulables, archivo `.cocina`, QR directo e importación con detección de duplicados | `crates/relay-server`, `crates/domain`, `crates/crypto`, `crates/db`, `crates/sync-backup`, `crates/wasm-web`, `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa` | ✅ Completada | 103 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (dos dispositivos contra el servidor en un puerto local; canales sin servidor). `docker build` sin verificar |
 
 ---
+
+### Medición de latencia (tests opt-in con `--ignored`)
+Las aserciones de tiempo de reloj real no se ejecutan en `cargo test --workspace` por defecto para evitar falsos positivos en runners con carga compartida. Para reproducir la cifra de `< 50 ms` de búsqueda híbrida RRF en una máquina de desarrollo sin carga (verificada inicialmente en equipo de desarrollo Apple Silicon / Linux local):
+
+```bash
+cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_latency_budget -- --ignored --nocapture
+```
 
 ## Checklist Detallado por Fase
 
