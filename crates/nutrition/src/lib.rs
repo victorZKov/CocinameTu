@@ -747,6 +747,7 @@ pub fn analyze_recipe_nutrition(
     let mut countable_total = 0_usize;
     let mut resolved_count = 0_usize;
     let mut all_resolved = true;
+    let mut all_foods_identified = true;
 
     for ing in &recipe.ingredients {
         let food = ing
@@ -754,6 +755,10 @@ pub fn analyze_recipe_nutrition(
             .as_deref()
             .and_then(|id| catalog.get_by_id(id))
             .or_else(|| catalog.resolve_food(&ing.display_text));
+
+        if food.is_none() {
+            all_foods_identified = false;
+        }
 
         let resolved_grams = ing.normalized_grams.or_else(|| {
             ing.quantity_value
@@ -827,8 +832,9 @@ pub fn analyze_recipe_nutrition(
     let allergens: Vec<String> = allergen_set.into_iter().collect();
 
     // Solo certificamos banderas dietéticas de ausencia de alérgeno cuando la cobertura de no-opcionales es completa
+    // y todos los ingredientes (incluidos los opcionales) están identificados en el catálogo
     let mut dietary_flags = Vec::new();
-    if all_resolved && countable_total > 0 {
+    if all_resolved && all_foods_identified && countable_total > 0 {
         if !allergens.iter().any(|a| a == "gluten") {
             dietary_flags.push("gluten_free".to_string());
         }
@@ -1231,5 +1237,54 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["harina_almendra"]
         );
+    }
+
+    #[test]
+    fn optional_unidentified_ingredient_blocks_dietary_absence_flags_while_keeping_coverage() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let doc = RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Ensalada con ingrediente opcional desconocido".to_string(),
+            author_note: None,
+            servings_base: 2,
+            prep_minutes: 5,
+            cook_minutes: 0,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Starter,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "2 tomates".to_string(),
+                    canonical_food_id: Some("tomate".to_string()),
+                    quantity_value: Some(2.0),
+                    quantity_unit: Some("unidad".to_string()),
+                    normalized_grams: Some(280.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "200 g de ingrediente desconocido (opcional)".to_string(),
+                    canonical_food_id: None,
+                    quantity_value: Some(200.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(200.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: true,
+                },
+            ],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Mezclar todo.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+
+        let report = analyze_recipe_nutrition(&doc, &catalog).expect("nutrition ok");
+        assert_eq!(report.confidence_coverage, 100.0);
+        assert!(report.dietary_flags.is_empty());
     }
 }

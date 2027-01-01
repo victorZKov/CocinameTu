@@ -109,3 +109,47 @@ fn almond_flour_almond_milk_and_soy_sauce_allergens() {
         soy_report.allergens
     );
 }
+
+#[test]
+fn unresolved_optional_ingredient_blocks_absence_flags() {
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Ensalada con seitán\nIngredientes:\n- 2 tomates\n- 1 cebolla\n- 200 g de seitán (opcional)\nPreparación:\n1. Mezclar todo.",
+        &catalog,
+    )
+    .expect("receta");
+    let seitan = doc.ingredients.last().expect("seitán");
+    assert!(
+        seitan.optional && seitan.canonical_food_id.is_none(),
+        "{seitan:?}"
+    );
+    let report = analyze_recipe_nutrition(&doc, &catalog).expect("análisis");
+    assert_eq!(report.confidence_coverage, 100.0);
+    assert!(
+        report.dietary_flags.is_empty(),
+        "banderas: {:?}",
+        report.dietary_flags
+    );
+}
+
+#[test]
+fn identified_gluten_free_optional_ingredient_keeps_absence_flags() {
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Ensalada mixta\nIngredientes:\n- 2 tomates\n- 1 cebolla\n- 1 pepino (opcional)\nPreparación:\n1. Mezclar todo.",
+        &catalog,
+    )
+    .expect("receta");
+    let pepino = doc.ingredients.last().expect("pepino");
+    assert!(
+        pepino.optional && pepino.canonical_food_id.is_some(),
+        "{pepino:?}"
+    );
+    let report = analyze_recipe_nutrition(&doc, &catalog).expect("análisis");
+    assert_eq!(report.confidence_coverage, 100.0);
+    assert!(
+        report.dietary_flags.iter().any(|f| f == "gluten_free"),
+        "banderas: {:?}",
+        report.dietary_flags
+    );
+}
