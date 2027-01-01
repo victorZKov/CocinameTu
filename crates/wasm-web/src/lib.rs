@@ -194,6 +194,19 @@ pub fn validate_recipe_json_core(recipe_json: &str) -> Result<String, WasmWebErr
     Ok(serde_json::to_string(&summary)?)
 }
 
+/// Construye la tarjeta completa `RecipeCardItem` en Rust/Wasm validando el documento y reutilizando
+/// `sharing::build_card` (tiempos saturados, etiquetas dietéticas reales y `family_rating: None`).
+pub fn build_recipe_card_json_core(
+    doc_json: &str,
+    catalog_json: &str,
+) -> Result<String, WasmWebError> {
+    let doc: RecipeDocV1 = serde_json::from_str(doc_json)?;
+    doc.validate()?;
+    let catalog = sharing::catalog_index(catalog_json)?;
+    let card = sharing::build_card(&doc, None, None, None, &catalog)?;
+    Ok(serde_json::to_string(&card)?)
+}
+
 /// Ejecuta el escalado no lineal (`Linear`, `SublinearSpice`, `Leavening`, `FixedFrying`) en Rust/Wasm.
 pub fn scale_recipe_json_core(
     recipe_json: &str,
@@ -699,6 +712,11 @@ pub fn wasm_validate_recipe_json(recipe_json: &str) -> Result<String, JsValue> {
 }
 
 #[wasm_bindgen]
+pub fn wasm_build_recipe_card_json(doc_json: &str, catalog_json: &str) -> Result<String, JsValue> {
+    build_recipe_card_json_core(doc_json, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
 pub fn wasm_scale_recipe_json(recipe_json: &str, target_servings: u8) -> Result<String, JsValue> {
     scale_recipe_json_core(recipe_json, target_servings).map_err(|e| to_js_error(&e))
 }
@@ -978,5 +996,105 @@ mod tests {
             assert_eq!(doc.ingredients.len(), 2);
             assert_eq!(doc.steps.len(), 1);
         }
+    }
+
+    #[test]
+    fn build_recipe_card_uses_saturating_minutes_real_dietary_flags_and_no_rating() {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+
+        let mut doc = RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Patatas con aceite".to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 65_000,
+            cook_minutes: 535,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "400 g de patata".to_string(),
+                    canonical_food_id: Some("patata".to_string()),
+                    quantity_value: Some(400.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(400.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "30 ml de aceite de oliva".to_string(),
+                    canonical_food_id: Some("aceite_oliva".to_string()),
+                    quantity_value: Some(30.0),
+                    quantity_unit: Some("ml".to_string()),
+                    normalized_grams: Some(27.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+            ],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocer y aliñar.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+
+        let doc_json = serde_json::to_string(&doc).expect("doc json");
+        let card: sharing::WasmRecipeCard = serde_json::from_str(
+            &build_recipe_card_json_core(&doc_json, &catalog_json).expect("card"),
+        )
+        .expect("card json");
+
+        assert_eq!(card.slug, "patatas-con-aceite");
+        assert_eq!(card.total_minutes, u16::MAX);
+        assert_eq!(card.times_cooked, 0);
+        assert_eq!(card.family_rating, None);
+        assert_eq!(card.cover_data_url, None);
+        assert!(card.dietary_flags.contains(&"gluten_free".to_string()));
+        assert!(card.dietary_flags.contains(&"lactose_free".to_string()));
+        assert!(card.dietary_flags.contains(&"egg_free".to_string()));
+
+        // Si la suma supera `u16::MAX`, la validación en Rust lo rechaza sin desbordamiento.
+        let mut overflow_doc = doc.clone();
+        overflow_doc.cook_minutes = 600;
+        let overflow_json = serde_json::to_string(&overflow_doc).expect("overflow json");
+        assert!(matches!(
+            build_recipe_card_json_core(&overflow_json, &catalog_json),
+            Err(WasmWebError::Domain(
+                recetario_domain::DomainError::TotalMinutesOutOfRange { .. }
+            ))
+        ));
+
+        // Debe coincidir exactamente con las tarjetas que construye `sharing::share_pack_cards_core`.
+        let pack = recetario_crypto::SharedPackView {
+            bundle_title: None,
+            shared_by: None,
+            exported_at: 0,
+            recipes: vec![recetario_crypto::SharedRecipeView {
+                doc: doc.clone(),
+                cover_data_url: None,
+            }],
+        };
+        let shared_cards: sharing::WasmSharedPackCards = serde_json::from_str(
+            &sharing::share_pack_cards_core(
+                &serde_json::to_string(&pack).expect("pack json"),
+                &catalog_json,
+            )
+            .expect("shared cards"),
+        )
+        .expect("shared cards json");
+        assert_eq!(card.total_minutes, shared_cards.recipes[0].total_minutes);
+        assert_eq!(card.dietary_flags, shared_cards.recipes[0].dietary_flags);
+        assert_eq!(card.times_cooked, shared_cards.recipes[0].times_cooked);
+        assert_eq!(card.family_rating, shared_cards.recipes[0].family_rating);
+
+        // Si falta el título o la receta es inválida, se rechaza en Rust.
+        doc.title.clear();
+        let invalid_json = serde_json::to_string(&doc).expect("invalid json");
+        assert!(build_recipe_card_json_core(&invalid_json, &catalog_json).is_err());
     }
 }
