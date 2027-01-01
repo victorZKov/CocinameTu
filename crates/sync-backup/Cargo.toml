@@ -21,3 +21,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 recetario-crypto = { workspace = true, features = ["test-params"] }
+tokio.workspace = true

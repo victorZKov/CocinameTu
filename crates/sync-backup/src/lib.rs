@@ -24,7 +24,7 @@ use tar::{Archive, Builder, Header};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig};
+pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig, WebDavLimits};
 
 /// Límite máximo de extracción de un archivo `.tar.zst` completo (512 MiB).
 pub const MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
@@ -72,6 +72,15 @@ pub enum BackupError {
 
     #[error("respuesta HTTP inesperada ({status}) en {detail}")]
     RemoteHttpStatus { status: u16, detail: String },
+
+    #[error("dirección o nombre de archivo WebDAV no admitido: {0}")]
+    InvalidRemoteTarget(String),
+
+    #[error("el servidor WebDAV no respondió dentro del tiempo máximo")]
+    RemoteTimeout,
+
+    #[error("la descarga del servidor WebDAV supera el límite de {max} bytes")]
+    RemoteResponseTooLarge { max: usize },
 
     #[error("la copia de seguridad ({actual} bytes sin comprimir) supera el límite máximo soportado ({max} bytes)")]
     SnapshotTooLarge { actual: usize, max: usize },
