@@ -46,5 +46,7 @@ tauri-build.workspace = true
 recetario-crypto = { workspace = true, features = ["test-params"] }
 axum.workspace = true
 recetario-relay-server.workspace = true
+# El simulador de seguridad solo existe en las pruebas.
+tauri-plugin-mobile-security = { workspace = true, features = ["simulator"] }
 tokio.workspace = true
 wasm-web.workspace = true
