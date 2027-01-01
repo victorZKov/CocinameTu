@@ -6,6 +6,7 @@ import type {
   BookPreviewState,
   CocinaFileExport,
   CompiledBookDownload,
+  ExtractionEngine,
   HybridSearchResponse,
   ImportDecision,
   ImportPreviewOutcome,
@@ -14,6 +15,7 @@ import type {
   LinkedBrowserView,
   NutritionPerServingView,
   OfflineQrView,
+  ParsedRecipeDraft,
   PrintQuoteView,
   RecetarioBackend,
   RecipeCardItem,
@@ -23,6 +25,7 @@ import type {
   ShareLinkRequest,
   ShareLinkView,
   ShareRequest,
+  SourceType,
   SubstitutionGoal,
   TrimSize,
   VariantSuggestionItem,
@@ -124,12 +127,24 @@ export class TauriIpcBackend implements RecetarioBackend {
     return invoke<HybridSearchResponse>('cmd_search_hybrid', { query });
   }
 
-  async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
-    return invoke<RecipeCardItem>('cmd_capture_ocr', { rawOcrText });
+  async parseCapture(rawOcrText: string): Promise<ParsedRecipeDraft> {
+    return invoke<ParsedRecipeDraft>('cmd_parse_capture', { rawOcrText });
   }
 
-  async importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem> {
-    return invoke<RecipeCardItem>('cmd_import_html', { rawHtml: urlOrHtml });
+  async parseHtml(urlOrHtml: string): Promise<ParsedRecipeDraft> {
+    return invoke<ParsedRecipeDraft>('cmd_parse_html', { rawHtml: urlOrHtml });
+  }
+
+  async saveRecipe(
+    doc: RecipeDocV1,
+    sourceType: SourceType,
+    extractionEngine?: ExtractionEngine,
+  ): Promise<RecipeCardItem> {
+    return invoke<RecipeCardItem>('cmd_save_recipe', {
+      doc,
+      sourceType,
+      extractionEngine: extractionEngine ?? null,
+    });
   }
 
   async scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe> {

@@ -253,7 +253,9 @@ describe('WasmPwaBackend vault write error propagation', () => {
       buildRecipeCardJson: () => JSON.stringify(sampleCard('r1', 'Lentejas')),
     });
 
-    await expect(backend.captureFromOcrText('Lentejas')).rejects.toThrow(
+    await expect(
+      backend.saveRecipe(sampleCard('r1', 'Lentejas').doc, 'manual'),
+    ).rejects.toThrow(
       /No se han podido guardar tus recetas en el almacenamiento de este navegador/,
     );
     expect(backend.getVaultState().lastPersistError).toContain(
@@ -264,7 +266,7 @@ describe('WasmPwaBackend vault write error propagation', () => {
 
     // Once storage succeeds again, lastPersistError is cleared.
     shouldFailWrite = false;
-    await backend.captureFromOcrText('Lentejas 2');
+    await backend.saveRecipe(sampleCard('r2', 'Lentejas 2').doc, 'manual');
     expect(backend.getVaultState().lastPersistError).toBeNull();
   });
 
