@@ -1,6 +1,7 @@
 //! Buzones (`/v1/mailbox/{box_id}/items`): el listado devuelve una página de metadatos sin el
 //! contenido de los sobres, cada sobre se descarga por separado y un buzón admite un número
-//! limitado de sobres y de bytes pendientes de recoger.
+//! limitado de sobres y de bytes pendientes de recoger. Registrar un buzón exige la huella del
+//! secreto del organizador, y listar o descargar exige el secreto.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -17,10 +18,10 @@ use recetario_crypto::{
 };
 use recetario_domain::new_uuid_v7;
 use recetario_relay_server::{
-    build_relay_router, ApiErrorBody, BlindStorage, FilesystemBlindStorage, InMemoryBlindStorage,
-    IpRateLimiter, ListMailboxItemsResponse, MailboxLimits, PostMailboxItemResponse,
-    RegisterMailboxRequest, RelayAppState, DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS,
-    DEFAULT_MAILBOX_PAGE_SIZE, MAX_MAILBOX_PAGE_SIZE,
+    build_relay_router, current_unix_seconds, ApiErrorBody, BlindStorage, FilesystemBlindStorage,
+    InMemoryBlindStorage, IpRateLimiter, ListMailboxItemsResponse, MailboxLimits,
+    PostMailboxItemResponse, RegisterMailboxRequest, RelayAppState, DEFAULT_MAILBOX_MAX_BYTES,
+    DEFAULT_MAILBOX_MAX_ITEMS, DEFAULT_MAILBOX_PAGE_SIZE, MAX_MAILBOX_PAGE_SIZE,
 };
 use tower::ServiceExt;
 
@@ -103,13 +104,32 @@ fn owner_secret() -> (String, String) {
     )
 }
 
-async fn register_mailbox(app: &Router, box_id: &str, owner_hash_b64: Option<&str>) {
+/// Petición que presenta `secret_b64` como secreto del organizador.
+fn request_with_secret(method: &str, uri: &str, secret_b64: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-delete-secret", secret_b64)
+        .body(Body::empty())
+        .expect("petición")
+}
+
+/// Petición `GET` con el secreto de [`owner_secret`].
+fn owner_get(uri: &str) -> Request<Body> {
+    request_with_secret("GET", uri, &owner_secret().0)
+}
+
+async fn post_registration(
+    app: &Router,
+    box_id: &str,
+    owner_hash_b64: Option<&str>,
+) -> (StatusCode, Bytes) {
     let payload = RegisterMailboxRequest {
         box_id: box_id.to_string(),
         xwing_pubkey_b64: encode_base64url(&envelope(XWING_PUBLIC_KEY_BYTES, 1)),
         owner_token_hash_b64: owner_hash_b64.map(str::to_string),
     };
-    let (status, _, _) = send(
+    let (status, _, body) = send(
         app,
         Request::builder()
             .method("POST")
@@ -119,6 +139,12 @@ async fn register_mailbox(app: &Router, box_id: &str, owner_hash_b64: Option<&st
             .expect("petición"),
     )
     .await;
+    (status, body)
+}
+
+/// Registra un buzón con la huella del secreto de [`owner_secret`].
+async fn register_mailbox(app: &Router, box_id: &str) {
+    let (status, _) = post_registration(app, box_id, Some(&owner_secret().1)).await;
     assert_eq!(status, StatusCode::CREATED);
 }
 
@@ -151,11 +177,7 @@ async fn post_item_ok(app: &Router, box_id: &str, bytes: Vec<u8>) -> String {
 async fn list_page(app: &Router, box_id: &str, query: &str) -> (ListMailboxItemsResponse, usize) {
     let (status, _, body) = send(
         app,
-        request(
-            "GET",
-            &format!("/v1/mailbox/{box_id}/items{query}"),
-            Body::empty(),
-        ),
+        owner_get(&format!("/v1/mailbox/{box_id}/items{query}")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{query}");
@@ -175,7 +197,7 @@ async fn mailbox_listing_is_paginated_and_carries_no_envelope_bytes() {
     let (relays, _cleanup) = relays("pages", MailboxLimits::default());
     for (store, app) in relays {
         let box_id = "libro-de-la-abuela";
-        register_mailbox(&app, box_id, None).await;
+        register_mailbox(&app, box_id).await;
         let mut posted = BTreeSet::new();
         for n in 0..PAGINATED_ITEMS {
             let seed = (n % 251) as u8;
@@ -234,11 +256,7 @@ async fn mailbox_listing_is_paginated_and_carries_no_envelope_bytes() {
         // Un cursor que no es un identificador se rechaza.
         let (status, _, body) = send(
             &app,
-            request(
-                "GET",
-                &format!("/v1/mailbox/{box_id}/items?after=..%2Fx"),
-                Body::empty(),
-            ),
+            owner_get(&format!("/v1/mailbox/{box_id}/items?after=..%2Fx")),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{store}");
@@ -249,11 +267,11 @@ async fn mailbox_listing_is_paginated_and_carries_no_envelope_bytes() {
 #[tokio::test]
 async fn mailbox_item_is_downloaded_individually() {
     let (relays, _cleanup) = relays("single", MailboxLimits::default());
-    let (owner_secret_b64, owner_hash_b64) = owner_secret();
+    let (owner_secret_b64, _) = owner_secret();
     for (store, app) in relays {
         let box_id = "libro-navidad";
-        register_mailbox(&app, box_id, Some(&owner_hash_b64)).await;
-        register_mailbox(&app, "otro-libro", None).await;
+        register_mailbox(&app, box_id).await;
+        register_mailbox(&app, "otro-libro").await;
         let first = envelope(MIN_ENVELOPE_BYTES + 300, 11);
         let second = envelope(MIN_ENVELOPE_BYTES + 900, 12);
         let first_id = post_item_ok(&app, box_id, first.clone()).await;
@@ -262,11 +280,7 @@ async fn mailbox_item_is_downloaded_individually() {
         for (item_id, expected) in [(&first_id, &first), (&second_id, &second)] {
             let (status, headers, body) = send(
                 &app,
-                request(
-                    "GET",
-                    &format!("/v1/mailbox/{box_id}/items/{item_id}"),
-                    Body::empty(),
-                ),
+                owner_get(&format!("/v1/mailbox/{box_id}/items/{item_id}")),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{store}");
@@ -289,7 +303,7 @@ async fn mailbox_item_is_downloaded_individually() {
             format!("/v1/mailbox/otro-libro/items/{first_id}"),
             format!("/v1/mailbox/buzon-que-no-existe/items/{first_id}"),
         ] {
-            let (status, _, body) = send(&app, request("GET", &uri, Body::empty())).await;
+            let (status, _, body) = send(&app, owner_get(&uri)).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{store}: {uri}");
             assert_eq!(error_code(&body), "mailbox_item_not_found", "{store}");
         }
@@ -307,7 +321,7 @@ async fn mailbox_item_is_downloaded_individually() {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{store}");
-        let (status, _, _) = send(&app, request("GET", &item_uri, Body::empty())).await;
+        let (status, _, _) = send(&app, owner_get(&item_uri)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{store}");
         let (page, _) = list_page(&app, box_id, "").await;
         assert_eq!(
@@ -325,7 +339,7 @@ async fn mailbox_item_is_downloaded_individually() {
 async fn mailbox_rejects_items_beyond_per_box_cap() {
     assert_eq!(DEFAULT_MAILBOX_MAX_ITEMS, 200);
     assert_eq!(DEFAULT_MAILBOX_MAX_BYTES, 100 * 1024 * 1024);
-    let (owner_secret_b64, owner_hash_b64) = owner_secret();
+    let (owner_secret_b64, _) = owner_secret();
 
     // Tope de sobres.
     let (by_count, _cleanup) = relays(
@@ -337,8 +351,8 @@ async fn mailbox_rejects_items_beyond_per_box_cap() {
     );
     for (store, app) in by_count {
         let box_id = "libro-lleno";
-        register_mailbox(&app, box_id, Some(&owner_hash_b64)).await;
-        register_mailbox(&app, "libro-vacio", None).await;
+        register_mailbox(&app, box_id).await;
+        register_mailbox(&app, "libro-vacio").await;
         let mut ids = Vec::new();
         for n in 0..3 {
             ids.push(post_item_ok(&app, box_id, envelope(MIN_ENVELOPE_BYTES, n)).await);
@@ -377,11 +391,132 @@ async fn mailbox_rejects_items_beyond_per_box_cap() {
     );
     for (store, app) in by_bytes {
         let box_id = "libro-pesado";
-        register_mailbox(&app, box_id, None).await;
+        register_mailbox(&app, box_id).await;
         post_item_ok(&app, box_id, envelope(MIN_ENVELOPE_BYTES, 1)).await;
         post_item_ok(&app, box_id, envelope(MIN_ENVELOPE_BYTES, 2)).await;
         let (status, body) = post_item(&app, box_id, envelope(MIN_ENVELOPE_BYTES, 3)).await;
         assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{store}");
         assert_eq!(error_code(&body), "mailbox_full", "{store}");
+    }
+}
+
+/// Comprueba que `GET uri` responde `403` sin secreto, con uno ajeno y con uno mal formado.
+async fn assert_get_forbidden_without_secret(app: &Router, uri: &str, context: &str) {
+    let other = encode_base64url(&[8_u8; 32]);
+    for (label, req) in [
+        ("sin cabecera", request("GET", uri, Body::empty())),
+        ("secreto ajeno", request_with_secret("GET", uri, &other)),
+        ("mal formado", request_with_secret("GET", uri, "corto")),
+    ] {
+        let (status, _, body) = send(app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{context}: {label}: {uri}");
+        assert_eq!(
+            error_code(&body),
+            "invalid_delete_secret",
+            "{context}: {label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mailbox_listing_requires_owner_secret() {
+    let (relays, _cleanup) = relays("owner", MailboxLimits::default());
+    for (store, app) in relays {
+        let box_id = "libro-privado";
+        register_mailbox(&app, box_id).await;
+        let item_id = post_item_ok(&app, box_id, envelope(MIN_ENVELOPE_BYTES, 1)).await;
+        let list_uri = format!("/v1/mailbox/{box_id}/items");
+
+        assert_get_forbidden_without_secret(&app, &list_uri, store).await;
+        let (status, _, _) = send(&app, owner_get(&list_uri)).await;
+        assert_eq!(status, StatusCode::OK, "{store}");
+
+        // La descarga de cada sobre exige el mismo secreto.
+        let item_uri = format!("{list_uri}/{item_id}");
+        assert_get_forbidden_without_secret(&app, &item_uri, store).await;
+        let (status, _, _) = send(&app, owner_get(&item_uri)).await;
+        assert_eq!(status, StatusCode::OK, "{store}");
+    }
+}
+
+#[tokio::test]
+async fn mailbox_registration_without_owner_token_is_rejected() {
+    let (relays, _cleanup) = relays("no-token", MailboxLimits::default());
+    for (store, app) in relays {
+        let box_id = "libro-sin-token";
+        for missing in [None, Some(""), Some("   ")] {
+            let (status, body) = post_registration(&app, box_id, missing).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{store}: {missing:?}");
+            assert_eq!(error_code(&body), "missing_owner_token_hash", "{store}");
+        }
+        let (status, body) = post_registration(&app, box_id, Some("corto")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{store}");
+        assert_eq!(error_code(&body), "invalid_owner_token_hash", "{store}");
+
+        // Ningún intento rechazado deja el buzón creado.
+        let (status, _, _) = send(
+            &app,
+            request(
+                "GET",
+                &format!("/v1/mailbox/{box_id}/pubkey"),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{store}");
+    }
+}
+
+/// Un buzón guardado sin huella, como los que registraban versiones anteriores, admite depósitos y
+/// descarga de la clave pública, pero no listado, descarga de sobres ni borrado.
+#[tokio::test]
+async fn mailbox_stored_without_owner_hash_only_accepts_deposits() {
+    let data_dir = std::env::temp_dir().join(format!("cocinametu_mailbox_old_{}", new_uuid_v7()));
+    let _cleanup = TempDir(data_dir.clone());
+    let disk = FilesystemBlindStorage::new(&data_dir).expect("abrir almacén en disco");
+    let stores: [(&str, Arc<dyn BlindStorage>); 2] = [
+        ("memoria", Arc::new(InMemoryBlindStorage::new())),
+        ("disco", Arc::new(disk)),
+    ];
+    let (secret_b64, hash_b64) = owner_secret();
+
+    for (store, storage) in stores {
+        let box_id = "libro-antiguo";
+        storage
+            .register_mailbox(
+                box_id,
+                envelope(XWING_PUBLIC_KEY_BYTES, 1),
+                None,
+                current_unix_seconds(),
+            )
+            .expect("fila sin huella");
+        let app = relay_with(storage);
+
+        // Repetir el registro con un token no lo asocia a la fila que ya existe.
+        let (status, _) = post_registration(&app, box_id, Some(&hash_b64)).await;
+        assert_eq!(status, StatusCode::CREATED, "{store}");
+
+        let item_id = post_item_ok(&app, box_id, envelope(MIN_ENVELOPE_BYTES, 1)).await;
+        let (status, _, _) = send(
+            &app,
+            request(
+                "GET",
+                &format!("/v1/mailbox/{box_id}/pubkey"),
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{store}");
+
+        let list_uri = format!("/v1/mailbox/{box_id}/items");
+        let item_uri = format!("{list_uri}/{item_id}");
+        for (method, uri) in [
+            ("GET", &list_uri),
+            ("GET", &item_uri),
+            ("DELETE", &item_uri),
+        ] {
+            let (status, _, _) = send(&app, request_with_secret(method, uri, &secret_b64)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{store}: {method} {uri}");
+        }
     }
 }

@@ -3,18 +3,21 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine as _;
-use recetario_crypto::{cover_data_url_from_bytes, encode_offline_recipe_qr, Argon2BackupParams};
+use recetario_crypto::{
+    blake3_256, cover_data_url_from_bytes, decode_base64url, encode_offline_recipe_qr,
+    Argon2BackupParams,
+};
 use recetario_domain::new_uuid_v7;
 use recetario_relay_server::{
-    build_relay_router, ListMailboxItemsResponse, RelayAppState, GENERIC_SHARE_OG_TITLE,
+    build_relay_router, RegisterMailboxRequest, RelayAppState, GENERIC_SHARE_OG_TITLE,
 };
 use recetario_tauri_app_lib::{
     ImportChoiceDto, ImportDecisionDto, ImportPreviewDto, ImportPreviewOutcomeDto, ImportSourceDto,
@@ -804,16 +807,20 @@ async fn mailbox_e2e_organizer_pickup_and_confirmation() {
         initial_count + 1
     );
 
-    // Tras confirmar, GET .../items en el servidor devuelve una lista vacía.
-    let remaining: ListMailboxItemsResponse = reqwest::Client::new()
+    // Tras confirmar, el listado del servidor queda vacío.
+    let mailboxes = organizer
+        .list_collaborative_mailboxes()
+        .await
+        .expect("listar buzones tras confirmar");
+    assert_eq!(mailboxes[0].pending_count, Some(0));
+
+    // Sin el secreto del organizador el servidor no lista los envíos.
+    let anonymous = reqwest::Client::new()
         .get(format!("{base_url}/v1/mailbox/navidad-familia/items"))
         .send()
         .await
-        .expect("GET items")
-        .json()
-        .await
-        .expect("parse items");
-    assert!(remaining.items.is_empty());
+        .expect("GET items sin secreto");
+    assert_eq!(anonymous.status(), reqwest::StatusCode::FORBIDDEN);
 
     server_handle.abort();
 }
@@ -939,6 +946,78 @@ async fn mailbox_list_oversized_response_is_rejected() {
         .await
         .expect_err("respuesta mayor que el límite debe rechazarse");
     assert_eq!(sharing_code(&err), "too_large");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mailbox_registration_and_listing_carry_the_owner_token() {
+    let registered = Arc::new(Mutex::new(None::<String>));
+    let listed_with = Arc::new(Mutex::new(None::<String>));
+    let registered_handler = Arc::clone(&registered);
+    let listed_handler = Arc::clone(&listed_with);
+    let mock_router = Router::new()
+        .route(
+            "/v1/mailbox",
+            post(move |body: String| async move {
+                if let Ok(mut slot) = registered_handler.lock() {
+                    *slot = Some(body);
+                }
+                (
+                    StatusCode::CREATED,
+                    r#"{"box_id":"libro-token","pubkey_bytes":1216}"#,
+                )
+            }),
+        )
+        .route(
+            "/v1/mailbox/{box_id}/items",
+            get(move |headers: HeaderMap| async move {
+                if let Ok(mut slot) = listed_handler.lock() {
+                    *slot = headers
+                        .get("x-delete-secret")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                }
+                (StatusCode::FORBIDDEN, r#"{"error":"x","detail":"x"}"#)
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let organizer = TauriCoreState::new_in_memory_seeded().expect("organizer");
+    organizer
+        .set_relay_base_url(&base_url)
+        .expect("relay local");
+    organizer
+        .create_collaborative_mailbox_via_relay("libro-token")
+        .await
+        .expect("crear buzón");
+    let err = organizer
+        .pickup_collaborative_mailbox("libro-token")
+        .await
+        .expect_err("el 403 se informa como buzón no accesible");
+    assert_eq!(sharing_code(&err), "mailbox_forbidden");
+
+    let body = registered
+        .lock()
+        .expect("registro")
+        .clone()
+        .expect("cuerpo del registro");
+    let request: RegisterMailboxRequest = serde_json::from_str(&body).expect("json");
+    let hash = decode_base64url(&request.owner_token_hash_b64.expect("huella enviada"))
+        .expect("base64url");
+    assert_eq!(hash.len(), 32);
+    let secret = listed_with
+        .lock()
+        .expect("listado")
+        .clone()
+        .expect("cabecera del listado");
+    let secret = decode_base64url(&secret).expect("base64url");
+    assert_eq!(blake3_256(&secret).as_slice(), hash.as_slice());
 
     server_handle.abort();
 }

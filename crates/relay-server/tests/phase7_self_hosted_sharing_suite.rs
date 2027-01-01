@@ -815,7 +815,7 @@ async fn phase7_storage_quota_purges_expired_then_rejects_with_507() {
             &RegisterMailboxRequest {
                 box_id: "libro-sin-sitio".to_string(),
                 xwing_pubkey_b64: encode_base64url(&opaque_blob(XWING_PUBLIC_KEY_BYTES, 6)),
-                owner_token_hash_b64: None,
+                owner_token_hash_b64: Some(delete_secret(6).1),
             },
         ),
     )
@@ -897,7 +897,11 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
     let list_items = || async {
         let (status, _, body) = send(
             &relay.app,
-            request("GET", &format!("/v1/mailbox/{box_id}/items"), Body::empty()),
+            request_with_secret(
+                "GET",
+                &format!("/v1/mailbox/{box_id}/items"),
+                &owner_secret_b64,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -914,10 +918,10 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
     // El listado trae solo metadatos; el sobre se descarga por su identificador.
     let (status, _, body) = send(
         &relay.app,
-        request(
+        request_with_secret(
             "GET",
             &format!("/v1/mailbox/{box_id}/items/{}", item_ids[0]),
-            Body::empty(),
+            &owner_secret_b64,
         ),
     )
     .await;
@@ -956,7 +960,11 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
     // Con otra clave pública, conflicto.
     let (status, _, body) = send(
         &relay.app,
-        register(&opaque_blob(XWING_PUBLIC_KEY_BYTES, 99), None, box_id),
+        register(
+            &opaque_blob(XWING_PUBLIC_KEY_BYTES, 99),
+            Some(&other_hash_b64),
+            box_id,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -980,31 +988,14 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Un buzón registrado sin `owner_token_hash_b64` no admite confirmaciones.
-    let plain_box = "libro-sin-confirmacion";
-    let (status, _, _) = send(&relay.app, register(&pubkey, None, plain_box)).await;
-    assert_eq!(status, StatusCode::CREATED);
+    // Un registro sin `owner_token_hash_b64` se rechaza.
     let (status, _, body) = send(
         &relay.app,
-        request(
-            "POST",
-            &format!("/v1/mailbox/{plain_box}/items"),
-            Body::from(opaque_blob(envelope_len, 33)),
-        ),
+        register(&pubkey, None, "libro-sin-confirmacion"),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let posted: PostMailboxItemResponse = serde_json::from_slice(&body).expect("json");
-    let (status, _, _) = send(
-        &relay.app,
-        request_with_secret(
-            "DELETE",
-            &format!("/v1/mailbox/{plain_box}/items/{}", posted.item_id),
-            &owner_secret_b64,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "missing_owner_token_hash");
 
     // Los sobres caducan con el mismo TTL que los enlaces y los alcanza la purga.
     let now = current_unix_seconds();
@@ -1012,14 +1003,14 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
         .storage
         .purge_expired(now + DEFAULT_SHARE_TTL_SECONDS + 60)
         .expect("purga");
-    assert_eq!(report.mailbox_items_removed, 2);
+    assert_eq!(report.mailbox_items_removed, 1);
     assert!(!box_dir
         .join("items")
         .join(format!("{}.bin", item_ids[1]))
         .exists());
-    // Los dos buzones quedan sin sobres y llevan ese mismo tiempo sin registros ni envíos, así
-    // que la misma pasada los borra: fila, clave pública y directorio.
-    assert_eq!(report.mailboxes_removed, 2);
+    // El buzón queda sin sobres y lleva ese mismo tiempo sin registros ni envíos, así que la
+    // misma pasada lo borra: fila, clave pública y directorio.
+    assert_eq!(report.mailboxes_removed, 1);
     assert!(!box_dir.exists());
     let (status, _, body) = send(
         &relay.app,

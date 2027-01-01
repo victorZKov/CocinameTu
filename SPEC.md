@@ -306,7 +306,7 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
   * El enlace compartido tiene la forma `https://tu-dominio.app/s/{id}#{base64url(K)}`. La PWA descarga el blob y lo descifra en el navegador con `wasm-web`.
   * Desde la Fase 7 el contenido es un `ShareBundleV1` (de 1 a N recetas, con nombre de envío y remitente opcionales), el emisor puede anular el enlace y existen dos canales sin servidor: archivo `.cocina` y código QR directo. Formato, contrato HTTP y reglas de importación en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 * **Buzón Familiar Colaborativo Post-Cuántico (`X-Wing` KEM):**
-  * El propietario del libro genera un par de claves **`X-Wing`** (`X25519` + `ML-KEM-768` FIPS 203; clave pública de `1.216` bytes) y registra `{box_id, pubkey}` en `POST /v1/mailbox`.
+  * El propietario del libro genera un par de claves **`X-Wing`** (`X25519` + `ML-KEM-768` FIPS 203; clave pública de `1.216` bytes) y registra `{box_id, pubkey, owner_token_hash_b64}` en `POST /v1/mailbox`; el `owner_token` queda en su dispositivo y es necesario para listar, descargar y borrar los sobres.
   * Para mantener enlaces cortos y proteger frente a un servidor malicioso (anti-MITM), la invitación tiene la forma `https://tu-dominio.app/m/{box_id}#{base64url(blake3_256(pubkey))}`.
   * Antes de enviar una receta desde la app o `wasm-web`, el cliente descarga `GET /v1/mailbox/{box_id}/pubkey`, **verifica obligatoriamente su hash `BLAKE3` contra el `#fragment`**, encapsula una clave efímera de 256 bits con `X-Wing`, cifra la receta comprimida con `XChaCha20-Poly1305` vinculada a `box_id` como AAD y la deposita en `POST /v1/mailbox/{box_id}/items`.
 * **Copias de Seguridad Soberanas (`.tar.zst` + `Argon2id`):**
@@ -393,11 +393,11 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 | `GET /v1/share/{id}` | Devuelve el blob cifrado opaco (servible tras caché del proxy) | Bytes cifrados opacos |
 | `DELETE /v1/share/{id}` | Borra el blob si `BLAKE3(X-Delete-Secret)` coincide con la huella guardada | Secreto de borrado |
 | `GET /s/{id}` | Sirve la web con etiquetas OpenGraph: título genérico, o el título público si el emisor lo envió | Identificador |
-| `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes). Como mucho 10.000 buzones; después, `507 mailbox_limit_reached`. Un buzón sin sobres se borra tras `SHARE_TTL_DAYS` días sin registros ni envíos | `box_id` + clave pública `X-Wing` |
+| `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes). Como mucho 10.000 buzones; después, `507 mailbox_limit_reached`. Un buzón sin sobres se borra tras `SHARE_TTL_DAYS` días sin registros ni envíos. Exige la huella `BLAKE3` del secreto del organizador (`400` si falta) | `box_id` + clave pública `X-Wing` + huella del secreto |
 | `GET /v1/mailbox/{box_id}/pubkey` | Entrega la clave pública `X-Wing` (que el cliente valida contra `#blake3_256(pubkey)`) | Clave pública `X-Wing` (`1.216` bytes) |
 | `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar (como mucho 200 sobres y 100 MiB por buzón; después, `507 mailbox_full`) | Sobre cifrado opaco + tamaño |
-| `GET /v1/mailbox/{box_id}/items` | Lista, por páginas, los metadatos de los sobres pendientes del buzón (`limit`, `after`); no devuelve su contenido | Identificador, tamaño y fechas de cada sobre |
-| `GET /v1/mailbox/{box_id}/items/{item_id}` | Descarga un sobre cifrado para que el dueño lo descifre en local | Sobre cifrado opaco |
+| `GET /v1/mailbox/{box_id}/items` | Lista, por páginas, los metadatos de los sobres pendientes del buzón (`limit`, `after`); no devuelve su contenido. Exige `X-Delete-Secret` (`403` si falta o no coincide) | Secreto del buzón; identificador, tamaño y fechas de cada sobre |
+| `GET /v1/mailbox/{box_id}/items/{item_id}` | Descarga un sobre cifrado para que el dueño lo descifre en local. Exige `X-Delete-Secret` (`403` si falta o no coincide) | Secreto del buzón y sobre cifrado opaco |
 | `POST /v1/print/quote` | Consulta coste de impresión + envío a través del trait `PrintProvider` (Lulu/Gelato) según páginas, formato y destino | Metadatos físicos del libro (páginas, tamaño, país) |
 | `POST /v1/print/checkout` | Inicia checkout y entrega el pedido al `PrintProvider` desacoplado. Sin imprenta configurada (`PRINT_CHECKOUT_BASE_URL`) responde `503 print_checkout_unavailable` | Metadatos de fabricación y URLs temporales |
 | `PUT` / `GET /v1/print/files/{order_id}/{interior\|cover}.pdf` | Guarda 72 horas y sirve los PDF de un pedido de imprenta, verificando su SHA-256 | PDF del libro |

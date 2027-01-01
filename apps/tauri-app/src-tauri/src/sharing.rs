@@ -1444,7 +1444,7 @@ impl TauriCoreState {
     pub async fn list_collaborative_mailboxes(
         &self,
     ) -> Result<Vec<CollaborativeMailboxDto>, TauriBoundaryError> {
-        let mut snapshots: Vec<(String, String, String, i64)> = {
+        let mut snapshots: Vec<(String, String, String, i64, zeroize::Zeroizing<String>)> = {
             let guard = self
                 .inner
                 .lock()
@@ -1458,6 +1458,7 @@ impl TauriCoreState {
                         m.invite_url.clone(),
                         m.relay_base_url.clone(),
                         m.created_at,
+                        m.owner_token_b64.clone(),
                     )
                 })
                 .collect()
@@ -1466,12 +1467,17 @@ impl TauriCoreState {
 
         let client = http_client()?;
         let mut out = Vec::with_capacity(snapshots.len());
-        for (box_id, invite_url, relay_base_url, created_at_unix) in snapshots {
-            let pending_count =
-                fetch_mailbox_items_meta(&client, &relay_base_url, &box_id, MAX_MAILBOX_LIST_BYTES)
-                    .await
-                    .ok()
-                    .map(|items| items.len());
+        for (box_id, invite_url, relay_base_url, created_at_unix, owner_token_b64) in snapshots {
+            let pending_count = fetch_mailbox_items_meta(
+                &client,
+                &relay_base_url,
+                &box_id,
+                &owner_token_b64,
+                MAX_MAILBOX_LIST_BYTES,
+            )
+            .await
+            .ok()
+            .map(|items| items.len());
             out.push(CollaborativeMailboxDto {
                 box_id,
                 invite_url,
@@ -1504,7 +1510,7 @@ impl TauriCoreState {
         max_item_bytes: usize,
     ) -> Result<MailboxPickupPreviewDto, TauriBoundaryError> {
         let box_key = box_id.trim().to_ascii_lowercase();
-        let (canonical_box_id, base_url, keypair) = {
+        let (canonical_box_id, base_url, keypair, owner_token_b64) = {
             let guard = self
                 .inner
                 .lock()
@@ -1520,12 +1526,19 @@ impl TauriCoreState {
                 rec.box_id.clone(),
                 rec.relay_base_url.trim_end_matches('/').to_string(),
                 MailboxKeypair::from_secret_seed(*seed),
+                rec.owner_token_b64.clone(),
             )
         };
 
         let client = http_client()?;
-        let metas =
-            fetch_mailbox_items_meta(&client, &base_url, &canonical_box_id, max_list_bytes).await?;
+        let metas = fetch_mailbox_items_meta(
+            &client,
+            &base_url,
+            &canonical_box_id,
+            &owner_token_b64,
+            max_list_bytes,
+        )
+        .await?;
 
         let mut valid_entries: Vec<SharedRecipeEntry> = Vec::new();
         let mut valid_item_ids: Vec<String> = Vec::new();
@@ -1539,11 +1552,15 @@ impl TauriCoreState {
             );
             let item_resp = client
                 .get(&item_url)
+                .header(DELETE_SECRET_HEADER, owner_token_b64.as_str())
                 .send()
                 .await
                 .map_err(|_| offline_error())?;
             if item_resp.status().as_u16() == 404 {
                 continue;
+            }
+            if item_resp.status().as_u16() == 403 {
+                return Err(mailbox_forbidden_error());
             }
             if !item_resp.status().is_success() {
                 return Err(offline_error());
@@ -2316,10 +2333,19 @@ fn build_share_multipart_body(
     body
 }
 
+/// El servidor no acepta el `owner_token` guardado: el buzón se registró sin él o con otro.
+fn mailbox_forbidden_error() -> TauriBoundaryError {
+    sharing_error(
+        "mailbox_forbidden",
+        "El servidor no permite recoger los envíos de este buzón. Crea un buzón nuevo y comparte su invitación.",
+    )
+}
+
 async fn fetch_mailbox_items_meta(
     client: &reqwest::Client,
     base_url: &str,
     box_id: &str,
+    owner_token_b64: &str,
     max_list_bytes: usize,
 ) -> Result<Vec<MailboxItemMeta>, TauriBoundaryError> {
     let base = base_url.trim_end_matches('/');
@@ -2339,9 +2365,15 @@ async fn fetch_mailbox_items_meta(
             Some(cursor) => format!("{base}/v1/mailbox/{box_id}/items?limit=100&after={cursor}"),
             None => format!("{base}/v1/mailbox/{box_id}/items?limit=100"),
         };
-        let resp = client.get(&url).send().await.map_err(|_| offline_error())?;
+        let resp = client
+            .get(&url)
+            .header(DELETE_SECRET_HEADER, owner_token_b64)
+            .send()
+            .await
+            .map_err(|_| offline_error())?;
         match resp.status().as_u16() {
             200 => {}
+            403 => return Err(mailbox_forbidden_error()),
             404 => {
                 return Err(sharing_error(
                     "mailbox_not_found",

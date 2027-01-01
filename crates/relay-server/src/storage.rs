@@ -107,6 +107,16 @@ pub struct ShareMeta {
     pub public_hint_title: Option<String>,
 }
 
+/// Resultado de comprobar el secreto del organizador antes de listar o descargar sobres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxAccess {
+    Granted,
+    /// Falta el secreto, no coincide o el buzón se registró sin su huella.
+    Forbidden,
+    /// El buzón no existe.
+    NotFound,
+}
+
 /// Resultado de una petición de borrado autenticada con secreto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteOutcome {
@@ -335,6 +345,14 @@ pub trait BlindStorage: Send + Sync {
 
     fn get_mailbox_pubkey(&self, box_id: &str) -> Result<Option<Vec<u8>>, StorageError>;
 
+    /// Comprueba en tiempo constante `owner_secret` contra la huella guardada al registrar el
+    /// buzón. Un buzón guardado sin huella responde siempre [`MailboxAccess::Forbidden`].
+    fn check_mailbox_owner(
+        &self,
+        box_id: &str,
+        owner_secret: Option<&[u8]>,
+    ) -> Result<MailboxAccess, StorageError>;
+
     fn append_mailbox_item(
         &self,
         box_id: &str,
@@ -419,6 +437,15 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
     out
+}
+
+fn mailbox_access(owner_secret: Option<&[u8]>, expected: Option<&SecretHash>) -> MailboxAccess {
+    match (owner_secret, expected) {
+        (Some(secret), Some(expected)) if secret_matches(secret, expected) => {
+            MailboxAccess::Granted
+        }
+        _ => MailboxAccess::Forbidden,
+    }
 }
 
 /// Compara en tiempo constante `BLAKE3(secret)` con el hash guardado.
@@ -752,6 +779,21 @@ impl BlindStorage for InMemoryBlindStorage {
     fn get_mailbox_pubkey(&self, box_id: &str) -> Result<Option<Vec<u8>>, StorageError> {
         let guard = self.lock()?;
         Ok(guard.mailboxes.get(box_id).map(|m| m.pubkey.clone()))
+    }
+
+    fn check_mailbox_owner(
+        &self,
+        box_id: &str,
+        owner_secret: Option<&[u8]>,
+    ) -> Result<MailboxAccess, StorageError> {
+        let guard = self.lock()?;
+        let Some(mailbox) = guard.mailboxes.get(box_id) else {
+            return Ok(MailboxAccess::NotFound);
+        };
+        Ok(mailbox_access(
+            owner_secret,
+            mailbox.owner_token_hash.as_ref(),
+        ))
     }
 
     fn append_mailbox_item(
@@ -1736,6 +1778,31 @@ impl BlindStorage for FilesystemBlindStorage {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    fn check_mailbox_owner(
+        &self,
+        box_id: &str,
+        owner_secret: Option<&[u8]>,
+    ) -> Result<MailboxAccess, StorageError> {
+        if !is_safe_identifier(box_id) {
+            return Ok(MailboxAccess::NotFound);
+        }
+        let conn = self.lock_index()?;
+        let owner_hash: Option<Option<Vec<u8>>> = conn
+            .query_row(
+                "SELECT owner_token_hash FROM mailboxes WHERE box_id = ?1",
+                [box_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner_hash) = owner_hash else {
+            return Ok(MailboxAccess::NotFound);
+        };
+        let expected = owner_hash
+            .as_deref()
+            .and_then(|raw| SecretHash::try_from(raw).ok());
+        Ok(mailbox_access(owner_secret, expected.as_ref()))
     }
 
     fn append_mailbox_item(

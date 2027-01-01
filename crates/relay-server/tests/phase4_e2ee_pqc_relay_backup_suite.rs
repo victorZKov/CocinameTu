@@ -6,8 +6,8 @@ use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use recetario_crypto::{
-    decode_base64url, encode_base64url, seal_recipe_bundle, Argon2BackupParams, CryptoError,
-    HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle, XWING_PUBLIC_KEY_BYTES,
+    blake3_256, decode_base64url, encode_base64url, seal_recipe_bundle, Argon2BackupParams,
+    CryptoError, HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle, XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_db::{Database, SaveRecipeInput};
 use recetario_domain::{
@@ -168,7 +168,7 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
     let reg_body = serde_json::to_vec(&RegisterMailboxRequest {
         box_id: box_id.to_string(),
         xwing_pubkey_b64: encode_base64url(owner_kp.public_key_bytes()),
-        owner_token_hash_b64: None,
+        owner_token_hash_b64: Some(encode_base64url(&blake3_256(&[3_u8; 32]))),
     })
     .expect("reg json");
 
@@ -241,6 +241,7 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
             Request::builder()
                 .method("GET")
                 .uri(format!("/v1/mailbox/{box_id}/items"))
+                .header("x-delete-secret", encode_base64url(&[3_u8; 32]))
                 .body(Body::empty())
                 .expect("req"),
         )
@@ -265,6 +266,7 @@ async fn e2e_xwing_post_quantum_mailbox_via_wasm_and_mitm_server_substitution_ab
                     "/v1/mailbox/{box_id}/items/{}",
                     listed.items[0].item_id
                 ))
+                .header("x-delete-secret", encode_base64url(&[3_u8; 32]))
                 .body(Body::empty())
                 .expect("req"),
         )

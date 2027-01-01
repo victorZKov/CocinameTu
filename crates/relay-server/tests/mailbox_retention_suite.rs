@@ -97,7 +97,7 @@ async fn http_register(app: &Router, box_id: &str, key: &[u8]) -> (StatusCode, B
     let payload = RegisterMailboxRequest {
         box_id: box_id.to_string(),
         xwing_pubkey_b64: encode_base64url(key),
-        owner_token_hash_b64: None,
+        owner_token_hash_b64: Some(encode_base64url(&[3_u8; 32])),
     };
     send(
         app,

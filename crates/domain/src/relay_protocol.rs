@@ -64,8 +64,9 @@ pub struct ShareUploadResponse {
 pub struct RegisterMailboxRequest {
     pub box_id: String,
     pub xwing_pubkey_b64: String,
-    /// `base64url(BLAKE3(owner_token))`. Permite al organizador confirmar la recepción de un sobre con
-    /// `DELETE /v1/mailbox/{box_id}/items/{item_id}` para que el servidor lo borre.
+    /// `base64url(BLAKE3(owner_token))`. El organizador presenta `owner_token` en `X-Delete-Secret`
+    /// para listar, descargar y borrar sobres. El servidor rechaza con `400` un registro sin este
+    /// campo; es `Option` para que ese rechazo lleve un código de error propio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_token_hash_b64: Option<String>,
 }

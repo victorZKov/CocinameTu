@@ -56,12 +56,12 @@ pub use server::{
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
-    InMemoryBlindStorage, LegacyFilesReport, MailboxItemMeta, MailboxItemPage, MailboxLimits,
-    MailboxRetention, PrintFileKind, PrintOrderRecord, PurgeReport, SecretHash, ShareMeta,
-    StorageError, StoredMailboxItem, StoredShareBlob, DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES,
-    DEFAULT_MAILBOX_INACTIVITY_SECONDS, DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS,
-    DEFAULT_MAILBOX_PAGE_SIZE, DEFAULT_MAX_MAILBOXES, DEFAULT_MAX_STORAGE_BYTES,
-    MAX_MAILBOX_PAGE_SIZE,
+    InMemoryBlindStorage, LegacyFilesReport, MailboxAccess, MailboxItemMeta, MailboxItemPage,
+    MailboxLimits, MailboxRetention, PrintFileKind, PrintOrderRecord, PurgeReport, SecretHash,
+    ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
+    DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAILBOX_INACTIVITY_SECONDS,
+    DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS, DEFAULT_MAILBOX_PAGE_SIZE,
+    DEFAULT_MAX_MAILBOXES, DEFAULT_MAX_STORAGE_BYTES, MAX_MAILBOX_PAGE_SIZE,
 };
 pub use web_static::{
     validate_static_dir, HstsPolicy, HstsPolicyError, GENERIC_SHARE_OG_DESCRIPTION,
@@ -1127,29 +1127,30 @@ async fn handle_register_mailbox(
         );
     }
 
-    let owner_token_hash = match req
+    let Some(owner_token_hash_b64) = req
         .owner_token_hash_b64
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        None => None,
-        Some(raw) => match parse_secret_hash(raw) {
-            Some(hash) => Some(hash),
-            None => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_owner_token_hash",
-                    "owner_token_hash_b64 debe ser el base64url de BLAKE3(owner_token) (32 bytes)",
-                );
-            }
-        },
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "missing_owner_token_hash",
+            "falta owner_token_hash_b64: el base64url de BLAKE3(owner_token)",
+        );
+    };
+    let Some(owner_token_hash) = parse_secret_hash(owner_token_hash_b64) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_owner_token_hash",
+            "owner_token_hash_b64 debe ser el base64url de BLAKE3(owner_token) (32 bytes)",
+        );
     };
 
     let box_key = mailbox_storage_key(&req.box_id);
     let now_unix = current_unix_seconds();
     let registered = run_storage(&state, move |storage| {
-        storage.register_mailbox(&box_key, pubkey, owner_token_hash, now_unix)
+        storage.register_mailbox(&box_key, pubkey, Some(owner_token_hash), now_unix)
     })
     .await;
 
@@ -1248,10 +1249,12 @@ async fn handle_post_mailbox_item(
 
 /// `GET /v1/mailbox/{box_id}/items?limit=&after=` — Página de metadatos de los sobres del buzón.
 /// No devuelve el contenido de los sobres: la respuesta ocupa unos cientos de bytes por sobre.
+/// Exige el secreto del organizador en `X-Delete-Secret`.
 async fn handle_list_mailbox_items(
     State(state): State<RelayAppState>,
     AxumPath(box_id): AxumPath<String>,
     Query(query): Query<ListMailboxItemsQuery>,
+    headers: HeaderMap,
 ) -> Response {
     if !is_safe_identifier(&box_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
@@ -1275,13 +1278,21 @@ async fn handle_list_mailbox_items(
     let box_key = mailbox_storage_key(&box_id);
     let now_unix = current_unix_seconds();
     let after = query.after;
+    let secret = parse_delete_secret_header(&headers).ok();
     let listed = run_storage(&state, move |storage| {
-        storage.list_mailbox_items(&box_key, now_unix, after.as_deref(), limit)
+        match storage.check_mailbox_owner(&box_key, secret.as_deref())? {
+            MailboxAccess::Granted => storage
+                .list_mailbox_items(&box_key, now_unix, after.as_deref(), limit)
+                .map(Some),
+            MailboxAccess::Forbidden => Ok(None),
+            MailboxAccess::NotFound => Err(StorageError::MailboxNotFound(box_key)),
+        }
     })
     .await;
 
     match listed {
-        Ok(page) => (
+        Ok(None) => mailbox_forbidden(),
+        Ok(Some(page)) => (
             StatusCode::OK,
             Json(ListMailboxItemsResponse {
                 box_id,
@@ -1294,10 +1305,21 @@ async fn handle_list_mailbox_items(
     }
 }
 
-/// `GET /v1/mailbox/{box_id}/items/{item_id}` — Descarga un sobre cifrado del buzón.
+/// Respuesta de listado y descarga cuando el secreto del organizador falta o no coincide.
+fn mailbox_forbidden() -> Response {
+    json_error(
+        StatusCode::FORBIDDEN,
+        "invalid_delete_secret",
+        "falta el secreto del organizador, no coincide o el buzón se registró sin owner_token_hash_b64",
+    )
+}
+
+/// `GET /v1/mailbox/{box_id}/items/{item_id}` — Descarga un sobre cifrado del buzón. Exige el
+/// secreto del organizador en `X-Delete-Secret`.
 async fn handle_get_mailbox_item(
     State(state): State<RelayAppState>,
     AxumPath((box_id, item_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     if !is_safe_identifier(&box_id) || !is_safe_identifier(&item_id) {
         return json_error(
@@ -1309,10 +1331,23 @@ async fn handle_get_mailbox_item(
 
     let box_key = mailbox_storage_key(&box_id);
     let now_unix = current_unix_seconds();
+    let secret = parse_delete_secret_header(&headers).ok();
     let fetched = run_storage(&state, move |storage| {
-        storage.get_mailbox_item(&box_key, &item_id, now_unix)
+        match storage.check_mailbox_owner(&box_key, secret.as_deref())? {
+            MailboxAccess::Granted => storage
+                .get_mailbox_item(&box_key, &item_id, now_unix)
+                .map(Ok),
+            MailboxAccess::Forbidden => Ok(Err(())),
+            MailboxAccess::NotFound => Ok(Ok(None)),
+        }
     })
     .await;
+
+    let fetched = match fetched {
+        Ok(Ok(item)) => Ok(item),
+        Ok(Err(())) => return mailbox_forbidden(),
+        Err(err) => Err(err),
+    };
 
     match fetched {
         Ok(Some(sealed_envelope)) => (
