@@ -444,6 +444,7 @@
             onGo={(panel) => go({ name: 'settings', panel })}
             onBack={back}
             onNotify={notify}
+            onRestored={refresh}
             extra={extraSettings}
           />
         {:else if view.name === 'recipe' && current}

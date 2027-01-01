@@ -21,8 +21,8 @@ use recetario_book_engine::{
 };
 use recetario_crypto::{
     approve_qr_session_from_mobile, encode_base64url, parse_qr_pairing_uri, seal_sync_delta,
-    verify_and_seal_for_mailbox, Argon2BackupParams, HybridSigningKeypair, MailboxKeypair,
-    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
+    verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, HybridSigningKeypair,
+    MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_db::{Database, SaveRecipeInput, StoredRecipe};
 use recetario_domain::{
@@ -41,7 +41,10 @@ use recetario_relay_server::{
     current_unix_seconds, ApproveQrSessionRequest, LocalEstimatorPrintProvider, PrintProvider,
     PrintQuoteRequest,
 };
-use recetario_sync_backup::{create_snapshot_bytes, BackupProtection};
+use recetario_sync_backup::{
+    create_snapshot_bytes, restore_snapshot_bytes_atomic, restore_snapshot_bytes_into_database,
+    BackupError, BackupProtection,
+};
 use seed_builder::{default_culinary_substitutions, default_food_catalog};
 use serde::{Deserialize, Serialize};
 use tauri_plugin_local_ai::{
@@ -95,6 +98,12 @@ pub enum TauriBoundaryError {
     BookEngine(String),
     #[error("error criptográfico o de backup: {0}")]
     CryptoOrBackup(String),
+    #[error("la copia de seguridad necesita una contraseña para abrirse")]
+    BackupPassphraseRequired,
+    #[error("la contraseña de la copia de seguridad no es correcta")]
+    BackupWrongPassphrase,
+    #[error("el archivo de copia de seguridad está dañado o no es válido: {0}")]
+    BackupCorrupted(String),
     #[error("bloqueo interno de estado concurrente")]
     StatePoisoned,
     /// Fallo al compartir o importar. `message` es una frase en castellano pensada para mostrarla tal
@@ -310,6 +319,7 @@ impl CoreCell {
 
 struct CoreInner {
     db: Database,
+    db_path: Option<PathBuf>,
     catalog_index: Arc<FoodCatalogIndex>,
     substitutions: Arc<Vec<recetario_domain::CulinarySubstitution>>,
     embedder: DeterministicEmbedder,
@@ -332,7 +342,7 @@ impl TauriCoreState {
     /// Inicializa una instancia en memoria precargada con el catálogo semilla y recetas familiares iniciales.
     pub fn new_in_memory_seeded() -> Result<Self, TauriBoundaryError> {
         let db = Database::open_in_memory().map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Self::bootstrap_db(db, None, true)
+        Self::bootstrap_db(db, None, None, true)
     }
 
     /// Inicializa o abre un archivo SQLite local en disco y asegura la semilla nutricional.
@@ -347,7 +357,7 @@ impl TauriCoreState {
             let _ = fs::create_dir_all(mdir);
         }
         let db = Database::open(&sqlite_path).map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Self::bootstrap_db(db, media_dir, false)
+        Self::bootstrap_db(db, Some(sqlite_path), media_dir, false)
     }
 
     pub fn is_locked(&self) -> bool {
@@ -377,6 +387,7 @@ impl TauriCoreState {
 
     fn bootstrap_db(
         mut db: Database,
+        db_path: Option<PathBuf>,
         media_dir: Option<PathBuf>,
         with_examples: bool,
     ) -> Result<Self, TauriBoundaryError> {
@@ -428,6 +439,7 @@ impl TauriCoreState {
         Ok(Self {
             inner: Arc::new(CoreCell::new(CoreInner {
                 db,
+                db_path,
                 catalog_index,
                 substitutions,
                 embedder,
@@ -1099,6 +1111,162 @@ impl TauriCoreState {
         })
     }
 
+    /// Restaura de forma atómica una copia de seguridad `.tar.zst` (plana o cifrada con `Argon2id`).
+    ///
+    /// Descifra y verifica la integridad del paquete en un directorio temporal ANTES de cerrar o
+    /// modificar la base de datos activa. Si la contraseña o la integridad fallan, no cambia nada.
+    pub fn restore_backup(
+        &self,
+        backup_bytes: &[u8],
+        passphrase: &str,
+    ) -> Result<BackupStatusDto, TauriBoundaryError> {
+        let (db_path, media_dir) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            (guard.db_path.clone(), guard.media_dir.clone())
+        };
+
+        let staging_parent = db_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let stage_root = staging_parent.join(format!(".cocinametu_restore_{}", new_uuid_v7()));
+        fs::create_dir_all(&stage_root)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let _stage_guard = TempDirGuard(stage_root.clone());
+
+        let staged_db = stage_root.join("recetario.sqlite");
+        let staged_media = stage_root.join("media");
+        let pass_opt = (!passphrase.trim().is_empty()).then_some(passphrase);
+
+        // Fase 1: descifrar, descomprimir y verificar hashes/SQLite fuera de la base activa.
+        restore_snapshot_bytes_atomic(backup_bytes, &staged_db, &staged_media, pass_opt)
+            .map_err(map_backup_error)?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+
+        if let Some(target_db_path) = db_path {
+            let backup_dir = stage_root.join("prev");
+            fs::create_dir_all(&backup_dir)
+                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+            let prev_db = backup_dir.join("recetario.sqlite");
+            let prev_media = backup_dir.join("media");
+
+            // Cerrar la conexión SQLite activa antes de reemplazar el archivo en disco.
+            let placeholder =
+                Database::open_in_memory().map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            let old_db = std::mem::replace(&mut guard.db, placeholder);
+            drop(old_db);
+
+            if target_db_path.is_file() {
+                copy_sqlite_and_sidecars(&target_db_path, &prev_db)
+                    .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+            }
+
+            let swap_res: Result<Database, TauriBoundaryError> = (|| {
+                remove_sqlite_sidecars(&target_db_path);
+                fs::rename(&staged_db, &target_db_path)
+                    .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+                if let Some(ref target_media) = media_dir {
+                    if target_media.exists() {
+                        fs::rename(target_media, &prev_media)
+                            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+                    }
+                    fs::rename(&staged_media, target_media)
+                        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+                }
+
+                Database::open(&target_db_path).map_err(|e| TauriBoundaryError::Db(e.to_string()))
+            })();
+
+            match swap_res {
+                Ok(reopened) => {
+                    guard.db = reopened;
+                }
+                Err(err) => {
+                    // Revertir al estado previo si falló el reemplazo o la reapertura.
+                    if let Some(ref target_media) = media_dir {
+                        if prev_media.exists() {
+                            if target_media.exists() {
+                                let _ = fs::remove_dir_all(target_media);
+                            }
+                            let _ = fs::rename(&prev_media, target_media);
+                        }
+                    }
+                    remove_sqlite_sidecars(&target_db_path);
+                    if prev_db.exists() {
+                        let _ = fs::rename(&prev_db, &target_db_path);
+                        for suffix in ["-wal", "-shm", "-journal"] {
+                            let src = sidecar_path(&prev_db, suffix);
+                            if src.exists() {
+                                let _ = fs::rename(src, sidecar_path(&target_db_path, suffix));
+                            }
+                        }
+                        if let Ok(restored_old) = Database::open(&target_db_path) {
+                            guard.db = restored_old;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            let live_media = stage_root.join("in_mem_media");
+            restore_snapshot_bytes_into_database(
+                backup_bytes,
+                &mut guard.db,
+                &live_media,
+                pass_opt,
+            )
+            .map_err(map_backup_error)?;
+        }
+
+        // Reindexar vectores semánticos para todas las recetas restauradas.
+        let active = guard
+            .db
+            .list_active_recipes()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let CoreInner {
+            ref mut db,
+            ref embedder,
+            ref mut cover_images,
+            ref media_dir,
+            ref mut last_backup_iso,
+            ref mut pending_imports,
+            wake_lock_active,
+            ref last_mailbox_invite,
+            ..
+        } = *guard;
+
+        for stored in &active {
+            index_recipe_embedding(db, embedder, stored)?;
+        }
+        *cover_images = load_covers(
+            media_dir.as_deref(),
+            active.iter().map(|stored| stored.doc.id.as_str()),
+        );
+        *last_backup_iso = db
+            .get_app_setting(APP_SETTING_LAST_BACKUP_ISO)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        pending_imports.clear();
+
+        Ok(BackupStatusDto {
+            runtime_label: "Tauri v2 · SQLite Local Nativo".to_string(),
+            local_ai_status: "Motor Determinista Rust + Orquestador NPU Local".to_string(),
+            biometric_available: true,
+            wake_lock_active,
+            last_backup_iso: last_backup_iso.clone(),
+            active_recipes_count: active.len(),
+            mailbox_invite_url: last_mailbox_invite.clone(),
+        })
+    }
+
     pub fn create_collaborative_mailbox(&self, box_id: &str) -> Result<String, TauriBoundaryError> {
         let clean_box = box_id.trim();
         let kp = MailboxKeypair::generate()
@@ -1393,6 +1561,59 @@ struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = std::ffi::OsString::from(base.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_sqlite_sidecars(db_path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(sidecar_path(db_path, suffix));
+    }
+}
+
+fn copy_sqlite_and_sidecars(src_db: &Path, dst_db: &Path) -> std::io::Result<()> {
+    fs::copy(src_db, dst_db)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src = sidecar_path(src_db, suffix);
+        if src.is_file() {
+            fs::copy(src, sidecar_path(dst_db, suffix))?;
+        }
+    }
+    Ok(())
+}
+
+fn map_backup_error(err: BackupError) -> TauriBoundaryError {
+    match err {
+        BackupError::PassphraseRequired => TauriBoundaryError::BackupPassphraseRequired,
+        BackupError::Crypto(CryptoError::AeadAuthenticationFailed) => {
+            TauriBoundaryError::BackupWrongPassphrase
+        }
+        BackupError::InvalidArchive(detail) | BackupError::UnsafeArchivePath(detail) => {
+            TauriBoundaryError::BackupCorrupted(detail)
+        }
+        BackupError::ManifestJson(e) => TauriBoundaryError::BackupCorrupted(e.to_string()),
+        BackupError::HashMismatch { entry, .. } => {
+            TauriBoundaryError::BackupCorrupted(format!("fallo de integridad en {entry}"))
+        }
+        BackupError::SnapshotTooLarge { .. } => {
+            TauriBoundaryError::BackupCorrupted("la copia supera el límite permitido".to_string())
+        }
+        BackupError::Crypto(e) => TauriBoundaryError::BackupCorrupted(e.to_string()),
+        BackupError::Db(e) => TauriBoundaryError::BackupCorrupted(e.to_string()),
+        other => TauriBoundaryError::CryptoOrBackup(other.to_string()),
     }
 }
 
@@ -1899,6 +2120,7 @@ pub mod app;
 pub mod setup;
 
 pub mod commands {
+    use base64::Engine as _;
     use tauri::{Manager, Runtime, State};
     use tauri_plugin_local_ai::LocalAiExt;
 
@@ -1908,7 +2130,7 @@ pub mod commands {
         ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
         LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto, PrintQuoteDto, RecipeCardDto,
         RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, TauriBoundaryError,
-        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
+        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -2117,6 +2339,20 @@ pub mod commands {
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
         let core = TauriCoreState::clone(&state);
         run_blocking(move || core.export_encrypted_backup(passphrase)).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_restore_backup(
+        state: State<'_, TauriCoreState>,
+        bytes_b64: String,
+        passphrase: Option<String>,
+    ) -> Result<BackupStatusDto, TauriBoundaryError> {
+        let raw_bytes = BASE64_STD.decode(bytes_b64.trim()).map_err(|e| {
+            TauriBoundaryError::BackupCorrupted(format!("archivo en base64 inválido: {e}"))
+        })?;
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || core.restore_backup(&raw_bytes, passphrase.as_deref().unwrap_or("")))
+            .await
     }
 
     #[tauri::command]
@@ -3040,6 +3276,127 @@ mod tests {
         let reopened_status = reopened.get_backup_status().expect("reopened status");
         assert_eq!(reopened_status.last_backup_iso, Some(exported_iso));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_backup_returns_library_to_exported_state() {
+        let dir = std::env::temp_dir().join(format!("rust26-restore-ok-{}", new_uuid_v7()));
+        let db_path = dir.join("recetario.sqlite");
+        let media_dir = dir.join("media");
+
+        let state = TauriCoreState::open_at_path(db_path.clone(), Some(media_dir.clone()))
+            .expect("open state");
+
+        let original = state
+            .capture_from_ocr_text(
+                "Arroz caldoso (4 personas)\nIngredientes:\n- 300 g de arroz\n- 1 l de caldo\nPreparación:\n1. Cocer 18 minutos.",
+            )
+            .expect("capture original");
+        let photo_url = make_solid_png_data_url(300, 300);
+        state
+            .attach_photo_data_url(&original.doc.id, photo_url.clone())
+            .expect("attach photo");
+
+        let exported = state
+            .export_encrypted_backup(Some("clave-abuela".to_string()))
+            .expect("export");
+        let backup_bytes = BASE64_STD
+            .decode(&exported.bytes_b64)
+            .expect("decode backup");
+
+        let extra = state
+            .capture_from_ocr_text(
+                "Sopa extra (2 personas)\nIngredientes:\n- 500 ml de caldo\nPreparación:\n1. Hervir 5 minutos.",
+            )
+            .expect("capture extra");
+        assert_eq!(state.list_recipes().expect("list after extra").len(), 2);
+
+        let restored_status = state
+            .restore_backup(&backup_bytes, "clave-abuela")
+            .expect("restore backup");
+        assert_eq!(restored_status.active_recipes_count, 1);
+
+        let list = state.list_recipes().expect("list after restore");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].doc.id, original.doc.id);
+        assert_eq!(list[0].doc.title, original.doc.title);
+        assert_eq!(list[0].cover_data_url, Some(photo_url));
+        assert!(list.iter().all(|r| r.doc.id != extra.doc.id));
+
+        // Búsqueda híbrida debe seguir funcionando con los vectores reindexados.
+        let search = state.search_hybrid("arroz").expect("search after restore");
+        assert!(search.items.iter().any(|r| r.doc.id == original.doc.id));
+
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_with_wrong_passphrase_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("rust26-wrong-pw-{}", new_uuid_v7()));
+        let db_path = dir.join("recetario.sqlite");
+        let media_dir = dir.join("media");
+
+        let state = TauriCoreState::open_at_path(db_path, Some(media_dir)).expect("open state");
+        let original = state
+            .capture_from_ocr_text(
+                "Tortilla de patatas (4 personas)\nIngredientes:\n- 5 huevos\n- 500 g de patatas\nPreparación:\n1. Cuajar 5 minutos.",
+            )
+            .expect("capture original");
+
+        let exported = state
+            .export_encrypted_backup(Some("clave-correcta".to_string()))
+            .expect("export");
+        let backup_bytes = BASE64_STD
+            .decode(&exported.bytes_b64)
+            .expect("decode backup");
+
+        let newer = state
+            .capture_from_ocr_text(
+                "Gazpacho andaluz (4 personas)\nIngredientes:\n- 1 kg de tomate\nPreparación:\n1. Triturar 2 minutos.",
+            )
+            .expect("capture newer");
+
+        // Sin contraseña
+        let missing_err = state
+            .restore_backup(&backup_bytes, "")
+            .expect_err("empty passphrase must fail");
+        assert!(
+            matches!(missing_err, TauriBoundaryError::BackupPassphraseRequired),
+            "esperado BackupPassphraseRequired, recibido {missing_err:?}"
+        );
+
+        // Contraseña incorrecta
+        let wrong_err = state
+            .restore_backup(&backup_bytes, "clave-incorrecta")
+            .expect_err("wrong passphrase must fail");
+        assert!(
+            matches!(wrong_err, TauriBoundaryError::BackupWrongPassphrase),
+            "esperado BackupWrongPassphrase, recibido {wrong_err:?}"
+        );
+
+        // Archivo dañado
+        let corrupt_err = state
+            .restore_backup(b"archivo-corrupto-no-es-tar-zst", "")
+            .expect_err("corrupted archive must fail");
+        assert!(
+            matches!(corrupt_err, TauriBoundaryError::BackupCorrupted(_)),
+            "esperado BackupCorrupted, recibido {corrupt_err:?}"
+        );
+
+        // El recetario conserva exactamente las dos recetas previas.
+        let ids: Vec<String> = state
+            .list_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&original.doc.id));
+        assert!(ids.contains(&newer.doc.id));
+
+        drop(state);
         let _ = fs::remove_dir_all(&dir);
     }
 }
