@@ -63,7 +63,7 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] Confirmación antes de vincular un navegador: el móvil pide cara, huella o código; el escritorio pregunta en pantalla.
 - [ ] Probar esa confirmación en un iPhone y en un Android reales: sale la petición y, al cancelarla, no se vincula nada.
 - [x] Web pública `cocinametu.es` (`apps/web-pwa`): landing "Mercado Fresco Pop" con Acceso Familiar QR, visor E2EE `/s/{id}#key` y buzón colaborativo `/m/{box_id}#pk_hash`.
-- [x] Área privada `cocinametu.es/app`: workspace Desktop Bento de 3 columnas (recetario local, Modo Manos Sucias y Estudio del Libro) con sesión efímera en RAM (`zeroize`) o persistencia cifrada local (OPFS/IndexedDB).
+- [x] Área privada `cocinametu.es/app`: workspace Desktop Bento de 3 columnas (recetario local, Modo Manos Sucias y Estudio del Libro) con sesión efímera en RAM (`zeroize`) o guardado local en OPFS/IndexedDB (sin protección frente a quien use el mismo navegador; la vinculación con el móvil no se guarda).
 - [x] Despliegue unificado en `crates/relay-server` (estáticos + cabeceras `CSP`/`COOP`/`COEP`/`HSTS`), `Dockerfile` / `docker-compose.yml` y tests E2E de emparejamiento QR, anti-MITM y revocación.
 
 ### Fase 7: Compartición Avanzada Autoalojada & Offline (`SHARING_SPEC.md`)

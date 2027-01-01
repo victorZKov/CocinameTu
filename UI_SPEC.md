@@ -115,7 +115,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
    Todas las páginas públicas llevan al pie `/privacidad` y `/aviso-legal`. El texto de privacidad está también en «Ajustes» de la aplicación (`PrivacyText.svelte`) y tiene que coincidir con lo que guarda el servidor.
 3. **Receta recibida `/s/{id}#clave`**: quién la envía, la receta, «Cocinar paso a paso» y «Guardar la receta». Al final, invitación a conocer la aplicación.
 4. **`/m/{box_id}`**: avisa de que esa función no está disponible, hasta que alguien pueda recibir esas recetas.
-5. **`/app`**: la misma `AppShell` de la aplicación, sin foto ni libro. Las recetas se guardan en el navegador salvo que se elija «Borrarlas de aquí» en Ajustes.
+5. **`/app`**: la misma `AppShell` de la aplicación, sin foto ni libro. Las recetas se guardan en el navegador salvo que se elija «Borrarlas de aquí» en Ajustes. Lo guardado no está protegido: Ajustes avisa de no guardarlas en un ordenador que usen otras personas. La conexión con el móvil no se guarda: tras recargar hay que conectar otra vez.
 
 ---
 

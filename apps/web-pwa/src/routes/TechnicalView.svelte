@@ -20,7 +20,10 @@
       <li>Lógica en Rust, compartida por la aplicación (Tauri v2) y la web (WebAssembly).</li>
       <li>Interfaz en Svelte 5, sin fuentes ni recursos de terceros.</li>
       <li>En la aplicación, los datos están en SQLite dentro del dispositivo, con búsqueda FTS5.</li>
-      <li>En el navegador, las recetas se guardan cifradas en OPFS o IndexedDB.</li>
+      <li>
+        En el navegador, las recetas se guardan en OPFS o IndexedDB, sin protección frente a quien
+        use el mismo ordenador. No guardes recetas en un ordenador compartido.
+      </li>
     </ul>
 
     <h2>Sin inteligencia artificial en la nube</h2>

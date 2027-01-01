@@ -87,7 +87,7 @@
         loads += 1;
       } else {
         vaultRecoveryError =
-          'La bóveda sigue sin poder abrirse. Puedes descargar una copia cifrada o empezar vacío.';
+          'Las recetas guardadas siguen sin poder abrirse. Puedes descargar una copia o empezar vacío.';
       }
     } catch (err) {
       vaultRecoveryError = userMessage(err, 'No se ha podido reintentar la apertura.');
@@ -103,12 +103,12 @@
     try {
       const raw = await backend.readRawUnreadableVaultBytes();
       if (!raw || raw.byteLength === 0) {
-        vaultRecoveryError = 'No se han encontrado bytes cifrados en este navegador.';
+        vaultRecoveryError = 'No hay ningún archivo guardado en este navegador.';
         return;
       }
-      downloadBytes('cocinametu-boveda-cifrada.enc', raw, 'application/octet-stream');
+      downloadBytes('cocinametu-copia-sin-abrir.enc', raw, 'application/octet-stream');
     } catch (err) {
-      vaultRecoveryError = userMessage(err, 'No se ha podido descargar la copia cifrada.');
+      vaultRecoveryError = userMessage(err, 'No se ha podido descargar la copia.');
     } finally {
       vaultRecoveryBusy = false;
     }
@@ -122,7 +122,7 @@
       await backend.resetUnreadableVault(true);
       loads += 1;
     } catch (err) {
-      vaultRecoveryError = userMessage(err, 'No se ha podido restablecer la bóveda.');
+      vaultRecoveryError = userMessage(err, 'No se ha podido empezar vacío.');
     } finally {
       vaultRecoveryBusy = false;
     }

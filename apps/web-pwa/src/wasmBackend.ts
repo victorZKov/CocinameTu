@@ -412,7 +412,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.ensureOpened();
     if (this.vaultCorruptOrUnreadable && nextMode === 'ephemeral_ram') {
       throw new Error(
-        'Hay una bóveda cifrada anterior que no se puede abrir. Descarga una copia o restablécela con confirmación antes de cambiar de modo.',
+        'Hay recetas guardadas antes que no se pueden abrir. Descarga una copia o empieza vacío antes de cambiar esta opción.',
       );
     }
     const previousMode = this.persistenceMode;
@@ -453,7 +453,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   async resetUnreadableVault(confirmed: boolean): Promise<void> {
     if (!confirmed) {
-      throw new Error('Se requiere confirmación expresa para restablecer la bóveda cifrada.');
+      throw new Error('Falta la confirmación para borrar las recetas guardadas.');
     }
     await this.deps.ensureWasmReady();
     await this.deps.wipeSavedRecipes();
@@ -476,20 +476,19 @@ export class WasmPwaBackend implements RecetarioBackend {
         try {
           const token = this.deps.getOrCreateDeviceWrapToken();
           const restored = JSON.parse(this.deps.openDeviceVault(token, encrypted)) as {
-            channel_id: string;
-            device_label: string;
             recipes_json: string;
+            needs_rewrite?: boolean;
           };
           const parsedRecipes = JSON.parse(restored.recipes_json) as RecipeCardItem[];
           if (Array.isArray(parsedRecipes)) {
             this.recipes = parsedRecipes;
             this.vaultCorruptOrUnreadable = false;
             this.unreadableVaultBytes = null;
-            if (restored.channel_id !== 'local-standalone') {
-              this.linkedChannelId = restored.channel_id;
-              this.linkedDeviceLabel = restored.device_label;
-            }
             this.notifyState();
+            if (restored.needs_rewrite) {
+              // La copia anterior tenía la clave de la vinculación: se guarda otra vez sin ella.
+              await this.persistIfConfigured().catch(() => undefined);
+            }
             return;
           }
           this.vaultCorruptOrUnreadable = true;
@@ -703,8 +702,6 @@ export class WasmPwaBackend implements RecetarioBackend {
         deleted_recipe_ids: deletedIds,
       };
       const opaque = wasm_seal_active_sync_delta(JSON.stringify(deltaPayload));
-      // Guarda el contador antes de enviar para que no se repita tras recargar la página.
-      await this.persistIfConfigured();
       const copy = new Uint8Array(opaque.byteLength);
       copy.set(opaque);
       const resp = await fetch(`/v1/sync/${encodeURIComponent(this.linkedChannelId)}`, {
@@ -1287,7 +1284,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     return {
       runtime_label:
         this.persistenceMode === 'remember_encrypted'
-          ? 'Web cocinametu.es · Bóveda OPFS/IndexedDB Cifrada'
+          ? 'Web cocinametu.es · Recetas guardadas en este navegador'
           : 'Web cocinametu.es · Sesión Efímera en RAM (zeroize)',
       local_ai_status: this.linkedChannelId
         ? `Vinculado E2EE (${this.linkedDeviceLabel ?? this.linkedChannelId})`

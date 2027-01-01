@@ -16,6 +16,7 @@
   <div class="ephemeral-copy">
     <strong>Sin guardado en este equipo</strong>
     <p>{getEphemeralBannerCopy(recipeCount)}</p>
+    <p>No las guardes aquí si otras personas usan este ordenador.</p>
     {#if error}
       <p class="ephemeral-error" role="alert">{error}</p>
     {/if}

@@ -618,16 +618,14 @@ pub fn compute_book_metrics_core(
 }
 
 // ============================================================================
-// FASE 6: SESIÓN QR POST-CUÁNTICA EN RAM + PERSISTENCIA CIFRADA OPFS/INDEXEDDB
+// FASE 6: SESIÓN QR POST-CUÁNTICA EN RAM + GUARDADO LOCAL EN OPFS/INDEXEDDB
 // ============================================================================
 
 struct ActiveWasmSyncState {
     channel_id: String,
     sync_key: SyncChannelKey,
-    device_label: String,
-    /// Hash del secreto de revocación recibido en la aprobación. `None` en una sesión restaurada
-    /// de una bóveda guardada antes de que la aprobación lo incluyera.
-    revoke_token_hash_b64: Option<String>,
+    /// Hash del secreto de revocación recibido en la aprobación.
+    revoke_token_hash_b64: String,
     /// Contador del último delta creado por este navegador.
     sent_counter: u64,
     /// Contador del último delta del móvil aceptado.
@@ -654,18 +652,15 @@ pub struct WasmQrSessionPaired {
     pub device_label: String,
 }
 
+/// Lo que se guarda en el navegador. No está protegido frente a quien pueda leer el perfil del
+/// navegador (la clave se guarda a su lado), así que no incluye nada de la vinculación con el móvil.
 #[derive(Serialize, Deserialize)]
 struct PersistedDeviceVault {
-    channel_id: String,
-    sync_key_b64: String,
-    device_label: String,
     recipes_json: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    revoke_token_hash_b64: Option<String>,
-    #[serde(default)]
-    sent_counter: u64,
-    #[serde(default)]
-    accepted_counter: u64,
+    /// Solo para leer bóvedas anteriores, que guardaban la clave del canal. No se vuelve a escribir
+    /// ni se usa para restaurar la vinculación.
+    #[serde(default, skip_serializing)]
+    sync_key_b64: Option<String>,
 }
 
 /// Contenido de un delta que entrega la interfaz. El emisor y el contador los asigna este crate.
@@ -729,8 +724,7 @@ pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, W
         *active = Some(ActiveWasmSyncState {
             channel_id: verified.channel_id,
             sync_key: verified.sync_key,
-            device_label: verified.device_label,
-            revoke_token_hash_b64: Some(verified.revoke_token_hash_b64),
+            revoke_token_hash_b64: verified.revoke_token_hash_b64,
             sent_counter: 0,
             accepted_counter: 0,
         });
@@ -804,100 +798,58 @@ pub fn active_sync_channel_token_core() -> Result<String, WasmWebError> {
 /// llegó cifrado en la aprobación. El servidor no conoce ese secreto hasta que el móvil revoca,
 /// así que no puede fabricar la prueba.
 ///
-/// Devuelve `false` si no hay vinculación activa o si la sesión no guarda el hash.
+/// Devuelve `false` si no hay vinculación activa.
 pub fn verify_channel_revocation_core(revoke_secret_b64: &str) -> bool {
     let Ok(guard) = ACTIVE_SYNC_SESSION.lock() else {
         return false;
     };
-    guard
-        .as_ref()
-        .and_then(|active| active.revoke_token_hash_b64.as_deref())
-        .is_some_and(|hash| recetario_crypto::verify_revoke_secret(revoke_secret_b64.trim(), hash))
+    guard.as_ref().is_some_and(|active| {
+        recetario_crypto::verify_revoke_secret(
+            revoke_secret_b64.trim(),
+            &active.revoke_token_hash_b64,
+        )
+    })
 }
 
-/// Cifra el estado local para persistencia opcional ("Recordar en este equipo") en OPFS / IndexedDB.
+/// Prepara lo que el modo «Guardar mis recetas aquí» escribe en OPFS / IndexedDB.
+///
+/// El resultado va envuelto con una clave derivada de `device_token`, que el navegador guarda junto
+/// a la bóveda: sirve para detectar un archivo dañado, no para impedir que otra persona lo lea.
 pub fn seal_device_vault_core(
     device_token: &str,
     recipes_json: &str,
 ) -> Result<Vec<u8>, WasmWebError> {
-    let guard = ACTIVE_SYNC_SESSION
-        .lock()
-        .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
-    let (
-        channel_id,
-        sync_key_b64,
-        device_label,
-        revoke_token_hash_b64,
-        sent_counter,
-        accepted_counter,
-    ) = match guard.as_ref() {
-        Some(a) => (
-            a.channel_id.clone(),
-            a.sync_key.to_base64url(),
-            a.device_label.clone(),
-            a.revoke_token_hash_b64.clone(),
-            a.sent_counter,
-            a.accepted_counter,
-        ),
-        None => (
-            "local-standalone".to_string(),
-            encode_base64url(&[0_u8; 32]),
-            "Sesión Local".to_string(),
-            None,
-            0,
-            0,
-        ),
-    };
     let vault = PersistedDeviceVault {
-        channel_id,
-        sync_key_b64,
-        device_label,
         recipes_json: recipes_json.to_string(),
-        revoke_token_hash_b64,
-        sent_counter,
-        accepted_counter,
+        sync_key_b64: None,
     };
-    let key = ShareSymmetricKey::from_bytes(blake3_256(
-        format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
-    ));
     let plain = serde_json::to_vec(&vault)?;
-    Ok(seal_direct_share_with_key(&plain, &key)?)
+    Ok(seal_direct_share_with_key(
+        &plain,
+        &device_vault_key(device_token),
+    )?)
 }
 
-/// Descifra la bóveda local OPFS / IndexedDB al reabrir el navegador en modo "Recordar en este equipo".
+/// Abre lo guardado al volver a la web. No restaura la vinculación con el móvil.
+///
+/// `needs_rewrite` es `true` si la bóveda es anterior y todavía contiene la clave del canal: hay
+/// que volver a guardarla para borrar la clave del navegador.
 pub fn open_device_vault_core(
     device_token: &str,
     encrypted_vault: &[u8],
 ) -> Result<String, WasmWebError> {
-    let key = ShareSymmetricKey::from_bytes(blake3_256(
-        format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
-    ));
-    let plain = open_direct_share(encrypted_vault, &key)?;
+    let plain = open_direct_share(encrypted_vault, &device_vault_key(device_token))?;
     let vault: PersistedDeviceVault = serde_json::from_slice(&plain)?;
-    if vault.channel_id != "local-standalone" {
-        if let Ok(sync_key) = SyncChannelKey::from_base64url(&vault.sync_key_b64) {
-            if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
-                // Reabrir la bóveda del mismo canal no hace retroceder los contadores en RAM.
-                let (sent, accepted) = active
-                    .as_ref()
-                    .filter(|a| a.channel_id == vault.channel_id)
-                    .map_or((0, 0), |a| (a.sent_counter, a.accepted_counter));
-                *active = Some(ActiveWasmSyncState {
-                    channel_id: vault.channel_id.clone(),
-                    sync_key,
-                    device_label: vault.device_label.clone(),
-                    revoke_token_hash_b64: vault.revoke_token_hash_b64.clone(),
-                    sent_counter: vault.sent_counter.max(sent),
-                    accepted_counter: vault.accepted_counter.max(accepted),
-                });
-            }
-        }
-    }
     Ok(serde_json::to_string(&serde_json::json!({
-        "channel_id": vault.channel_id,
-        "device_label": vault.device_label,
-        "recipes_json": vault.recipes_json
+        "recipes_json": vault.recipes_json,
+        "needs_rewrite": vault.sync_key_b64.is_some()
     }))?)
+}
+
+fn device_vault_key(device_token: &str) -> ShareSymmetricKey {
+    ShareSymmetricKey::from_bytes(blake3_256(
+        format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
+    ))
 }
 
 /// Destruye explícitamente cualquier clave efímera `X-Wing` y `K_sync` en RAM (`zeroize` inmediato).
@@ -1664,8 +1616,7 @@ mod sync_counter_tests {
         *ACTIVE_SYNC_SESSION.lock().expect("sesión") = Some(ActiveWasmSyncState {
             channel_id: CHANNEL.to_string(),
             sync_key: key.clone(),
-            device_label: "Navegador".to_string(),
-            revoke_token_hash_b64: None,
+            revoke_token_hash_b64: String::new(),
             sent_counter: 0,
             accepted_counter: 0,
         });
@@ -1741,24 +1692,17 @@ mod sync_counter_tests {
     }
 
     #[test]
-    fn sequence_state_survives_vault_roundtrip() {
+    fn sequence_state_is_not_saved_in_vault() {
         let (_guard, key) = start_session();
-        const CONTENT: &str =
-            r#"{"exported_at_unix":1,"upserted_recipes":[],"deleted_recipe_ids":["r-1"]}"#;
-        let from_mobile = blob(&key, CHANNEL, SyncSender::Mobile, 1);
-        open_active_sync_delta_core(&from_mobile).expect("delta del móvil");
-        seal_active_sync_delta_core(CONTENT).expect("primer envío");
+        open_active_sync_delta_core(&blob(&key, CHANNEL, SyncSender::Mobile, 1))
+            .expect("delta del móvil");
         let vault = seal_device_vault_core("tok", "[]").expect("sellar bóveda");
+        let plain = open_direct_share(&vault, &device_vault_key("tok")).expect("leer bóveda");
+        let stored: serde_json::Value = serde_json::from_slice(&plain).expect("JSON");
+        assert_eq!(stored, serde_json::json!({ "recipes_json": "[]" }));
 
         destroy_web_session_core();
         open_device_vault_core("tok", &vault).expect("abrir bóveda");
-
-        assert!(is_replay(open_active_sync_delta_core(&from_mobile)));
-        let next = seal_active_sync_delta_core(CONTENT).expect("segundo envío");
-        let opened =
-            recetario_crypto::qr_pairing::open_sync_delta(CHANNEL, &key, SyncSender::Web, &next)
-                .expect("abrir como móvil");
-        assert_eq!(opened.sequence, 2);
-        destroy_web_session_core();
+        assert!(ACTIVE_SYNC_SESSION.lock().expect("sesión").is_none());
     }
 }

@@ -355,8 +355,12 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     );
     let reopened_vault =
         open_device_vault_core("tok-opfs-test-99", &vault_blob).expect("reabrir OPFS");
-    assert!(reopened_vault.contains(channel_id));
-    destroy_web_session_core();
+    assert!(reopened_vault.contains("Paella"));
+    assert!(!reopened_vault.contains(channel_id));
+    assert!(
+        open_active_sync_delta_core(&wire_blob).is_err(),
+        "abrir la bóveda no debe restaurar la vinculación"
+    );
 
     // 7. Revocación desde el móvil: secreto inválido -> 403 Forbidden; secreto legítimo -> 200 OK; accesos posteriores -> 410 Gone
     let bad_revoke = app

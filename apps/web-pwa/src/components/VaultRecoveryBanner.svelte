@@ -13,12 +13,12 @@
   let confirmingReset = $state(false);
 </script>
 
-<aside class="vault-recovery" role="alert" aria-label="Bóveda cifrada ilegible">
+<aside class="vault-recovery" role="alert" aria-label="No se pueden abrir las recetas guardadas">
   <div class="vault-copy">
-    <strong>No se ha podido abrir tu bóveda guardada</strong>
+    <strong>No se han podido abrir tus recetas guardadas</strong>
     <p>
-      Hay recetas cifradas guardadas en este navegador, pero no se han podido descifrar o leer.
-      Conservamos el archivo intacto sin sobrescribirlo para proteger tus datos.
+      Hay recetas guardadas en este navegador, pero no se han podido leer. No hemos tocado el
+      archivo, para que no pierdas nada.
     </p>
     {#if error}
       <p class="vault-error">{error}</p>
@@ -29,7 +29,7 @@
       Reintentar
     </button>
     <button type="button" class="btn-pill btn-neutral" disabled={busy} onclick={onDownloadRaw}>
-      Descargar copia cifrada
+      Descargar una copia
     </button>
     <button
       type="button"
@@ -44,8 +44,8 @@
 
 <ConfirmDialog
   open={confirmingReset}
-  question="¿Borrar la bóveda ilegible y empezar vacío?"
-  detail="Se eliminará el archivo cifrado anterior que no se puede abrir. Si quieres conservarlo, descarga antes la copia cifrada."
+  question="¿Borrar las recetas que no se abren y empezar vacío?"
+  detail="Se borrará el archivo que no se puede abrir. Si quieres conservarlo, descarga antes una copia."
   yes="Sí, empezar vacío"
   no="Cancelar"
   onYes={() => {

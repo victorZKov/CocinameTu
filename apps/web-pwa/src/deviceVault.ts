@@ -217,13 +217,13 @@ export async function writeEncryptedVaultBytes(
       await removeIdbVaultBlob(env);
       return;
     } catch {
-      // Caer a IndexedDB cifrado si OPFS está restringido o falla al escribir.
+      // Caer a IndexedDB si OPFS está restringido o falla al escribir.
     }
   }
 
-  // 2. Fallback cifrado en IndexedDB
+  // 2. Alternativa: IndexedDB
   if (!env.indexedDB) {
-    throw new Error('No se ha podido guardar la bóveda cifrada: almacenamiento no disponible.');
+    throw new Error('No se ha podido guardar en este navegador: almacenamiento no disponible.');
   }
   const db = await openIdb(env.indexedDB);
   await new Promise<void>((resolve, reject) => {
@@ -235,11 +235,11 @@ export async function writeEncryptedVaultBytes(
     };
     tx.onerror = () => {
       db.close();
-      reject(tx.error ?? new Error('Error guardando bóveda cifrada en IndexedDB'));
+      reject(tx.error ?? new Error('Error al guardar en IndexedDB'));
     };
     tx.onabort = () => {
       db.close();
-      reject(tx.error ?? new Error('Operación cancelada al guardar la bóveda en IndexedDB'));
+      reject(tx.error ?? new Error('Operación cancelada al guardar en IndexedDB'));
     };
   });
   saveActiveStore(env, 'indexeddb');

@@ -63,7 +63,7 @@ CocinameTu/
     ├── crypto/                 # E2EE Híbrido Post-Cuántico (#key, X-Wing, QR Auth PQC, Ed25519+ML-DSA-65, Argon2id)
     ├── book-engine/            # Curador local, auditoría >= 220 DPI y compilador Typst (interior.pdf + cover.pdf)
     ├── sync-backup/            # Snapshots atómicos .tar.zst deduplicados + cifrado Argon2id + WebDAV + archivos .cocina
-    ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown): QR X-Wing, sync E2EE y bóveda OPFS
+    ├── wasm-web/               # Bindings WebAssembly (wasm32-unknown-unknown): QR X-Wing, sync E2EE y guardado en OPFS
     ├── relay-server/           # Servidor ciego Axum con almacén en disco local (/v1/qr, /v1/sync, /v1/share, /v1/mailbox, /v1/print + SPA estática CSP/COOP/COEP)
     └── seed-builder/           # Generador reproducible de nutrition_seed.sqlite, CSV BEDCA/USDA y paquete Wasm PWA
 ```

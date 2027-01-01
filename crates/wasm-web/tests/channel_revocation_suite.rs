@@ -45,13 +45,10 @@ fn verify_channel_revocation_accepts_only_matching_secret() {
         &approval.revoke_token_hash_b64
     ));
 
-    // La comprobación sigue funcionando tras guardar la bóveda y volver a abrirla.
+    // La vinculación no se guarda: tras abrir la bóveda no hay sesión vinculada.
     let vault = seal_device_vault_core("token-del-equipo", "[]").expect("sellar bóveda");
     destroy_web_session_core();
     assert!(!verify_channel_revocation_core(&secret));
     open_device_vault_core("token-del-equipo", &vault).expect("abrir bóveda");
-    assert!(verify_channel_revocation_core(&secret));
-
-    destroy_web_session_core();
     assert!(!verify_channel_revocation_core(&secret));
 }

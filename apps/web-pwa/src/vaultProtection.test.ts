@@ -80,7 +80,7 @@ describe('protection of corrupt or unreadable web vault', () => {
     expect(storedBytes).toEqual(originalCorruptBytes);
 
     // Switching to ephemeral_ram while unreadable must be rejected so it cannot wipe the vault.
-    await expect(backend.setPersistenceMode('ephemeral_ram')).rejects.toThrow(/restabl/i);
+    await expect(backend.setPersistenceMode('ephemeral_ram')).rejects.toThrow(/empieza vacío/i);
     expect(wipeSavedRecipes).not.toHaveBeenCalled();
     expect(storedBytes).toEqual(originalCorruptBytes);
 
@@ -136,9 +136,9 @@ describe('protection of corrupt or unreadable web vault', () => {
         onConfirmReset: () => undefined,
       },
     });
-    expect(body).toContain('No se ha podido abrir tu bóveda guardada');
+    expect(body).toContain('No se han podido abrir tus recetas guardadas');
     expect(body).toContain('Reintentar');
-    expect(body).toContain('Descargar copia cifrada');
+    expect(body).toContain('Descargar una copia');
     expect(body).toContain('Empezar vacío');
   });
 });

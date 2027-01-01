@@ -62,7 +62,10 @@
       Borrarlas de aquí
     </button>
   </div>
-  <p class="lead">Si aquí entran otras personas, elige «Borrarlas de aquí».</p>
+  <p class="lead">
+    Las recetas guardadas aquí las puede ver quien use este ordenador. Si lo usan otras personas,
+    elige «Borrarlas de aquí».
+  </p>
 </section>
 
 <ul class="rows">
@@ -71,7 +74,10 @@
       <span class="row-icon"><Icon name="code" /></span>
       <span class="row-text">
         <strong>Ver las recetas de mi móvil</strong>
-        <small>Se copian aquí. Lo que cambies aquí no cambia en el móvil</small>
+        <small>
+          Se copian aquí. Lo que cambies aquí no cambia en el móvil. Si cierras o recargas la
+          página, tendrás que conectar el móvil otra vez
+        </small>
       </span>
       <span class="row-arrow"><Icon name="arrow" size={22} /></span>
     </button>
