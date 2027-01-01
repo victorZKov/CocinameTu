@@ -221,6 +221,18 @@ export class TauriIpcBackend implements RecetarioBackend {
     return invoke<BackupStatusView>('cmd_get_backup_status');
   }
 
+  async exportEncryptedBackup(passphrase: string | null): Promise<{
+    filename: string;
+    bytes_b64: string;
+    unique_blobs: number;
+  }> {
+    return invoke('cmd_export_encrypted_backup', { passphrase });
+  }
+
+  async restoreBackup(bytesB64: string, passphrase: string | null): Promise<BackupStatusView> {
+    return invoke<BackupStatusView>('cmd_restore_backup', { bytesB64, passphrase });
+  }
+
   async createShareLink(request: ShareLinkRequest): Promise<ShareLinkView> {
     return invoke<ShareLinkView>('cmd_create_share_link', { request });
   }

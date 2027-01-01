@@ -14,6 +14,9 @@ const TAURI_KIND_FALLBACKS = {
   capture: 'No se pudo leer o estructurar la receta.',
   book_engine: 'No se pudo preparar el libro de recetas.',
   crypto_or_backup: 'No se pudo completar la operación de seguridad o copia.',
+  backup_passphrase_required: 'Esta copia tiene contraseña. Escríbela para poder restaurarla.',
+  backup_wrong_passphrase: 'La contraseña de la copia no es correcta. Inténtalo de nuevo.',
+  backup_corrupted: 'Ese archivo de copia de seguridad está dañado o no es válido.',
   state_poisoned: 'La aplicación tuvo un problema interno. Ciérrala y vuelve a abrirla.',
   sharing: 'No se pudo completar el envío o la importación.',
 } as const;

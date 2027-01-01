@@ -396,18 +396,42 @@ fn remove_sqlite_with_sidecars(db_path: &Path) {
     let _ = fs::remove_file(db_path);
     let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-wal"));
     let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-shm"));
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-journal"));
+}
+
+fn remove_sqlite_sidecars_only(db_path: &Path) {
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-wal"));
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-shm"));
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-journal"));
+}
+
+fn copy_sqlite_with_sidecars(src_db: &Path, dst_db: &Path) -> Result<(), BackupError> {
+    fs::copy(src_db, dst_db)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src_sidecar = sqlite_sidecar_path(src_db, suffix);
+        if src_sidecar.is_file() {
+            let dst_sidecar = sqlite_sidecar_path(dst_db, suffix);
+            fs::copy(src_sidecar, dst_sidecar)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_sqlite_with_sidecars(backup_db: &Path, dest_db: &Path) {
+    remove_sqlite_sidecars_only(dest_db);
+    if backup_db.exists() {
+        let _ = fs::rename(backup_db, dest_db);
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src_sidecar = sqlite_sidecar_path(backup_db, suffix);
+        if src_sidecar.exists() {
+            let dst_sidecar = sqlite_sidecar_path(dest_db, suffix);
+            let _ = fs::rename(src_sidecar, dst_sidecar);
+        }
+    }
 }
 
 fn ensure_destination_not_in_use(dest_db: &Path) -> Result<(), BackupError> {
-    let wal_path = sqlite_sidecar_path(dest_db, "-wal");
-    let shm_path = sqlite_sidecar_path(dest_db, "-shm");
-    if wal_path.exists() || shm_path.exists() {
-        return Err(BackupError::DestinationInUse(format!(
-            "existen archivos auxiliares activos junto a '{}'",
-            dest_db.display()
-        )));
-    }
-
     if dest_db.is_file() {
         let conn_res = Connection::open_with_flags(
             dest_db,
@@ -523,7 +547,7 @@ impl Drop for RestoreStagingGuard {
         }
         if self.db_swapped {
             if self.had_prior_db && self.backup_db.exists() {
-                let _ = fs::rename(&self.backup_db, &self.dest_db);
+                restore_sqlite_with_sidecars(&self.backup_db, &self.dest_db);
             } else if !self.had_prior_db {
                 remove_sqlite_with_sidecars(&self.dest_db);
             }
@@ -660,9 +684,13 @@ fn restore_snapshot_bytes_atomic_inner(
     ensure_destination_not_in_use(dest_db)?;
 
     if dest_db.is_file() {
-        fs::copy(dest_db, &backup_db)?;
+        copy_sqlite_with_sidecars(dest_db, &backup_db)?;
         guard.had_prior_db = true;
     }
+
+    // Descartar archivos -wal / -shm / -journal antiguos antes de sustituir la base de datos
+    // para que SQLite nunca aplique páginas de un WAL previo sobre la copia restaurada.
+    remove_sqlite_sidecars_only(dest_db);
 
     // Paso 1: sustituir la base de datos de destino por la base validada en staging
     fs::rename(&staged_db, dest_db)?;
@@ -1600,6 +1628,94 @@ mod tests {
             .map(|r| r.doc.title)
             .collect();
         assert_eq!(titles, ["Guiso sin WAL externo"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_over_wal_database_discards_stale_wal() {
+        let dir = std::env::temp_dir().join(format!("rust26-stale-wal-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir dir");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Receta del backup",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        // Parte 1: base cerrada con -wal y -shm obsoletos en disco (cambios sin consolidar).
+        let dest_db = dir.join("recetario.sqlite");
+        let dest_media = dir.join("media");
+        let (stale_main, stale_wal, stale_shm) = {
+            let mut db = Database::open(&dest_db).expect("open wal db");
+            db.connection()
+                .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .expect("disable autocheckpoint");
+            for i in 0..5 {
+                db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                    "Cambio WAL sin consolidar {i}"
+                ))))
+                .expect("save uncommitted wal recipe");
+            }
+            let wal_path = sqlite_sidecar_path(&dest_db, "-wal");
+            let shm_path = sqlite_sidecar_path(&dest_db, "-shm");
+            let main_bytes = fs::read(&dest_db).expect("read main db");
+            let wal_bytes = fs::read(&wal_path).expect("read wal");
+            assert!(
+                !wal_bytes.is_empty(),
+                "el archivo -wal debe contener páginas sin consolidar"
+            );
+            let shm_bytes = fs::read(&shm_path).unwrap_or_default();
+            (main_bytes, wal_bytes, shm_bytes)
+        };
+        // Reponer los bytes previos al checkpoint para simular un -wal/-shm huérfano en disco.
+        fs::write(&dest_db, stale_main).expect("write stale main");
+        fs::write(sqlite_sidecar_path(&dest_db, "-wal"), stale_wal).expect("write stale wal");
+        if !stale_shm.is_empty() {
+            fs::write(sqlite_sidecar_path(&dest_db, "-shm"), stale_shm).expect("write stale shm");
+        }
+
+        restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None)
+            .expect("restore over stale wal");
+
+        assert!(!sqlite_sidecar_path(&dest_db, "-wal").exists());
+        assert!(!sqlite_sidecar_path(&dest_db, "-shm").exists());
+        let reopened = Database::open(&dest_db).expect("open restored db");
+        let titles: Vec<String> = reopened
+            .list_active_recipes()
+            .expect("list restored")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta del backup"]);
+        drop(reopened);
+
+        // Parte 2: base abierta en modo WAL con cambios sin consolidar restaurada en vivo.
+        let live_db_path = dir.join("live_wal.sqlite");
+        let live_media = dir.join("live_media");
+        let mut live_db = Database::open(&live_db_path).expect("open live wal");
+        live_db
+            .connection()
+            .execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+            .expect("disable autocheckpoint on live");
+        for i in 0..5 {
+            live_db
+                .save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                    "Vivo sin consolidar {i}"
+                ))))
+                .expect("save live wal recipe");
+        }
+        restore_snapshot_bytes_into_database(&snap, &mut live_db, &live_media, None)
+            .expect("restore into live wal db");
+        let live_titles: Vec<String> = live_db
+            .list_active_recipes()
+            .expect("list live")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(live_titles, ["Receta del backup"]);
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }

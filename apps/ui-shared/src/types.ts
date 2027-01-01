@@ -46,7 +46,7 @@ export type AppView =
   | { name: 'home' }
   | { name: 'recipes' }
   | { name: 'book'; panel?: 'text' | 'cover' | 'chapters' | 'done' }
-  | { name: 'settings'; panel?: 'copy' | 'computer' | 'privacy' }
+  | { name: 'settings'; panel?: 'copy' | 'restore' | 'computer' | 'privacy' }
   | { name: 'add'; way?: AddWay; step?: number }
   | { name: 'recipe'; id: string }
   | { name: 'edit'; id: string }
@@ -412,6 +412,14 @@ export interface RecetarioBackend {
   ): Promise<CompiledBookDownload>;
   quotePrintOrder(pageCount: number, bindingType: BindingType, copies: number): Promise<PrintQuoteView>;
   getBackupStatus(): Promise<BackupStatusView>;
+  /** Exporta una copia completa de la base de datos y fotos (`.tar.zst` o `.tar.zst.enc`). */
+  exportEncryptedBackup?(passphrase: string | null): Promise<{
+    filename: string;
+    bytes_b64: string;
+    unique_blobs: number;
+  }>;
+  /** Restaura una copia de seguridad completa (`.tar.zst` o `.tar.zst.enc`), sustituyendo el recetario actual. */
+  restoreBackup?(bytesB64: string, passphrase: string | null): Promise<BackupStatusView>;
   /** Cifra las recetas, sube el paquete al servidor y devuelve el enlace para enviar. */
   createShareLink(request: ShareLinkRequest): Promise<ShareLinkView>;
   /** Enlaces activos creados desde este dispositivo; con `recipeId`, solo los que incluyen esa receta. */

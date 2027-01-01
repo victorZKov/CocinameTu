@@ -410,6 +410,7 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_quote_print_order,
             commands::cmd_get_backup_status,
             commands::cmd_export_encrypted_backup,
+            commands::cmd_restore_backup,
             commands::cmd_create_share_link,
             commands::cmd_list_share_links,
             commands::cmd_revoke_share_link,

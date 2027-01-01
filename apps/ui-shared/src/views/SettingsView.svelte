@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { deliverFile } from '../browserFiles.js';
+  import { deliverFile, readFileAsBase64 } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import Icon from '../components/Icon.svelte';
   import PrivacyText from '../components/PrivacyText.svelte';
   import { photoToLuma } from '../photo.js';
@@ -28,11 +29,23 @@
     onGo: (panel: Panel) => void;
     onBack: () => void;
     onNotify: (message: string) => void;
+    onRestored?: () => Promise<void> | void;
     /** Ajustes propios de la web. */
     extra?: Snippet;
   }
 
-  let { backend, recipes, panel, setup, onLockChanged, onGo, onBack, onNotify, extra }: Props = $props();
+  let {
+    backend,
+    recipes,
+    panel,
+    setup,
+    onLockChanged,
+    onGo,
+    onBack,
+    onNotify,
+    onRestored,
+    extra,
+  }: Props = $props();
 
   let large = $state(readLargeText());
   let password = $state('');
@@ -40,14 +53,25 @@
   let error = $state('');
   let saved = $state(false);
   let savedPath = $state<string | null>(null);
+  let restoreFileName = $state('');
+  let restoreBytesB64 = $state('');
+  let restorePassphrase = $state('');
+  let askRestoreConfirm = $state(false);
+  let restored = $state(false);
   let computers = $state<LinkedBrowserView[]>([]);
   let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
+  let canRestore = $derived(Boolean(backend.restoreBackup));
 
   $effect(() => {
     void panel;
     error = '';
     saved = false;
     password = '';
+    restoreFileName = '';
+    restoreBytesB64 = '';
+    restorePassphrase = '';
+    askRestoreConfirm = false;
+    restored = false;
     if (panel === 'computer') void loadComputers();
   });
 
@@ -118,6 +142,53 @@
       saved = true;
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar la copia.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveFullBackup(): Promise<void> {
+    if (!backend.exportEncryptedBackup) return;
+    busy = true;
+    error = '';
+    try {
+      const file = await backend.exportEncryptedBackup(password.trim() ? password : null);
+      await deliverFile(backend, file.filename, file.bytes_b64, 'application/octet-stream');
+      saved = true;
+    } catch (err) {
+      error = userMessage(err, 'No se ha podido guardar la copia completa.');
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function pickBackupFile(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    error = '';
+    try {
+      restoreBytesB64 = await readFileAsBase64(file);
+      restoreFileName = file.name;
+    } catch (err) {
+      restoreBytesB64 = '';
+      restoreFileName = '';
+      error = userMessage(err, 'No se ha podido leer ese archivo.');
+    }
+  }
+
+  async function performRestore(): Promise<void> {
+    if (!backend.restoreBackup || !restoreBytesB64 || busy) return;
+    busy = true;
+    error = '';
+    try {
+      await backend.restoreBackup(restoreBytesB64, restorePassphrase.trim() || null);
+      await onRestored?.();
+      restored = true;
+      onNotify('Copia de seguridad restaurada');
+    } catch (err) {
+      error = userMessage(err, 'No se ha podido restaurar la copia de seguridad.');
     } finally {
       busy = false;
     }
@@ -195,6 +266,57 @@
           <small class="lead">Apúntala en un papel. Sin ella no se puede abrir la copia.</small>
         </div>
       </details>
+      {#if backend.exportEncryptedBackup}
+        <button
+          type="button"
+          class="btn-pill btn-plain wide"
+          disabled={busy}
+          onclick={() => void saveFullBackup()}
+        >
+          Exportar copia completa (.tar.zst)
+        </button>
+      {/if}
+    {/if}
+  {:else if panel === 'restore'}
+    <BackHeader {onBack} />
+    {#if restored}
+      <h1>Copia restaurada</h1>
+      <p>Tu recetario ha vuelto al estado de la copia de seguridad elegida.</p>
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
+        Listo
+      </button>
+    {:else}
+      <h1>Restaurar copia de seguridad</h1>
+      <p>
+        Al restaurar una copia (<code>.tar.zst</code> o <code>.tar.zst.enc</code>), se sustituirán
+        todas tus recetas y fotos actuales por las de ese archivo.
+      </p>
+      <label class="btn-pill btn-plain wide photo-button">
+        {restoreFileName ? `Archivo elegido: ${restoreFileName}` : 'Elegir archivo de copia'}
+        <input
+          type="file"
+          accept=".tar.zst,.enc,application/octet-stream"
+          disabled={busy}
+          onchange={pickBackupFile}
+        />
+      </label>
+      <div class="field">
+        <label for="restore-pass">Contraseña (si la copia está cifrada)</label>
+        <input
+          id="restore-pass"
+          type="password"
+          autocomplete="off"
+          bind:value={restorePassphrase}
+        />
+      </div>
+      <button
+        type="button"
+        class="btn-pill btn-primary-tangerine main-action"
+        disabled={busy || !restoreBytesB64}
+        onclick={() => (askRestoreConfirm = true)}
+      >
+        {busy ? 'Restaurando…' : 'Restaurar copia'}
+      </button>
     {/if}
   {:else if panel === 'computer'}
     <BackHeader {onBack} />
@@ -268,6 +390,18 @@
           <span class="row-arrow"><Icon name="arrow" size={22} /></span>
         </button>
       </li>
+      {#if canRestore}
+        <li>
+          <button type="button" class="row" onclick={() => onGo('restore')}>
+            <span class="row-icon"><Icon name="copy" /></span>
+            <span class="row-text">
+              <strong>Restaurar una copia</strong>
+              <small>Sustituye tus recetas actuales por las de una copia</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
+        </li>
+      {/if}
       {#if canConnect}
         <li>
           <button type="button" class="row" onclick={() => onGo('computer')}>
@@ -300,6 +434,19 @@
 
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 </div>
+
+<ConfirmDialog
+  open={askRestoreConfirm}
+  question="¿Sustituir tu recetario actual?"
+  detail="Se borrarán las recetas y fotos actuales y se cargarán las de esta copia de seguridad. Esta acción no se puede deshacer."
+  yes="Sí, restaurar copia"
+  no="No, cancelar"
+  onNo={() => (askRestoreConfirm = false)}
+  onYes={() => {
+    askRestoreConfirm = false;
+    void performRestore();
+  }}
+/>
 
 <style>
   .letter {
