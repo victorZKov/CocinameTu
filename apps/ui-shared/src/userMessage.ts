@@ -18,12 +18,22 @@ const TAURI_KIND_FALLBACKS = {
   crypto_or_backup: 'No se pudo completar la operación de seguridad o copia.',
   backup_passphrase_required: 'Esta copia tiene contraseña. Escríbela para poder restaurarla.',
   backup_wrong_passphrase: 'La contraseña de la copia no es correcta. Inténtalo de nuevo.',
+  backup_not_encrypted:
+    'Esta copia no tiene contraseña. Si la tuya la tenía, este archivo no es tu copia. Para restaurarla de todos modos, borra la contraseña y vuelve a intentarlo.',
   backup_corrupted: 'Ese archivo de copia de seguridad está dañado o no es válido.',
   state_poisoned: 'La aplicación tuvo un problema interno. Ciérrala y vuelve a abrirla.',
   sharing: 'No se pudo completar el envío o la importación.',
 } as const;
 
 type TauriBoundaryKind = keyof typeof TAURI_KIND_FALLBACKS;
+
+const SPECIFIC_USER_FACING_KINDS: ReadonlySet<TauriBoundaryKind> = new Set<TauriBoundaryKind>([
+  'native_image_ocr_unavailable_on_desktop',
+  'backup_passphrase_required',
+  'backup_wrong_passphrase',
+  'backup_not_encrypted',
+  'backup_corrupted',
+]);
 
 function isTauriBoundaryKind(value: unknown): value is TauriBoundaryKind {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TAURI_KIND_FALLBACKS, value);
@@ -48,6 +58,9 @@ function extractMessageFromObject(obj: Record<string, unknown>, fallback: string
       if (typeof detail.message === 'string' && isUsableUserText(detail.message)) {
         return detail.message.trim();
       }
+    }
+    if (SPECIFIC_USER_FACING_KINDS.has(obj.kind)) {
+      return TAURI_KIND_FALLBACKS[obj.kind];
     }
     return fallback.trim() || TAURI_KIND_FALLBACKS[obj.kind];
   }
