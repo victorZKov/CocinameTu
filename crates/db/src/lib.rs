@@ -13,8 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use hybrid_search::{
     blob_cosine_similarity, decode_f32_vec_le, encode_f32_vec_le, extract_explicit_filters,
-    recipe_matches_filters, ExtractedQuery, HybridSearchHit, SearchFilters, VectorSearchHit,
-    DEFAULT_MIN_VECTOR_COSINE_SIMILARITY, DEFAULT_RRF_K, VECTOR_BLOB_BYTES, VECTOR_DIMS,
+    recipe_matches_filters, recipes_fts_bm25_sql, ExtractedQuery, HybridSearchHit, SearchFilters,
+    VectorSearchHit, DEFAULT_MIN_VECTOR_COSINE_SIMILARITY, DEFAULT_RRF_K,
+    RECIPES_FTS_BM25_WEIGHT_AUTHOR_NOTE, RECIPES_FTS_BM25_WEIGHT_INGREDIENTS,
+    RECIPES_FTS_BM25_WEIGHT_RECIPE_ID, RECIPES_FTS_BM25_WEIGHT_TAGS, RECIPES_FTS_BM25_WEIGHT_TITLE,
+    VECTOR_BLOB_BYTES, VECTOR_DIMS,
 };
 use recetario_domain::{
     fit_phase_minutes_to_total, new_uuid_v7, normalize_search_text, CulinaryRole,
@@ -1069,16 +1072,18 @@ impl Database {
             return Ok(Vec::new());
         };
 
-        let mut stmt = self.conn.prepare(
+        let bm25_sql = recipes_fts_bm25_sql();
+        let sql = format!(
             "SELECT r.id, r.title, r.dish_category, r.total_minutes,
                     r.flavor_profile_json, r.dietary_flags_json,
                     recipes_fts.ingredients_text,
-                    bm25(recipes_fts, 0.0, 5.0, 2.5, 1.5, 1.0) AS score
+                    {bm25_sql} AS score
              FROM recipes_fts
              INNER JOIN recipes r ON r.id = recipes_fts.recipe_id
              WHERE recipes_fts MATCH ?1 AND r.deleted_at IS NULL
-             ORDER BY score ASC",
-        )?;
+             ORDER BY score ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
 
         let mut rows = stmt.query(params![or_expr])?;
         let mut out = Vec::new();
@@ -1137,14 +1142,16 @@ impl Database {
         };
 
         let limit_i64 = i64::try_from(limit).unwrap_or(50);
-        let mut stmt = self.conn.prepare(
-            "SELECT r.id, r.title, r.dish_category, r.total_minutes, bm25(recipes_fts, 0.0, 5.0, 2.0, 1.5, 1.0) AS score
+        let bm25_sql = recipes_fts_bm25_sql();
+        let sql = format!(
+            "SELECT r.id, r.title, r.dish_category, r.total_minutes, {bm25_sql} AS score
              FROM recipes_fts
              INNER JOIN recipes r ON r.id = recipes_fts.recipe_id
              WHERE recipes_fts MATCH ?1 AND r.deleted_at IS NULL
              ORDER BY score ASC
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
 
         let mut rows = stmt.query(params![fts_expr, limit_i64])?;
         let mut hits = Vec::new();
@@ -1732,5 +1739,58 @@ mod tests {
         assert_eq!(reopened_rows, initial_rows);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fts_queries_share_bm25_weights() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+
+        let r1 = sample_doc(
+            "Arroz caldoso marinero",
+            Some("Servir muy caliente"),
+            "300 g de grano bomba y caldo de pescado",
+        );
+        let r2 = sample_doc(
+            "Paella de la huerta",
+            Some("Receta tradicional"),
+            "300 g de arroz bomba y arroz integral mezclado con arroz verde",
+        );
+        let r3 = sample_doc(
+            "Risotto de boletus",
+            Some("Mantecar al final"),
+            "250 g de arroz arborio y setas",
+        );
+        let r4 = sample_doc(
+            "Pollo guisado de la abuela",
+            Some("Ideal para acompañar con arroz blanco"),
+            "800 g de contramuslos de pollo",
+        );
+        let r5_doc = sample_doc(
+            "Sopa verde de verduras",
+            Some("Plato ligero de invierno"),
+            "2 puerros y 1 zanahoria",
+        );
+        let mut r5_input = SaveRecipeInput::from_doc(r5_doc.clone());
+        r5_input.tags = vec!["arroz".to_string(), "cuchara".to_string()];
+
+        for input in [
+            SaveRecipeInput::from_doc(r1),
+            SaveRecipeInput::from_doc(r2),
+            SaveRecipeInput::from_doc(r3),
+            SaveRecipeInput::from_doc(r4),
+            r5_input,
+        ] {
+            db.save_recipe(&input).expect("save recipe");
+        }
+
+        let fts_hits = db.search_recipes_fts("arroz", 10).expect("fts search");
+        let (_, hybrid_hits) = db
+            .search_recipes_hybrid_rrf("arroz", None, 10)
+            .expect("hybrid lexical search");
+
+        assert_eq!(fts_hits.len(), 5);
+        let fts_ids: Vec<&str> = fts_hits.iter().map(|h| h.recipe_id.as_str()).collect();
+        let hybrid_ids: Vec<&str> = hybrid_hits.iter().map(|h| h.recipe_id.as_str()).collect();
+        assert_eq!(fts_ids, hybrid_ids);
     }
 }
