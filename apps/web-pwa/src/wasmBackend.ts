@@ -270,6 +270,9 @@ export class WasmPwaBackend implements RecetarioBackend {
   private localMailboxes = new Map<string, Uint8Array>();
   private lastMailboxUrl: string | null = null;
   private wakeLockSentinel: WakeLockSentinel | null = null;
+  private wakeLockActive = false;
+  private cookingModeDesired = false;
+  private visibilityListener: (() => void) | null = null;
   private initialized = false;
 
   private persistenceMode: WebPersistenceMode = readSavedPersistenceMode();
@@ -740,20 +743,79 @@ export class WasmPwaBackend implements RecetarioBackend {
     return updated;
   }
 
-  async setCookingWakeLock(enabled: boolean): Promise<boolean> {
-    try {
-      if (enabled && 'wakeLock' in navigator && navigator.wakeLock) {
-        this.wakeLockSentinel = await navigator.wakeLock.request('screen');
-        return true;
-      }
-      if (!enabled && this.wakeLockSentinel) {
-        await this.wakeLockSentinel.release();
-        this.wakeLockSentinel = null;
-      }
-      return enabled;
-    } catch {
+  private async acquireScreenWakeLock(): Promise<boolean> {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator) || !navigator.wakeLock) {
+      this.wakeLockActive = false;
+      this.wakeLockSentinel = null;
       return false;
     }
+    if (this.wakeLockSentinel && !this.wakeLockSentinel.released) {
+      this.wakeLockActive = true;
+      return true;
+    }
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (!this.cookingModeDesired) {
+        await sentinel.release().catch(() => undefined);
+        this.wakeLockSentinel = null;
+        this.wakeLockActive = false;
+        return false;
+      }
+      this.wakeLockSentinel = sentinel;
+      this.wakeLockActive = true;
+      sentinel.addEventListener(
+        'release',
+        () => {
+          if (this.wakeLockSentinel === sentinel) {
+            this.wakeLockSentinel = null;
+            this.wakeLockActive = false;
+          }
+        },
+        { once: true },
+      );
+      return true;
+    } catch {
+      this.wakeLockSentinel = null;
+      this.wakeLockActive = false;
+      return false;
+    }
+  }
+
+  async setCookingWakeLock(enabled: boolean): Promise<boolean> {
+    this.cookingModeDesired = enabled;
+    if (!enabled) {
+      if (this.visibilityListener && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.visibilityListener);
+        this.visibilityListener = null;
+      }
+      const sentinel = this.wakeLockSentinel;
+      this.wakeLockSentinel = null;
+      this.wakeLockActive = false;
+      if (sentinel) {
+        try {
+          await sentinel.release();
+        } catch {
+          // El navegador ya liberó el bloqueo previamente
+        }
+      }
+      return false;
+    }
+
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator) || !navigator.wakeLock) {
+      this.wakeLockActive = false;
+      return false;
+    }
+
+    if (!this.visibilityListener && typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (this.cookingModeDesired && document.visibilityState === 'visible') {
+          void this.acquireScreenWakeLock();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+
+    return this.acquireScreenWakeLock();
   }
 
   async previewBookStudio(
@@ -860,7 +922,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         ? `Vinculado E2EE (${this.linkedDeviceLabel ?? this.linkedChannelId})`
         : 'Motor Rust en WebAssembly · Post-Cuántico X-Wing',
       biometric_available: false,
-      wake_lock_active: this.wakeLockSentinel !== null,
+      wake_lock_active: this.wakeLockActive,
       last_backup_iso: null,
       active_recipes_count: this.recipes.length,
       mailbox_invite_url: this.lastMailboxUrl,
