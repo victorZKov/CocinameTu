@@ -12,6 +12,7 @@
 		49D6A7768D14BD4E7D363EC4 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1DA463433ED555B24B738F72 /* Security.framework */; };
 		4DBF7564425D60B2D9A09149 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B1C6D358E61B81C8403E6974 /* Assets.xcassets */; };
 		4E47EC0DE753CDD2786586DE /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 02C1115F58CBFC2D5E63666B /* libapp.a */; };
+		57A24491F1485329D05D897C /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 8FE3B3FA81DFF0A227DD8B4B /* PrivacyInfo.xcprivacy */; };
 		8B7B44D3E2991EB8DD1B7577 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C23B00088709CCE4E6FE8E78 /* QuartzCore.framework */; };
 		8FDB0C51FD84CAB3195F9B92 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B9C0404630617FB5ADB6BDBB /* UIKit.framework */; };
 		AD3D098AF1877666E745070E /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = 0E91F5635106B0AF50359E16 /* main.mm */; };
@@ -24,14 +25,18 @@
 /* Begin PBXFileReference section */
 		00A320EF25DAEC984233CF89 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		02C1115F58CBFC2D5E63666B /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
+		07DEA973CA3C2B454A334B81 /* sharing.rs */ = {isa = PBXFileReference; path = sharing.rs; sourceTree = "<group>"; };
 		0E91F5635106B0AF50359E16 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
 		19EB0A4FA0E32BB28ECE14FA /* recetario-tauri-app_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "recetario-tauri-app_iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		1DA463433ED555B24B738F72 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		3389701F663361B9B1316209 /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
 		3EF980B7D5CC83E775E079AA /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		4C188DA3D6B29ECDAF160A6A /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		518F36101905F842C846F572 /* setup.rs */ = {isa = PBXFileReference; path = setup.rs; sourceTree = "<group>"; };
+		60B4CA72FE25EE6A756978AD /* dictation.rs */ = {isa = PBXFileReference; path = dictation.rs; sourceTree = "<group>"; };
 		72618E2036D42A3388B0383B /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
 		74F0E38219B31402438AF721 /* recetario-tauri-app_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "recetario-tauri-app_iOS.entitlements"; sourceTree = "<group>"; };
+		8FE3B3FA81DFF0A227DD8B4B /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		9561EB2FF33DD6C63547B406 /* app.rs */ = {isa = PBXFileReference; path = app.rs; sourceTree = "<group>"; };
 		9FEEFFB908F157D803AAC5A3 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
 		A52A7C601DCBF8A7C36F3DF4 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
@@ -121,6 +126,7 @@
 			isa = PBXGroup;
 			children = (
 				D42FF29599ACE631133B2DD0 /* Info.plist */,
+				8FE3B3FA81DFF0A227DD8B4B /* PrivacyInfo.xcprivacy */,
 				74F0E38219B31402438AF721 /* recetario-tauri-app_iOS.entitlements */,
 			);
 			path = "recetario-tauri-app_iOS";
@@ -130,8 +136,11 @@
 			isa = PBXGroup;
 			children = (
 				9561EB2FF33DD6C63547B406 /* app.rs */,
+				60B4CA72FE25EE6A756978AD /* dictation.rs */,
 				C03845EF452F276C4D8BFB7D /* lib.rs */,
 				72618E2036D42A3388B0383B /* main.rs */,
+				518F36101905F842C846F572 /* setup.rs */,
+				07DEA973CA3C2B454A334B81 /* sharing.rs */,
 			);
 			name = src;
 			path = ../../src;
@@ -150,6 +159,20 @@
 				19EB0A4FA0E32BB28ECE14FA /* recetario-tauri-app_iOS.app */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		"TEMP_608590D7-2C25-466E-96E0-BFF2F4BF6C8A" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
+			sourceTree = "<group>";
+		};
+		"TEMP_AC6BD41C-9652-4224-935C-689B074DCA74" /* x86_64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = x86_64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -215,6 +238,7 @@
 			files = (
 				4DBF7564425D60B2D9A09149 /* Assets.xcassets in Resources */,
 				44EE306E4395CDA9B84AD2F2 /* LaunchScreen.storyboard in Resources */,
+				57A24491F1485329D05D897C /* PrivacyInfo.xcprivacy in Resources */,
 				FACE6B7F23C22145B6758473 /* assets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -330,7 +354,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "recetario-tauri-app_iOS/recetario-tauri-app_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = "M67Z86T2VX";
+				DEVELOPMENT_TEAM = M67Z86T2VX;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -345,9 +369,9 @@
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				PRODUCT_BUNDLE_IDENTIFIER = es.cocinametu.app;
-				PRODUCT_NAME = "CocinameTu";
+				PRODUCT_NAME = CocinameTu;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				VALID_ARCHS = arm64;
 			};
 			name = release;
@@ -362,7 +386,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "recetario-tauri-app_iOS/recetario-tauri-app_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
-				DEVELOPMENT_TEAM = "M67Z86T2VX";
+				DEVELOPMENT_TEAM = M67Z86T2VX;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -377,9 +401,9 @@
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				PRODUCT_BUNDLE_IDENTIFIER = es.cocinametu.app;
-				PRODUCT_NAME = "CocinameTu";
+				PRODUCT_NAME = CocinameTu;
 				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = "1,2";
+				TARGETED_DEVICE_FAMILY = 1;
 				VALID_ARCHS = arm64;
 			};
 			name = debug;
