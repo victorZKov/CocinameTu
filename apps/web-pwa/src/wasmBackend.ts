@@ -273,6 +273,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   private wakeLockActive = false;
   private cookingModeDesired = false;
   private visibilityListener: (() => void) | null = null;
+  private lastBookPreview: BookPreviewState | null = null;
   private initialized = false;
 
   private persistenceMode: WebPersistenceMode = readSavedPersistenceMode();
@@ -535,6 +536,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.localShares.clear();
     this.shareLinks = [];
     this.pendingImports.clear();
+    this.lastBookPreview = null;
     this.initialized = false;
     await wipeDeviceStorage();
     this.persistenceMode = readSavedPersistenceMode();
@@ -854,7 +856,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       gutter_mm: number;
     };
 
-    return {
+    const preview: BookPreviewState = {
       ...spec,
       estimated_pages: metrics.estimated_pages,
       spine_width_mm: metrics.spine_width_mm,
@@ -865,6 +867,8 @@ export class WasmPwaBackend implements RecetarioBackend {
       all_photos_pass_dpi: true,
       dpi_warnings: [],
     };
+    this.lastBookPreview = preview;
+    return preview;
   }
 
   async compileBookPdfs(): Promise<CompiledBookDownload> {
@@ -878,37 +882,57 @@ export class WasmPwaBackend implements RecetarioBackend {
     bindingType: BindingType,
     copies: number,
   ): Promise<PrintQuoteView> {
+    const preview = this.lastBookPreview;
+    const trimSize =
+      preview?.trim_size === 'compact_a5'
+        ? '148x210mm'
+        : preview?.trim_size === 'square_210x210'
+          ? '210x210mm'
+          : '170x240mm';
+    const paperPpi = preview?.paper_ppi ?? 400;
+    const effectivePages = Math.max(16, Math.round(pageCount || preview?.estimated_pages || 16));
+    const effectiveBinding = bindingType ?? preview?.binding_type ?? 'hardcover';
+    const localeCountry =
+      typeof navigator !== 'undefined' && typeof navigator.language === 'string'
+        ? (/[-_]([A-Za-z]{2})\b/.exec(navigator.language)?.[1]?.toUpperCase() ?? 'ES')
+        : 'ES';
+
+    let resp: Response;
     try {
-      const resp = await fetch('/v1/print/quote', {
+      resp = await fetch('/v1/print/quote', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          page_count: Math.max(16, pageCount),
-          trim_size: '170x240mm',
-          binding_type: bindingType,
-          paper_ppi: 400,
-          copies: Math.max(1, copies),
-          country_code: 'ES',
-          postal_code: '28001',
+          page_count: effectivePages,
+          trim_size: trimSize,
+          binding_type: effectiveBinding,
+          paper_ppi: paperPpi,
+          copies: Math.max(1, Math.round(copies)),
+          country_code: localeCountry,
+          postal_code: '',
         }),
       });
-      if (resp.ok) {
-        return (await resp.json()) as PrintQuoteView;
-      }
     } catch {
-      // Caer a estimador offline si el relay no está disponible
+      throw new Error(
+        'No hay conexión con el servidor para calcular el presupuesto de impresión. Comprueba tu conexión e inténtalo de nuevo.',
+      );
     }
-    const baseCents = bindingType === 'hardcover' ? 1490 : bindingType === 'coil' ? 1090 : 950;
-    const printing = (baseCents + Math.max(16, pageCount) * 8) * Math.max(1, copies);
-    const shipping = 495;
-    return {
-      quote_id: `pod-pwa-${Date.now()}`,
-      currency: 'EUR',
-      printing_cents: printing,
-      shipping_cents: shipping,
-      total_cents: printing + shipping,
-      estimated_delivery_days: 5,
-    };
+
+    if (resp.status === 400) {
+      throw new Error('Los datos físicos del libro no son válidos para calcular el presupuesto.');
+    }
+    if (resp.status === 429) {
+      throw new Error('Has pedido demasiados presupuestos seguidos. Espera un minuto y prueba otra vez.');
+    }
+    if (resp.status === 503) {
+      throw new Error('El servicio de presupuesto de impresión no está disponible en este servidor.');
+    }
+    if (!resp.ok) {
+      throw new Error(
+        'El servidor no ha podido calcular el presupuesto de impresión. Inténtalo de nuevo en unos minutos.',
+      );
+    }
+    return (await resp.json()) as PrintQuoteView;
   }
 
   async getBackupStatus(): Promise<BackupStatusView> {
