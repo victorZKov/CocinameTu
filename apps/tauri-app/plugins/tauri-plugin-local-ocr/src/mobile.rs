@@ -3,8 +3,8 @@ use tauri::plugin::{PluginApi, PluginHandle};
 use tauri::{AppHandle, Runtime};
 
 use crate::models::{
-    LocalOcrError, OcrBackendKind, OcrImageRequest, OcrRecognitionResponse, OcrRecognizedBlock,
-    OcrStatus,
+    LocalOcrError, NativeStatusPayload, OcrBackendKind, OcrImageRequest, OcrRecognitionResponse,
+    OcrRecognizedBlock, OcrStatus,
 };
 
 #[cfg(target_os = "android")]
@@ -17,12 +17,6 @@ tauri::ios_plugin_binding!(init_plugin_local_ocr);
 #[serde(rename_all = "camelCase")]
 struct NativeBlocksPayload {
     blocks: Vec<OcrRecognizedBlock>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NativeStatusPayload {
-    available: bool,
 }
 
 pub struct LocalOcr<R: Runtime>(PluginHandle<R>);
@@ -50,11 +44,7 @@ impl<R: Runtime> LocalOcr<R> {
         #[cfg(target_os = "android")]
         let backend = OcrBackendKind::AndroidMlKitTextV2;
 
-        Ok(OcrStatus {
-            backend,
-            available: native.available,
-            supports_spatial_boxes: true,
-        })
+        Ok(native.into_ocr_status(backend))
     }
 
     pub fn recognize(

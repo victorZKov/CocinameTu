@@ -14,6 +14,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -29,25 +30,62 @@ class RecognizeArgs {
 
 @TauriPlugin
 class LocalOcrPlugin(private val activity: Activity) : Plugin(activity) {
-    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    @Volatile
+    private var recognizer: TextRecognizer? = null
+
+    @Synchronized
+    private fun getOrCreateRecognizer(): Result<TextRecognizer> {
+        recognizer?.let { return Result.success(it) }
+        return try {
+            val client = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            recognizer = client
+            Result.success(client)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    @Synchronized
+    override fun onDestroy() {
+        recognizer?.close()
+        recognizer = null
+        super.onDestroy()
+    }
 
     @Command
     fun status(invoke: Invoke) {
         val ret = JSObject()
-        ret.put("available", true)
+        getOrCreateRecognizer().fold(
+            onSuccess = {
+                ret.put("available", true)
+            },
+            onFailure = { error ->
+                ret.put("available", false)
+                ret.put(
+                    "reason",
+                    error.localizedMessage ?: "No se pudo inicializar ML Kit Text Recognition"
+                )
+            }
+        )
         invoke.resolve(ret)
     }
 
     @Command
     fun recognizeText(invoke: Invoke) {
         val args = invoke.parseArgs(RecognizeArgs::class.java)
+        val activeRecognizer = getOrCreateRecognizer().getOrElse { error ->
+            invoke.reject(
+                "ML Kit Text Recognition no disponible: ${error.localizedMessage ?: error.javaClass.simpleName}"
+            )
+            return
+        }
         val image = loadInputImage(args)
         if (image == null) {
             invoke.reject("No se pudo cargar la imagen para ML Kit Text Recognition v2")
             return
         }
 
-        recognizer.process(image)
+        activeRecognizer.process(image)
             .addOnSuccessListener { visionText ->
                 val blocksArray = JSArray()
                 for (block in visionText.textBlocks) {

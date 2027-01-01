@@ -43,6 +43,11 @@ impl DesktopOcrEngine {
             backend: OcrBackendKind::DesktopFallback,
             available: guard.is_some(),
             supports_spatial_boxes: true,
+            reason: if guard.is_some() {
+                None
+            } else {
+                Some("OCR nativo no disponible en escritorio sin bloques mock".to_string())
+            },
         })
     }
 
