@@ -1003,7 +1003,7 @@ fn parse_spanish_number_token(raw: &str) -> Option<f64> {
     // Rango numérico en ingrediente ("2-3 dientes de ajo") -> punto medio o límite superior; usamos primero/superior determinista
     if let Some((a, b)) = clean.split_once('-') {
         if let (Ok(va), Ok(vb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-            if va > 0.0 && vb >= va {
+            if va.is_finite() && vb.is_finite() && va > 0.0 && vb >= va {
                 return Some(vb);
             }
         }
@@ -1013,8 +1013,11 @@ fn parse_spanish_number_token(raw: &str) -> Option<f64> {
     if let Some((num_s, den_s)) = clean.split_once('/') {
         let num: f64 = num_s.trim().parse().ok()?;
         let den: f64 = den_s.trim().parse().ok()?;
-        if den > 0.0 && num > 0.0 {
-            return Some(num / den);
+        if num.is_finite() && den.is_finite() && den > 0.0 && num > 0.0 {
+            let ratio = num / den;
+            if ratio.is_finite() {
+                return Some(ratio);
+            }
         }
         return None;
     }
@@ -1682,5 +1685,81 @@ mod tests {
             .find(|i| i.canonical_food_id.as_deref() == Some("sal"))
             .expect("sal");
         assert_eq!(sal.scaling_mode, ScalingMode::SublinearSpice);
+    }
+
+    #[test]
+    fn ingredient_line_ignores_non_finite_quantities() {
+        let catalog = FoodCatalogIndex::new(vec![]);
+        for line in [
+            "2-inf g de harina",
+            "1-infinity cucharadas de sal",
+            "1e308/0.001 g de sal",
+        ] {
+            let items = parse_ingredient_line(line, &catalog).expect("parse ingredient");
+            assert!(!items.is_empty(), "expected at least one item for {line:?}");
+            for item in &items {
+                assert_eq!(
+                    item.quantity_value, None,
+                    "expected quantity_value=None for {line:?}, got {:?}",
+                    item.quantity_value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recipe_with_non_finite_quantity_text_validates() {
+        let catalog = FoodCatalogIndex::new(vec![]);
+        let mut ingredients = Vec::new();
+        for line in [
+            "2-inf g de harina",
+            "1-infinity cucharadas de sal",
+            "1e308/0.001 g de sal",
+        ] {
+            ingredients.extend(parse_ingredient_line(line, &catalog).expect("parse ingredient"));
+        }
+        let doc = RecipeDocV1 {
+            schema_version: RECIPE_SCHEMA_VERSION_V1,
+            id: "r-non-finite".to_string(),
+            title: "Caldo".to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 15,
+            cook_minutes: 30,
+            difficulty: Difficulty::Medium,
+            category: DishCategory::Main,
+            flavors: FlavorProfile {
+                sweet: 1,
+                salty: 3,
+                sour: 1,
+                bitter: 0,
+                umami: 4,
+                spicy: 1,
+            },
+            ingredients,
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Hervir.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+        assert!(
+            doc.validate().is_ok(),
+            "validate failed: {:?}",
+            doc.validate()
+        );
+    }
+
+    #[test]
+    fn ranges_and_fractions_keep_their_values() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ajo = parse_ingredient_line("2-3 dientes de ajo", &catalog).expect("parse ajo");
+        assert_eq!(ajo.len(), 1);
+        assert_eq!(ajo[0].quantity_value, Some(3.0));
+
+        let cebolla = parse_ingredient_line("1/2 cebolla", &catalog).expect("parse cebolla");
+        assert_eq!(cebolla.len(), 1);
+        assert_eq!(cebolla[0].quantity_value, Some(0.5));
     }
 }
