@@ -117,6 +117,7 @@
 
   .scan {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 1.2rem;
     padding: 1rem;
@@ -132,6 +133,7 @@
 
   .scan div {
     display: grid;
+    flex: 1 1 11rem;
     gap: 0.3rem;
   }
 
