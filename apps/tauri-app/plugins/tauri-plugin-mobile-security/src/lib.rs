@@ -9,14 +9,19 @@ pub mod models;
 mod desktop;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod mobile;
+#[cfg(any(test, feature = "simulator"))]
+mod simulated;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use desktop::{DesktopSecurityEngine, MobileSecurity};
+pub use desktop::MobileSecurity;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use mobile::MobileSecurity;
 pub use models::{
     BiometricKind, BiometricPromptRequest, MobileSecurityError, SecurityStatus, WakeLockState,
 };
+
+#[cfg(any(test, feature = "simulator"))]
+pub use simulated::DesktopSecurityEngine;
 
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{Manager, Runtime};
@@ -50,6 +55,24 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn desktop_never_approves_nor_claims_secure_storage() {
+        let security = MobileSecurity::<tauri::test::MockRuntime>::unavailable();
+        let prompt = BiometricPromptRequest::new("Abrir", "Confirma que eres tú");
+        let status = security.status().expect("status");
+        assert!(!status.biometrics_available);
+        assert!(!status.secure_storage_available);
+        assert_eq!(
+            security.confirm_biometric(&prompt),
+            Err(MobileSecurityError::NotAvailable)
+        );
+        assert_eq!(
+            security.vault_store_secret("clave", "secreto", &prompt),
+            Err(MobileSecurityError::NotAvailable)
+        );
+    }
 
     #[test]
     fn vault_roundtrip_biometric_rejection_and_cooking_mode_wakelock() {

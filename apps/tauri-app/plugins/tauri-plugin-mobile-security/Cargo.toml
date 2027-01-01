@@ -6,11 +6,18 @@ license.workspace = true
 rust-version.workspace = true
 links = "tauri-plugin-mobile-security"
 
+[features]
+# Simulador para pruebas: aprueba la huella sin pedirla. Nunca en una aplicación publicada.
+simulator = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tauri = { workspace = true, features = ["test"] }
 
 [build-dependencies]
 tauri-plugin.workspace = true
