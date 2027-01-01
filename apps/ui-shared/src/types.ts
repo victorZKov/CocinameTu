@@ -4,6 +4,8 @@
 export type Difficulty = 'easy' | 'medium' | 'hard';
 export type DishCategory = 'starter' | 'main' | 'soup' | 'dessert' | 'sauce' | 'drink';
 export type ScalingMode = 'linear' | 'sublinear_spice' | 'leavening' | 'fixed_frying';
+export type SourceType = 'ocr_photo' | 'url' | 'manual' | 'shared';
+export type ExtractionEngine = 'apple_fm' | 'gemini_nano' | 'schema_org' | 'rust_heuristic';
 export type SubstitutionGoal =
   | 'lower_fat'
   | 'gluten_free'
@@ -138,6 +140,13 @@ export interface NutritionPerServingView {
   allergens: string[];
   dietary_badges: string[];
   confidence_coverage: number;
+}
+
+export interface ParsedRecipeDraft {
+  doc: RecipeDocV1;
+  source_type: SourceType;
+  extraction_engine: ExtractionEngine;
+  nutrition: NutritionPerServingView;
 }
 
 export interface VariantSuggestionItem {
@@ -388,10 +397,18 @@ export interface RecetarioBackend {
   readQrPhoto?(width: number, height: number, lumaB64: string): Promise<string>;
   listRecipes(): Promise<RecipeCardItem[]>;
   searchHybrid(query: string, quickFilter?: string | null): Promise<HybridSearchResponse>;
-  captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem>;
-  /** Lee el texto de una foto con el OCR del dispositivo. Ausente donde no hay OCR nativo (web). */
+  /** Analiza texto pegado o leído de una foto y devuelve un borrador revisable sin guardar. */
+  parseCapture(rawOcrText: string): Promise<ParsedRecipeDraft>;
+  /** Lee el texto de una foto con el OCR del dispositivo. Ausente donde no hay OCR nativo (web o escritorio). */
   recognizePhoto?(jpegBase64: string): Promise<string>;
-  importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem>;
+  /** Analiza una página web o código HTML y devuelve un borrador revisable sin guardar. */
+  parseHtml(urlOrHtml: string): Promise<ParsedRecipeDraft>;
+  /** Valida y guarda un borrador revisado en el recetario. */
+  saveRecipe(
+    doc: RecipeDocV1,
+    sourceType: SourceType,
+    extractionEngine?: ExtractionEngine,
+  ): Promise<RecipeCardItem>;
   scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe>;
   analyzeNutrition(recipe: RecipeDocV1): Promise<NutritionPerServingView>;
   suggestVariants(recipe: RecipeDocV1, goal: SubstitutionGoal): Promise<VariantSuggestionItem[]>;

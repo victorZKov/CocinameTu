@@ -3,7 +3,13 @@
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
   import { photoToJpeg } from '../photo.js';
-  import type { AddWay, RecetarioBackend, RecipeCardItem, WrittenRecipe } from '../types.js';
+  import type {
+    AddWay,
+    ParsedRecipeDraft,
+    RecetarioBackend,
+    RecipeCardItem,
+    WrittenRecipe,
+  } from '../types.js';
   import { userMessage } from '../userMessage.js';
 
   interface Props {
@@ -44,11 +50,15 @@
   });
   let busy = $state(false);
   let error = $state('');
+  let draft = $state<ParsedRecipeDraft | null>(null);
+  let draftNote = $state('');
 
   $effect(() => {
     void way;
     void step;
     error = '';
+    draft = null;
+    draftNote = '';
     window.scrollTo(0, 0);
   });
 
@@ -94,6 +104,49 @@
     }
   }
 
+  async function previewParsed(
+    fallback: string,
+    action: () => Promise<ParsedRecipeDraft>,
+  ): Promise<void> {
+    busy = true;
+    error = '';
+    try {
+      const parsed = await action();
+      draft = parsed;
+      draftNote = parsed.doc.author_note ?? '';
+      window.scrollTo(0, 0);
+    } catch (err) {
+      error = userMessage(err, fallback);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function saveDraft(event: SubmitEvent): Promise<void> {
+    event.preventDefault();
+    if (!draft || busy) return;
+    const currentDraft = draft;
+    const cleanedIngredients = currentDraft.doc.ingredients
+      .map((ing) => ({ ...ing, display_text: ing.display_text.trim() }))
+      .filter((ing) => ing.display_text !== '');
+    const cleanedSteps = currentDraft.doc.steps
+      .map((s) => ({ ...s, instruction: s.instruction.trim() }))
+      .filter((s) => s.instruction !== '')
+      .map((s, idx) => ({ ...s, step_number: idx + 1 }));
+
+    const docToSave = {
+      ...currentDraft.doc,
+      title: currentDraft.doc.title.trim(),
+      author_note: draftNote.trim() ? draftNote.trim() : null,
+      ingredients: cleanedIngredients,
+      steps: cleanedSteps,
+    };
+
+    await save('Los datos de la receta no son válidos. Revísalos antes de guardar.', () =>
+      backend.saveRecipe(docToSave, currentDraft.source_type, currentDraft.extraction_engine),
+    );
+  }
+
   function submit(event: SubmitEvent): void {
     event.preventDefault();
     if (busy || !canContinue) return;
@@ -101,11 +154,11 @@
       if (step < WRITE_STEPS - 1) onGo('write', step + 1);
       else void save(NOT_UNDERSTOOD, () => backend.saveWrittenRecipe(written, null));
     } else if (way === 'web') {
-      void save('No hemos encontrado una receta en esa página.', () =>
-        backend.importFromHtmlOrUrl(address.trim()),
+      void previewParsed('No hemos encontrado una receta en esa página.', () =>
+        backend.parseHtml(address.trim()),
       );
     } else {
-      void save(NOT_UNDERSTOOD, () => backend.captureFromOcrText(text.trim()));
+      void previewParsed(NOT_UNDERSTOOD, () => backend.parseCapture(text.trim()));
     }
   }
 </script>
@@ -172,6 +225,71 @@
       {/if}
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
     {/if}
+  {:else if draft}
+    <form class="page" onsubmit={saveDraft}>
+      <h1>Revisa la receta antes de guardar</h1>
+      <p class="lead">
+        {Math.round(draft.nutrition.kcal)} kcal por ración{draft.nutrition.dietary_badges.length > 0
+          ? ` · ${draft.nutrition.dietary_badges.join(' · ')}`
+          : ''}
+      </p>
+
+      <div class="field">
+        <label for="d-title">Nombre del plato</label>
+        <input id="d-title" type="text" required maxlength="140" bind:value={draft.doc.title} />
+      </div>
+
+      <PeopleStepper
+        value={draft.doc.servings_base}
+        onChange={(n) => {
+          if (draft) draft = { ...draft, doc: { ...draft.doc, servings_base: n } };
+        }}
+      />
+
+      <div class="field">
+        <h2>Ingredientes</h2>
+        {#each draft.doc.ingredients as ing (ing.id)}
+          <input
+            type="text"
+            aria-label={`Ingrediente ${ing.display_text}`}
+            bind:value={ing.display_text}
+          />
+        {/each}
+      </div>
+
+      <div class="field">
+        <h2>Pasos</h2>
+        {#each draft.doc.steps as stepItem (stepItem.step_number)}
+          <textarea
+            rows="2"
+            aria-label={`Paso ${stepItem.step_number}`}
+            bind:value={stepItem.instruction}
+          ></textarea>
+        {/each}
+      </div>
+
+      <div class="field">
+        <label for="d-note">Truco (si tiene)</label>
+        <textarea id="d-note" rows="2" bind:value={draftNote}></textarea>
+      </div>
+
+      {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+
+      <button type="submit" class="btn-pill btn-primary-tangerine main-action" disabled={busy}>
+        {busy ? 'Guardando…' : 'Guardar la receta'}
+      </button>
+      <button
+        type="button"
+        class="btn-pill btn-plain wide"
+        disabled={busy}
+        onclick={() => {
+          draft = null;
+          error = '';
+        }}
+      >
+        Volver a editar
+      </button>
+    </form>
   {:else}
     <form class="page" onsubmit={submit}>
       {#if way === 'write'}
@@ -257,10 +375,10 @@
           Un momento…
         {:else if way === 'write' && step < WRITE_STEPS - 1}
           Siguiente
-        {:else if way === 'web'}
-          Copiar la receta
-        {:else}
+        {:else if way === 'write'}
           Guardar la receta
+        {:else}
+          Revisar la receta
         {/if}
       </button>
 

@@ -74,8 +74,8 @@ describe('protection of corrupt or unreadable web vault', () => {
     expect(backend.getVaultState().vaultCorruptOrUnreadable).toBe(true);
     expect(writeEncryptedVaultBytes).not.toHaveBeenCalled();
 
-    // Capturing a recipe while unreadable must not overwrite the stored vault bytes.
-    await backend.captureFromOcrText('Tortilla de patatas');
+    // Saving a recipe while unreadable must not overwrite the stored vault bytes.
+    await backend.saveRecipe(sampleCard('new-1', 'Tortilla nueva').doc, 'manual');
     expect(writeEncryptedVaultBytes).not.toHaveBeenCalled();
     expect(storedBytes).toEqual(originalCorruptBytes);
 

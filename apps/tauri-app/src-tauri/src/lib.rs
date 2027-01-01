@@ -134,6 +134,15 @@ pub struct RecipeCardDto {
     pub variant_of_recipe_id: Option<String>,
 }
 
+/// Borrador interpretado sin guardar en SQLite, para revisión del usuario antes de persistir.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedRecipeDraftDto {
+    pub doc: RecipeDocV1,
+    pub source_type: SourceType,
+    pub extraction_engine: ExtractionEngine,
+    pub nutrition: NutritionPerServingDto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchDetectedFiltersDto {
     pub max_minutes: Option<u16>,
@@ -519,18 +528,19 @@ impl TauriCoreState {
         })
     }
 
-    pub fn capture_from_ocr_text(
+    /// Interpreta texto OCR o pegado devolviendo el borrador y su análisis nutricional sin escribir en SQLite.
+    pub fn parse_capture(
         &self,
         raw_text: &str,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        self.capture_from_ocr_text_with_assistant(raw_text, None)
+    ) -> Result<ParsedRecipeDraftDto, TauriBoundaryError> {
+        self.parse_capture_with_assistant(raw_text, None)
     }
 
-    pub fn capture_from_ocr_text_with_assistant(
+    pub fn parse_capture_with_assistant(
         &self,
         raw_text: &str,
         assistant: Option<&dyn OnDeviceAssistant>,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+    ) -> Result<ParsedRecipeDraftDto, TauriBoundaryError> {
         let (catalog_index, substitutions) = {
             let guard = self
                 .inner
@@ -545,16 +555,49 @@ impl TauriCoreState {
         let orchestrated = match assistant {
             Some(ai) => LocalAiOrchestrator::new(
                 BorrowedOnDeviceAssistant(ai),
-                catalog_index,
+                Arc::clone(&catalog_index),
                 substitutions,
             )
             .structure_ocr_with_fallback(raw_text),
-            None => {
-                LocalAiOrchestrator::new(UnavailableOnDeviceAssistant, catalog_index, substitutions)
-                    .structure_ocr_with_fallback(raw_text)
-            }
+            None => LocalAiOrchestrator::new(
+                UnavailableOnDeviceAssistant,
+                Arc::clone(&catalog_index),
+                substitutions,
+            )
+            .structure_ocr_with_fallback(raw_text),
         }
         .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+
+        let nutrition = compute_nutrition_dto(&orchestrated.doc, &catalog_index)?;
+        Ok(ParsedRecipeDraftDto {
+            doc: orchestrated.doc,
+            source_type: SourceType::OcrPhoto,
+            extraction_engine: orchestrated.engine_used,
+            nutrition,
+        })
+    }
+
+    /// Valida, guarda e indexa un documento recibido del frontend tras la revisión del usuario.
+    pub fn save_recipe(
+        &self,
+        doc: RecipeDocV1,
+        source_type: SourceType,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let default_engine = match source_type {
+            SourceType::Url => ExtractionEngine::SchemaOrg,
+            _ => ExtractionEngine::RustHeuristic,
+        };
+        self.save_recipe_with_engine(doc, source_type, default_engine)
+    }
+
+    pub fn save_recipe_with_engine(
+        &self,
+        doc: RecipeDocV1,
+        source_type: SourceType,
+        extraction_engine: ExtractionEngine,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        doc.validate()
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
 
         let mut guard = self
             .inner
@@ -571,11 +614,27 @@ impl TauriCoreState {
             db,
             catalog_index,
             embedder,
-            orchestrated.doc,
-            SourceType::OcrPhoto,
-            orchestrated.engine_used,
+            doc,
+            source_type,
+            extraction_engine,
         )?;
         Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn capture_from_ocr_text(
+        &self,
+        raw_text: &str,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        self.capture_from_ocr_text_with_assistant(raw_text, None)
+    }
+
+    pub fn capture_from_ocr_text_with_assistant(
+        &self,
+        raw_text: &str,
+        assistant: Option<&dyn OnDeviceAssistant>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let draft = self.parse_capture_with_assistant(raw_text, assistant)?;
+        self.save_recipe_with_engine(draft.doc, draft.source_type, draft.extraction_engine)
     }
 
     /// Campos de una receta guardada, para corregirla.
@@ -729,29 +788,29 @@ impl TauriCoreState {
         Ok(())
     }
 
-    pub fn import_from_html(&self, raw_html: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let doc = import_recipe_from_html(raw_html, &guard.catalog_index)
+    /// Interpreta HTML `schema.org/Recipe` devolviendo el borrador y su análisis nutricional sin persistir.
+    pub fn parse_html(&self, raw_html: &str) -> Result<ParsedRecipeDraftDto, TauriBoundaryError> {
+        let catalog_index = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            Arc::clone(&guard.catalog_index)
+        };
+        let doc = import_recipe_from_html(raw_html, &catalog_index)
             .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
-        let CoreInner {
-            ref mut db,
-            ref catalog_index,
-            ref embedder,
-            ref cover_images,
-            ..
-        } = *guard;
-        let stored = save_and_index_recipe(
-            db,
-            catalog_index,
-            embedder,
+        let nutrition = compute_nutrition_dto(&doc, &catalog_index)?;
+        Ok(ParsedRecipeDraftDto {
             doc,
-            SourceType::Url,
-            ExtractionEngine::SchemaOrg,
-        )?;
-        Ok(map_stored_to_card(stored, cover_images))
+            source_type: SourceType::Url,
+            extraction_engine: ExtractionEngine::SchemaOrg,
+            nutrition,
+        })
+    }
+
+    pub fn import_from_html(&self, raw_html: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let draft = self.parse_html(raw_html)?;
+        self.save_recipe_with_engine(draft.doc, draft.source_type, draft.extraction_engine)
     }
 
     pub fn scale_recipe(
@@ -768,38 +827,14 @@ impl TauriCoreState {
         &self,
         recipe: &RecipeDocV1,
     ) -> Result<NutritionPerServingDto, TauriBoundaryError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let report = analyze_recipe_nutrition(recipe, &guard.catalog_index)
-            .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
-        let dietary_badges = report
-            .dietary_flags
-            .iter()
-            .map(|f| match f.as_str() {
-                "gluten_free" => "100 % Sin gluten".to_string(),
-                "lactose_free" => "100 % Sin lactosa".to_string(),
-                "egg_free" => "Sin huevo".to_string(),
-                other => other.to_string(),
-            })
-            .collect();
-        Ok(NutritionPerServingDto {
-            kcal: report.per_serving.kcal,
-            protein_g: report.per_serving.protein_g,
-            carbs_g: report.per_serving.carbs_g,
-            sugars_g: report.per_serving.sugars_g,
-            fat_g: report.per_serving.fat_g,
-            saturated_fat_g: report.per_serving.saturated_fat_g,
-            fiber_g: report.per_serving.fiber_g,
-            sodium_mg: report.per_serving.sodium_mg,
-            protein_ring_fraction: report.protein_ring_fraction,
-            carbs_ring_fraction: report.carbs_ring_fraction,
-            fat_ring_fraction: report.fat_ring_fraction,
-            allergens: report.allergens,
-            dietary_badges,
-            confidence_coverage: report.confidence_coverage,
-        })
+        let catalog_index = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            Arc::clone(&guard.catalog_index)
+        };
+        compute_nutrition_dto(recipe, &catalog_index)
     }
 
     pub fn suggest_variants(
@@ -1972,6 +2007,40 @@ fn save_and_index_recipe(
 }
 
 /// Calcula la nutrición y las etiquetas dietéticas de una receta y prepara su escritura en SQLite.
+fn compute_nutrition_dto(
+    recipe: &RecipeDocV1,
+    catalog_index: &FoodCatalogIndex,
+) -> Result<NutritionPerServingDto, TauriBoundaryError> {
+    let report = analyze_recipe_nutrition(recipe, catalog_index)
+        .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+    let dietary_badges = report
+        .dietary_flags
+        .iter()
+        .map(|f| match f.as_str() {
+            "gluten_free" => "100 % Sin gluten".to_string(),
+            "lactose_free" => "100 % Sin lactosa".to_string(),
+            "egg_free" => "Sin huevo".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    Ok(NutritionPerServingDto {
+        kcal: report.per_serving.kcal,
+        protein_g: report.per_serving.protein_g,
+        carbs_g: report.per_serving.carbs_g,
+        sugars_g: report.per_serving.sugars_g,
+        fat_g: report.per_serving.fat_g,
+        saturated_fat_g: report.per_serving.saturated_fat_g,
+        fiber_g: report.per_serving.fiber_g,
+        sodium_mg: report.per_serving.sodium_mg,
+        protein_ring_fraction: report.protein_ring_fraction,
+        carbs_ring_fraction: report.carbs_ring_fraction,
+        fat_ring_fraction: report.fat_ring_fraction,
+        allergens: report.allergens,
+        dietary_badges,
+        confidence_coverage: report.confidence_coverage,
+    })
+}
+
 fn prepare_save_input(
     catalog_index: &FoodCatalogIndex,
     doc: RecipeDocV1,
@@ -2264,11 +2333,12 @@ pub mod commands {
 
     use super::{
         BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
-        CocinaFileExportDto, CompiledBookDownloadDto, ExportedBackupDto, HybridSearchResponseDto,
-        ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
-        LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto, PrintQuoteDto, RecipeCardDto,
-        RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, TauriBoundaryError,
-        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
+        CocinaFileExportDto, CompiledBookDownloadDto, ExportedBackupDto, ExtractionEngine,
+        HybridSearchResponseDto, ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto,
+        ImportSourceDto, LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto,
+        ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, ScaledRecipe,
+        ShareLinkDto, ShareRequestDto, SourceType, TauriBoundaryError, TauriCoreState, TrimSize,
+        VariantSuggestionDto, WrittenRecipe, BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -2298,19 +2368,29 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn cmd_capture_ocr<R: Runtime>(
+    pub async fn cmd_parse_capture<R: Runtime>(
         app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         raw_ocr_text: String,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+    ) -> Result<ParsedRecipeDraftDto, TauriBoundaryError> {
         let core = TauriCoreState::clone(&state);
         run_blocking(move || {
-            core.capture_from_ocr_text_with_assistant(
-                &raw_ocr_text,
-                Some(app.local_ai().assistant()),
-            )
+            core.parse_capture_with_assistant(&raw_ocr_text, Some(app.local_ai().assistant()))
         })
         .await
+    }
+
+    #[tauri::command]
+    pub fn cmd_save_recipe(
+        state: State<'_, TauriCoreState>,
+        doc: RecipeDocV1,
+        source_type: SourceType,
+        extraction_engine: Option<ExtractionEngine>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        match extraction_engine {
+            Some(engine) => state.save_recipe_with_engine(doc, source_type, engine),
+            None => state.save_recipe(doc, source_type),
+        }
     }
 
     #[tauri::command]
@@ -2364,16 +2444,16 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn cmd_import_html(
+    pub async fn cmd_parse_html(
         state: State<'_, TauriCoreState>,
         raw_html: String,
-    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+    ) -> Result<ParsedRecipeDraftDto, TauriBoundaryError> {
         let html = match super::sharing::web_page_url(&raw_html) {
             Some(url) => super::sharing::download_web_page(&url).await?,
             None => raw_html,
         };
         let core = TauriCoreState::clone(&state);
-        run_blocking(move || core.import_from_html(&html)).await
+        run_blocking(move || core.parse_html(&html)).await
     }
 
     #[tauri::command]
@@ -3742,5 +3822,81 @@ mod tests {
             matches!(err, TauriBoundaryError::NativeImageOcrUnavailableOnDesktop),
             "esperado NativeImageOcrUnavailableOnDesktop, recibido {err:?}"
         );
+    }
+
+    #[test]
+    fn parse_capture_does_not_persist_until_saved() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let count_before = state.list_recipes().expect("list before").len();
+
+        let mut draft = state
+            .parse_capture(
+                "Sopa castellana rápida (4 personas)\nIngredientes:\n- 4 dientes de ajo\n- 100 g de pan\nPreparación:\n1. Sofreír el ajo y cocer 15 minutos.",
+            )
+            .expect("parse_capture");
+        assert_eq!(draft.source_type, SourceType::OcrPhoto);
+        assert_eq!(
+            state.list_recipes().expect("list after parse").len(),
+            count_before,
+            "parse_capture no debe escribir en SQLite"
+        );
+
+        let mut invalid = draft.doc.clone();
+        invalid.title.clear();
+        assert!(matches!(
+            state.save_recipe(invalid, draft.source_type),
+            Err(TauriBoundaryError::Domain(_))
+        ));
+        assert_eq!(
+            state.list_recipes().expect("list after invalid").len(),
+            count_before
+        );
+
+        draft.doc.title = "Sopa castellana revisada".to_string();
+        let saved = state
+            .save_recipe(draft.doc, draft.source_type)
+            .expect("save_recipe");
+        assert_eq!(saved.doc.title, "Sopa castellana revisada");
+        assert_eq!(
+            state.list_recipes().expect("list after save").len(),
+            count_before + 1
+        );
+        let search = state
+            .search_hybrid("castellana")
+            .expect("search after save");
+        assert!(search.items.iter().any(|r| r.doc.id == saved.doc.id));
+    }
+
+    #[test]
+    fn parse_html_does_not_persist_until_saved() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let count_before = state.list_recipes().expect("list before").len();
+        let html = r#"<!doctype html><html><head><script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"Recipe","name":"Pisto manchego web",
+         "recipeYield":"4","prepTime":"PT10M","cookTime":"PT25M",
+         "recipeIngredient":["2 calabacines","400 g de tomate triturado"],
+         "recipeInstructions":[{"@type":"HowToStep","text":"Pochar las verduras 25 minutos."}]}
+        </script></head><body></body></html>"#;
+
+        let mut draft = state.parse_html(html).expect("parse_html");
+        assert_eq!(draft.source_type, SourceType::Url);
+        assert_eq!(draft.extraction_engine, ExtractionEngine::SchemaOrg);
+        assert_eq!(
+            state.list_recipes().expect("list after parse_html").len(),
+            count_before,
+            "parse_html no debe escribir en SQLite"
+        );
+
+        draft.doc.title = "Pisto manchego revisado".to_string();
+        let saved = state
+            .save_recipe_with_engine(draft.doc, draft.source_type, draft.extraction_engine)
+            .expect("save_recipe");
+        assert_eq!(saved.doc.title, "Pisto manchego revisado");
+        assert_eq!(
+            state.list_recipes().expect("list after save").len(),
+            count_before + 1
+        );
+        let search = state.search_hybrid("pisto").expect("search after save");
+        assert!(search.items.iter().any(|r| r.doc.id == saved.doc.id));
     }
 }

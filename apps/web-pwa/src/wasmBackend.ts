@@ -6,6 +6,7 @@ import type {
   CocinaFileExport,
   CompiledBookDownload,
   DishCategory,
+  ExtractionEngine,
   HybridSearchResponse,
   ImportDecision,
   ImportPreview,
@@ -14,6 +15,7 @@ import type {
   ImportSource,
   NutritionPerServingView,
   OfflineQrView,
+  ParsedRecipeDraft,
   PrintQuoteView,
   RecetarioBackend,
   RecipeCardItem,
@@ -23,6 +25,7 @@ import type {
   ShareLinkRequest,
   ShareLinkView,
   ShareRequest,
+  SourceType,
   SubstitutionGoal,
   VariantSuggestionItem,
   WrittenRecipe,
@@ -61,6 +64,8 @@ import initWasm, {
   wasm_open_active_sync_delta,
   wasm_open_device_vault,
   wasm_open_share_link,
+  wasm_parse_capture_draft,
+  wasm_parse_html_draft,
   wasm_parse_ocr_recipe,
   wasm_preview_import,
   wasm_scale_recipe_json,
@@ -864,26 +869,36 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
   }
 
-  async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
+  async parseCapture(rawOcrText: string): Promise<ParsedRecipeDraft> {
     await this.ensureOpened();
-    const docJson = this.deps.parseOcrRecipe(rawOcrText, CATALOG_JSON);
-    const card = this.buildRecipeCard(docJson);
-    this.recipes = [card, ...this.recipes];
-    await this.persistIfConfigured();
-    this.notifyState();
-    await this.pushSyncDeltaIfLinked([card.doc]);
-    return card;
+    try {
+      return JSON.parse(wasm_parse_capture_draft(rawOcrText, CATALOG_JSON)) as ParsedRecipeDraft;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido interpretar el texto de la receta.');
+    }
   }
 
-  async importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem> {
+  async parseHtml(urlOrHtml: string): Promise<ParsedRecipeDraft> {
     await this.ensureOpened();
-    let docJson: string;
     try {
-      docJson = wasm_import_recipe_from_html(urlOrHtml, CATALOG_JSON);
+      return JSON.parse(wasm_parse_html_draft(urlOrHtml, CATALOG_JSON)) as ParsedRecipeDraft;
     } catch (err) {
       throw wasmFailure(err, 'No hemos encontrado una receta en ese código HTML.');
     }
-    const card = this.buildRecipeCard(docJson);
+  }
+
+  async saveRecipe(
+    doc: RecipeDocV1,
+    _sourceType: SourceType,
+    _extractionEngine?: ExtractionEngine,
+  ): Promise<RecipeCardItem> {
+    await this.ensureOpened();
+    let card: RecipeCardItem;
+    try {
+      card = this.buildRecipeCard(JSON.stringify(doc));
+    } catch (err) {
+      throw wasmFailure(err, 'Los datos de la receta no son válidos.');
+    }
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
     this.notifyState();

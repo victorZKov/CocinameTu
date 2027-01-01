@@ -17,7 +17,8 @@ use recetario_crypto::{
 };
 use recetario_domain::{
     extract_explicit_filters, normalize_search_text, recipe_matches_filters, CulinarySubstitution,
-    DishCategory, DomainError, FoodCatalogEntry, RecipeDocV1, SubstitutionGoal,
+    DishCategory, DomainError, ExtractionEngine, FoodCatalogEntry, RecipeDocV1, SourceType,
+    SubstitutionGoal,
 };
 use recetario_heuristic_nlp::{
     build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
@@ -246,6 +247,94 @@ pub fn scale_recipe_json_core(
     let doc: RecipeDocV1 = serde_json::from_str(recipe_json)?;
     let scaled = doc.scale(target_servings)?;
     Ok(serde_json::to_string(&scaled)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WasmNutritionPerServing {
+    pub kcal: f64,
+    pub protein_g: f64,
+    pub carbs_g: f64,
+    pub sugars_g: f64,
+    pub fat_g: f64,
+    pub saturated_fat_g: f64,
+    pub fiber_g: f64,
+    pub sodium_mg: f64,
+    pub allergens: Vec<String>,
+    pub dietary_badges: Vec<String>,
+    pub confidence_coverage: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WasmParsedRecipeDraft {
+    pub doc: RecipeDocV1,
+    pub source_type: SourceType,
+    pub extraction_engine: ExtractionEngine,
+    pub nutrition: WasmNutritionPerServing,
+}
+
+fn build_draft_for_doc(
+    doc: RecipeDocV1,
+    source_type: SourceType,
+    extraction_engine: ExtractionEngine,
+    catalog: &FoodCatalogIndex,
+) -> Result<WasmParsedRecipeDraft, WasmWebError> {
+    let report = analyze_recipe_nutrition(&doc, catalog)?;
+    let dietary_badges = report
+        .dietary_flags
+        .iter()
+        .map(|f| match f.as_str() {
+            "gluten_free" => "100 % Sin gluten".to_string(),
+            "lactose_free" => "100 % Sin lactosa".to_string(),
+            "egg_free" => "Sin huevo".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    Ok(WasmParsedRecipeDraft {
+        doc,
+        source_type,
+        extraction_engine,
+        nutrition: WasmNutritionPerServing {
+            kcal: report.per_serving.kcal,
+            protein_g: report.per_serving.protein_g,
+            carbs_g: report.per_serving.carbs_g,
+            sugars_g: report.per_serving.sugars_g,
+            fat_g: report.per_serving.fat_g,
+            saturated_fat_g: report.per_serving.saturated_fat_g,
+            fiber_g: report.per_serving.fiber_g,
+            sodium_mg: report.per_serving.sodium_mg,
+            allergens: report.allergens,
+            dietary_badges,
+            confidence_coverage: report.confidence_coverage,
+        },
+    })
+}
+
+/// Analiza texto OCR o pegado devolviendo un borrador `WasmParsedRecipeDraft` sin persistir nada.
+pub fn parse_capture_draft_core(
+    raw_ocr_text: &str,
+    catalog_json: &str,
+) -> Result<String, WasmWebError> {
+    let catalog = sharing::catalog_index(catalog_json)?;
+    let doc = parse_ocr_recipe(raw_ocr_text, &catalog)?;
+    let draft = build_draft_for_doc(
+        doc,
+        SourceType::OcrPhoto,
+        ExtractionEngine::RustHeuristic,
+        &catalog,
+    )?;
+    Ok(serde_json::to_string(&draft)?)
+}
+
+/// Analiza HTML crudo con `schema.org/Recipe` devolviendo `WasmParsedRecipeDraft` sin persistir nada.
+pub fn parse_html_draft_core(raw_html: &str, catalog_json: &str) -> Result<String, WasmWebError> {
+    let lower = raw_html.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(WasmWebError::WebUrlImportUnsupported);
+    }
+    let catalog = sharing::catalog_index(catalog_json)?;
+    let doc = import_recipe_from_html(raw_html, &catalog)?;
+    let draft = build_draft_for_doc(doc, SourceType::Url, ExtractionEngine::SchemaOrg, &catalog)?;
+    Ok(serde_json::to_string(&draft)?)
 }
 
 /// Estructura texto OCR o manuscrito en español desde WebAssembly usando `recetario-heuristic-nlp`.
@@ -767,6 +856,16 @@ pub fn wasm_scale_recipe_json(recipe_json: &str, target_servings: u8) -> Result<
 #[wasm_bindgen]
 pub fn wasm_parse_ocr_recipe(raw_ocr_text: &str, catalog_json: &str) -> Result<String, JsValue> {
     parse_ocr_recipe_json_core(raw_ocr_text, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_parse_capture_draft(raw_ocr_text: &str, catalog_json: &str) -> Result<String, JsValue> {
+    parse_capture_draft_core(raw_ocr_text, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_parse_html_draft(raw_html: &str, catalog_json: &str) -> Result<String, JsValue> {
+    parse_html_draft_core(raw_html, catalog_json).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]
@@ -1362,5 +1461,32 @@ mod tests {
             serde_json::from_str(&cleared_json).expect("card");
         assert_eq!(cleared_card.family_rating, None);
         assert_eq!(cleared_card.times_cooked, 2);
+    }
+
+    #[test]
+    fn parse_capture_and_html_drafts_return_nutrition_without_mutating_state() {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+        let ocr_draft_json = parse_capture_draft_core(
+            "Tortilla rápida (4 personas)\nIngredientes:\n- 4 huevos\n- 400 g de patatas\nPreparación:\n1. Cuajar 5 minutos.",
+            &catalog_json,
+        )
+        .expect("parse capture draft");
+        let ocr_draft: WasmParsedRecipeDraft =
+            serde_json::from_str(&ocr_draft_json).expect("ocr draft");
+        assert_eq!(ocr_draft.source_type, SourceType::OcrPhoto);
+        assert_eq!(ocr_draft.extraction_engine, ExtractionEngine::RustHeuristic);
+        assert!(ocr_draft.nutrition.kcal > 0.0);
+
+        let html = r#"<html><head><script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"Recipe","name":"Ensalada verde",
+         "recipeYield":"2","recipeIngredient":["200 g de tomate","30 ml de aceite de oliva"],
+         "recipeInstructions":[{"@type":"HowToStep","text":"Aliñar."}]}
+        </script></head><body></body></html>"#;
+        let html_draft_json = parse_html_draft_core(html, &catalog_json).expect("parse html draft");
+        let html_draft: WasmParsedRecipeDraft =
+            serde_json::from_str(&html_draft_json).expect("html draft");
+        assert_eq!(html_draft.source_type, SourceType::Url);
+        assert_eq!(html_draft.extraction_engine, ExtractionEngine::SchemaOrg);
+        assert_eq!(html_draft.doc.title, "Ensalada verde");
     }
 }
