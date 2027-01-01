@@ -58,27 +58,37 @@
     };
   });
 
+  function syncClocks(): void {
+    const now = Date.now();
+    for (const [key, value] of Object.entries(clocks)) {
+      if (value.endsAt === null) continue;
+      const left = Math.max(0, Math.ceil((value.endsAt - now) / 1000));
+      if (left !== value.left) value.left = left;
+      if (left === 0) {
+        value.endsAt = null;
+        ringing = Number(key);
+        startAlarm(() => (ringing = null));
+      }
+    }
+  }
+
   // Se calcula con la hora de fin y no restando segundos: así no se atrasa si el móvil se duerme.
   $effect(() => {
-    const id = setInterval(() => {
-      const now = Date.now();
-      for (const [key, value] of Object.entries(clocks)) {
-        if (value.endsAt === null) continue;
-        const left = Math.max(0, Math.ceil((value.endsAt - now) / 1000));
-        if (left !== value.left) value.left = left;
-        if (left === 0) {
-          value.endsAt = null;
-          ringing = Number(key);
-          startAlarm(() => (ringing = null));
-        }
-      }
-    }, 250);
-    return () => clearInterval(id);
+    const id = setInterval(syncClocks, 250);
+    const onVisibility = (): void => {
+      if (!document.hidden) syncClocks();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   });
 
   function toggleClock(): void {
     if (!clock) return;
     if (clock.endsAt !== null) {
+      clock.left = Math.max(0, Math.ceil((clock.endsAt - Date.now()) / 1000));
       clock.endsAt = null;
       return;
     }
@@ -89,9 +99,11 @@
 
   function addMinute(): void {
     if (!clock) return;
-    prepareAlarm();
     clock.left += 60;
-    clock.endsAt = (clock.endsAt ?? Date.now() + (clock.left - 60) * 1000) + 60_000;
+    if (clock.endsAt !== null) {
+      prepareAlarm();
+      clock.endsAt += 60_000;
+    }
   }
 
   function silence(): void {
