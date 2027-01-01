@@ -143,7 +143,12 @@ export interface NutritionPerServingView {
 export interface VariantSuggestionItem {
   rule_id: string;
   goal: SubstitutionGoal;
+  ingredient_id: string;
   ingredient_text: string;
+  matched_food_id: string;
+  replacement_food_id: string | null;
+  replacement_name_es: string | null;
+  suggested_grams: number | null;
   replacement_text_es: string;
   technique_note_es: string | null;
   attribution_note_es: string;

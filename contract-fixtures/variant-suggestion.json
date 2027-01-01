@@ -1,7 +1,12 @@
 {
   "rule_id": "sub_vegan_butter_olive_oil",
   "goal": "vegan",
+  "ingredient_id": "0195b4a2-0000-7000-8000-000000000001",
   "ingredient_text": "100 g de mantequilla",
+  "matched_food_id": "mantequilla",
+  "replacement_food_id": "aceite_oliva_suave",
+  "replacement_name_es": "aceite de oliva suave",
+  "suggested_grams": 82.0,
   "replacement_text_es": "80 ml de aceite de oliva suave",
   "technique_note_es": "Reduce la temperatura del horno 10 °C si horneas.",
   "attribution_note_es": "Adaptación vegetal clásica para repostería."

@@ -6,8 +6,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use recetario_domain::{
-    normalize_search_text, round_culinary, CulinaryRole, CulinarySubstitution, DomainError,
-    FoodCatalogEntry, IngredientItem, RecipeDocV1, SubstitutionGoal,
+    new_uuid_v7, normalize_search_text, round_culinary, CulinaryRole, CulinarySubstitution,
+    DomainError, FoodCatalogEntry, IngredientItem, RecipeDocV1, SubstitutionGoal,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -59,6 +59,9 @@ pub enum NutritionError {
 
     #[error("no se puede convertir '{unit}' a gramos sin información del alimento en el catálogo")]
     MissingCatalogDataForUnit { unit: String },
+
+    #[error("no se pudo garantizar el objetivo '{goal}' para la variante: {reason}")]
+    IncompatibleVariant { goal: String, reason: String },
 }
 
 /// Clasificación canónica de unidades culinarias en español.
@@ -831,8 +834,11 @@ pub struct NutritionReport {
 pub struct SubstitutionSuggestion {
     pub rule_id: String,
     pub target_goal: SubstitutionGoal,
+    pub ingredient_id: String,
     pub ingredient_display_text: String,
     pub matched_food_id: String,
+    pub replacement_food_id: Option<String>,
+    pub replacement_name_es: Option<String>,
     pub original_grams: Option<f64>,
     pub suggested_grams: Option<f64>,
     /// Porcentaje `[0.0, 100.0]` del nutriente objetivo que aporta el ingrediente,
@@ -841,6 +847,51 @@ pub struct SubstitutionSuggestion {
     pub fact_summary_es: String,
     pub replacement_text_es: String,
     pub technique_note_es: Option<String>,
+}
+
+/// Sugerencia seleccionada para aplicar al construir una variante culinaria.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppliedSubstitution {
+    pub rule_id: String,
+    #[serde(default)]
+    pub ingredient_id: Option<String>,
+    #[serde(default, alias = "ingredient_display_text")]
+    pub ingredient_text: String,
+    #[serde(default)]
+    pub matched_food_id: Option<String>,
+    #[serde(default)]
+    pub replacement_food_id: Option<String>,
+    #[serde(default)]
+    pub replacement_name_es: Option<String>,
+    #[serde(default)]
+    pub suggested_grams: Option<f64>,
+    pub replacement_text_es: String,
+}
+
+impl From<&SubstitutionSuggestion> for AppliedSubstitution {
+    fn from(s: &SubstitutionSuggestion) -> Self {
+        Self {
+            rule_id: s.rule_id.clone(),
+            ingredient_id: Some(s.ingredient_id.clone()),
+            ingredient_text: s.ingredient_display_text.clone(),
+            matched_food_id: Some(s.matched_food_id.clone()),
+            replacement_food_id: s.replacement_food_id.clone(),
+            replacement_name_es: s.replacement_name_es.clone(),
+            suggested_grams: s.suggested_grams,
+            replacement_text_es: s.replacement_text_es.clone(),
+        }
+    }
+}
+
+/// Sufijo determinista de título para cada objetivo de variante culinaria (única fuente de verdad).
+pub const fn variant_title_suffix(goal: SubstitutionGoal) -> &'static str {
+    match goal {
+        SubstitutionGoal::LowerFat => "Versión Ligera",
+        SubstitutionGoal::GlutenFree => "Sin Gluten",
+        SubstitutionGoal::Vegan => "Versión Vegana",
+        SubstitutionGoal::BoostUmami => "Toque Umami",
+        SubstitutionGoal::ReduceSugar => "Bajo en Azúcar",
+    }
 }
 
 /// Enriquece en sitio un ingrediente resolviendo su `canonical_food_id` y `normalized_grams` si faltan.
@@ -1080,13 +1131,17 @@ pub fn suggest_substitutions(
             let suggested_grams = contrib
                 .resolved_grams
                 .map(|g| round_culinary(g * rule.gram_ratio));
+            let spec = replacement_spec_for_rule(&rule.id, food_id);
 
             ranked_suggestions.push((
                 SubstitutionSuggestion {
                     rule_id: rule.id.clone(),
                     target_goal: goal,
+                    ingredient_id: contrib.ingredient_id.clone(),
                     ingredient_display_text: contrib.display_text.clone(),
                     matched_food_id: food_id.clone(),
+                    replacement_food_id: spec.food_id.map(str::to_string),
+                    replacement_name_es: spec.ingredient_name_es.map(str::to_string),
                     original_grams: contrib.resolved_grams,
                     suggested_grams,
                     nutrient_share_pct: share_pct,
@@ -1217,12 +1272,453 @@ fn build_fact_attribution(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReplacementSpec {
+    food_id: Option<&'static str>,
+    ingredient_name_es: Option<&'static str>,
+    preserve_food_id: bool,
+    default_ratio: f64,
+}
+
+fn replacement_spec_for_rule(rule_id: &str, matched_food_id: &str) -> ReplacementSpec {
+    match rule_id {
+        "lf_nata_yogur_evaporada" => ReplacementSpec {
+            food_id: Some("leche_evaporada"),
+            ingredient_name_es: Some("leche evaporada"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "lf_mantequilla_compota_aove" => ReplacementSpec {
+            food_id: Some("aceite_oliva_suave"),
+            ingredient_name_es: Some("aceite de oliva suave"),
+            preserve_food_id: false,
+            default_ratio: 0.85,
+        },
+        "lf_mayonesa_yogur" => ReplacementSpec {
+            food_id: Some("yogur_natural"),
+            ingredient_name_es: Some("yogur natural escurrido"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "lf_panceta_jamon" => ReplacementSpec {
+            food_id: Some("jamon_serrano"),
+            ingredient_name_es: Some("tacos magros de jamón serrano"),
+            preserve_food_id: false,
+            default_ratio: 0.65,
+        },
+        "lf_chorizo_pimenton" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("chorizo con pimentón de la Vera"),
+            preserve_food_id: true,
+            default_ratio: 0.35,
+        },
+        "lf_rol_grasa_horno" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: None,
+            preserve_food_id: true,
+            default_ratio: 0.65,
+        },
+        "gf_harina_trigo_reposteria" => ReplacementSpec {
+            food_id: Some("maicena"),
+            ingredient_name_es: Some("almidón de maíz (Maicena)"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "gf_pan_rallado" => ReplacementSpec {
+            food_id: Some("harina_garbanzo"),
+            ingredient_name_es: Some("harina de garbanzo"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "gf_pan_espesante" => ReplacementSpec {
+            food_id: Some("patata"),
+            ingredient_name_es: Some("patata cocida"),
+            preserve_food_id: false,
+            default_ratio: 0.75,
+        },
+        "gf_pasta_trigo" => ReplacementSpec {
+            food_id: Some("arroz_redondo"),
+            ingredient_name_es: Some("espirales de maíz y arroz"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "gf_salsa_soja_tamari" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("tamari certificado sin gluten"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "gf_rol_harina_general" => {
+            if matches!(
+                matched_food_id,
+                "fideos" | "cuscus" | "copos_avena" | "macarrones"
+            ) {
+                ReplacementSpec {
+                    food_id: Some("arroz_redondo"),
+                    ingredient_name_es: Some("arroz blanco redondo"),
+                    preserve_food_id: false,
+                    default_ratio: 1.0,
+                }
+            } else {
+                ReplacementSpec {
+                    food_id: Some("maicena"),
+                    ingredient_name_es: Some("almidón de maíz (Maicena)"),
+                    preserve_food_id: false,
+                    default_ratio: 1.0,
+                }
+            }
+        }
+        "vg_huevo_rebozado_reposteria" => ReplacementSpec {
+            food_id: Some("harina_garbanzo"),
+            ingredient_name_es: Some("mezcla de harina de garbanzo y agua"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "vg_leche_bebida_vegetal" => ReplacementSpec {
+            food_id: Some("bebida_avena"),
+            ingredient_name_es: Some("bebida vegetal de avena"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "vg_mantequilla_aove" => ReplacementSpec {
+            food_id: Some("aceite_oliva_suave"),
+            ingredient_name_es: Some("aceite de oliva suave"),
+            preserve_food_id: false,
+            default_ratio: 0.82,
+        },
+        "vg_carne_picada_soja_lenteja" => ReplacementSpec {
+            food_id: Some("soja_texturizada"),
+            ingredient_name_es: Some("soja texturizada hidratada"),
+            preserve_food_id: false,
+            default_ratio: 0.90,
+        },
+        "vg_miel_sirope" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("sirope de agave"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "vg_rol_lacteo_anacardo" => {
+            if matched_food_id.starts_with("leche_") {
+                ReplacementSpec {
+                    food_id: Some("bebida_avena"),
+                    ingredient_name_es: Some("bebida vegetal de avena"),
+                    preserve_food_id: false,
+                    default_ratio: 1.0,
+                }
+            } else {
+                ReplacementSpec {
+                    food_id: Some("tofu"),
+                    ingredient_name_es: Some("tofu sedoso batido"),
+                    preserve_food_id: false,
+                    default_ratio: 1.0,
+                }
+            }
+        }
+        "um_tomate_concentrado_setas" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("tomate triturado caramelizado con setas"),
+            preserve_food_id: true,
+            default_ratio: 1.0,
+        },
+        "um_agua_caldo_casero" => ReplacementSpec {
+            food_id: Some("caldo_verduras"),
+            ingredient_name_es: Some("caldo casero de verduras tostadas"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "um_sal_soja_parmesano" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("sal reducida con unas gotas de salsa de soja"),
+            preserve_food_id: true,
+            default_ratio: 0.70,
+        },
+        "um_cebolla_pochado_lento" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("cebolla pochada a fuego lento"),
+            preserve_food_id: true,
+            default_ratio: 1.0,
+        },
+        "um_champinon_dorado" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("champiñones dorados"),
+            preserve_food_id: true,
+            default_ratio: 1.0,
+        },
+        "um_rol_proteina_marinado" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: None,
+            preserve_food_id: true,
+            default_ratio: 1.0,
+        },
+        "rs_azucar_especias_reduccion" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: Some("azúcar blanco con canela"),
+            preserve_food_id: true,
+            default_ratio: 0.65,
+        },
+        "rs_azucar_platano_manzana" => ReplacementSpec {
+            food_id: Some("platano"),
+            ingredient_name_es: Some("plátano maduro machacado"),
+            preserve_food_id: false,
+            default_ratio: 1.10,
+        },
+        "rs_leche_condensada_evaporada" => ReplacementSpec {
+            food_id: Some("leche_evaporada"),
+            ingredient_name_es: Some("leche evaporada con canela y limón"),
+            preserve_food_id: false,
+            default_ratio: 0.90,
+        },
+        "rs_chocolate_cacao_puro" => ReplacementSpec {
+            food_id: Some("cacao_polvo"),
+            ingredient_name_es: Some("cacao puro desgrasado en polvo"),
+            preserve_food_id: false,
+            default_ratio: 0.90,
+        },
+        "rs_tomate_frito_natural" => ReplacementSpec {
+            food_id: Some("tomate_triturado"),
+            ingredient_name_es: Some("tomate natural triturado con zanahoria"),
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+        "rs_rol_endulzante_general" => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: None,
+            preserve_food_id: true,
+            default_ratio: 0.72,
+        },
+        _ => ReplacementSpec {
+            food_id: None,
+            ingredient_name_es: None,
+            preserve_food_id: false,
+            default_ratio: 1.0,
+        },
+    }
+}
+
+fn format_culinary_qty(v: f64) -> String {
+    let rounded = round_culinary(v);
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{:.0}", rounded.round())
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn apply_single_substitution(
+    ing: &mut IngredientItem,
+    sub: &AppliedSubstitution,
+    catalog: &FoodCatalogIndex,
+) {
+    let matched_food_id = sub
+        .matched_food_id
+        .as_deref()
+        .or(ing.canonical_food_id.as_deref())
+        .or_else(|| {
+            catalog
+                .resolve_food(&ing.display_text)
+                .map(|f| f.food_id.as_str())
+        })
+        .unwrap_or("");
+    let spec = replacement_spec_for_rule(&sub.rule_id, matched_food_id);
+
+    let effective_food_id = if spec.preserve_food_id {
+        ing.canonical_food_id
+            .clone()
+            .or_else(|| (!matched_food_id.is_empty()).then(|| matched_food_id.to_string()))
+    } else {
+        sub.replacement_food_id
+            .clone()
+            .or_else(|| spec.food_id.map(str::to_string))
+    };
+
+    let original_grams = ing.normalized_grams.or_else(|| {
+        let food = ing
+            .canonical_food_id
+            .as_deref()
+            .and_then(|id| catalog.get_by_id(id))
+            .or_else(|| catalog.resolve_food(&ing.display_text));
+        ing.quantity_value
+            .and_then(|q| convert_to_grams(q, ing.quantity_unit.as_deref(), food).ok())
+    });
+    let new_grams = sub
+        .suggested_grams
+        .or_else(|| original_grams.map(|g| round_culinary(g * spec.default_ratio)));
+
+    let effective_name = sub
+        .replacement_name_es
+        .as_deref()
+        .or(spec.ingredient_name_es)
+        .or_else(|| {
+            effective_food_id
+                .as_deref()
+                .and_then(|id| catalog.get_by_id(id))
+                .map(|f| f.name_es.as_str())
+        });
+
+    if !spec.preserve_food_id {
+        ing.canonical_food_id = effective_food_id;
+    }
+
+    if let Some(g) = new_grams {
+        ing.normalized_grams = Some(g);
+    }
+
+    if let Some(name) = effective_name {
+        if !spec.preserve_food_id {
+            if let Some(g) = new_grams {
+                ing.quantity_value = Some(g);
+                ing.quantity_unit = Some("g".to_string());
+                ing.display_text = format!("{} g de {name}", format_culinary_qty(g));
+            } else {
+                ing.display_text = name.to_string();
+            }
+        } else if let Some(q) = ing.quantity_value {
+            let scaled_q = if ing.quantity_unit.as_deref() == Some("g") {
+                new_grams.unwrap_or_else(|| round_culinary(q * spec.default_ratio))
+            } else {
+                round_culinary(q * spec.default_ratio)
+            };
+            ing.quantity_value = Some(scaled_q);
+            let qty_str = format_culinary_qty(scaled_q);
+            ing.display_text = match ing.quantity_unit.as_deref() {
+                Some(u) if !u.trim().is_empty() => format!("{qty_str} {u} de {name}"),
+                _ => format!("{qty_str} de {name}"),
+            };
+        } else if let Some(g) = new_grams {
+            ing.quantity_value = Some(g);
+            ing.quantity_unit = Some("g".to_string());
+            ing.display_text = format!("{} g de {name}", format_culinary_qty(g));
+        } else {
+            ing.display_text = name.to_string();
+        }
+    } else if (spec.default_ratio - 1.0).abs() > 1e-6 {
+        let base_name = ing
+            .canonical_food_id
+            .as_deref()
+            .and_then(|id| catalog.get_by_id(id))
+            .map(|f| f.name_es.to_lowercase());
+        if let Some(q) = ing.quantity_value {
+            let scaled_q = round_culinary(q * spec.default_ratio);
+            ing.quantity_value = Some(scaled_q);
+            if let Some(name) = base_name {
+                let qty_str = format_culinary_qty(scaled_q);
+                ing.display_text = match ing.quantity_unit.as_deref() {
+                    Some(u) if !u.trim().is_empty() => format!("{qty_str} {u} de {name}"),
+                    _ => format!("{qty_str} de {name}"),
+                };
+            }
+        }
+    }
+}
+
+/// Construye una receta variante no destructiva aplicando las sustituciones sobre los ingredientes,
+/// generando nuevos UUIDv7 y verificando restricciones estrictas de `GlutenFree` y `Vegan`.
+pub fn apply_substitutions(
+    base: &RecipeDocV1,
+    goal: SubstitutionGoal,
+    suggestions: &[AppliedSubstitution],
+    catalog: &FoodCatalogIndex,
+) -> Result<RecipeDocV1, NutritionError> {
+    let mut variant = base.clone();
+    variant.id = new_uuid_v7();
+    variant.title = format!("{} ({})", base.title, variant_title_suffix(goal));
+
+    let summary_notes = suggestions
+        .iter()
+        .map(|s| s.replacement_text_es.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if !summary_notes.is_empty() {
+        variant.author_note = Some(match variant.author_note.take() {
+            Some(prev) if !prev.trim().is_empty() => {
+                format!("{prev} | Variante: {summary_notes}")
+            }
+            _ => format!("Variante familiar: {summary_notes}"),
+        });
+    }
+
+    let mut applied_indices = BTreeSet::new();
+    for sub in suggestions {
+        let matched_idx = variant
+            .ingredients
+            .iter()
+            .enumerate()
+            .find(|(idx, ing)| {
+                !applied_indices.contains(idx)
+                    && sub
+                        .ingredient_id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && id == ing.id)
+            })
+            .or_else(|| {
+                let needle = sub.ingredient_text.trim().to_ascii_lowercase();
+                if needle.is_empty() {
+                    return None;
+                }
+                variant.ingredients.iter().enumerate().find(|(idx, ing)| {
+                    !applied_indices.contains(idx)
+                        && ing.display_text.trim().to_ascii_lowercase() == needle
+                })
+            })
+            .map(|(idx, _)| idx);
+
+        if let Some(idx) = matched_idx {
+            applied_indices.insert(idx);
+            apply_single_substitution(&mut variant.ingredients[idx], sub, catalog);
+        }
+    }
+
+    for ing in &mut variant.ingredients {
+        ing.id = new_uuid_v7();
+    }
+
+    variant.validate()?;
+
+    let report = analyze_recipe_nutrition(&variant, catalog)?;
+    if goal == SubstitutionGoal::GlutenFree && report.allergens.iter().any(|a| a == "gluten") {
+        return Err(NutritionError::IncompatibleVariant {
+            goal: goal.as_str().to_string(),
+            reason: "la receta sigue declarando gluten tras aplicar las sustituciones".to_string(),
+        });
+    }
+
+    if goal == SubstitutionGoal::Vegan {
+        let animal_allergens = ["milk", "egg", "fish", "crustaceans", "molluscs"];
+        let has_animal_allergen = report
+            .allergens
+            .iter()
+            .any(|a| animal_allergens.contains(&a.as_str()));
+        let has_animal_food = variant.ingredients.iter().any(|ing| {
+            let canonical_animal = ing
+                .canonical_food_id
+                .as_deref()
+                .and_then(|id| catalog.get_by_id(id))
+                .is_some_and(is_non_vegan_food);
+            let text_animal = catalog
+                .resolve_all_foods(&ing.display_text)
+                .into_iter()
+                .any(is_non_vegan_food);
+            canonical_animal || text_animal
+        });
+
+        if has_animal_allergen || has_animal_food {
+            return Err(NutritionError::IncompatibleVariant {
+                goal: goal.as_str().to_string(),
+                reason: "la receta sigue conteniendo ingredientes de origen animal tras aplicar las sustituciones".to_string(),
+            });
+        }
+    }
+
+    Ok(variant)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use recetario_domain::{
-        new_uuid_v7, Difficulty, DishCategory, FlavorProfile, ScalingMode, StepItem,
-    };
+    use recetario_domain::{Difficulty, DishCategory, FlavorProfile, ScalingMode, StepItem};
     use seed_builder::{default_culinary_substitutions, default_food_catalog};
 
     #[test]
