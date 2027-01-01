@@ -1113,7 +1113,20 @@ impl TauriCoreState {
             .map(|pending| pending.bundle.clone())
             .ok_or(TauriBoundaryError::StatePoisoned)?;
 
+        if decisions
+            .iter()
+            .any(|decision| decision.index >= bundle.recipes.len())
+        {
+            return Err(sharing_error(
+                "invalid_decision",
+                "Alguna decisión de importación no corresponde con ninguna receta del paquete.",
+            ));
+        }
+
         let mut result = ImportResultDto::default();
+        let mut selected_indices = Vec::with_capacity(bundle.recipes.len());
+        let mut batch_items = Vec::with_capacity(bundle.recipes.len());
+
         for (index, entry) in bundle.recipes.iter().enumerate() {
             let choice = decisions
                 .iter()
@@ -1136,17 +1149,21 @@ impl TauriCoreState {
                 ExtractionEngine::RustHeuristic,
             )?;
             input.shared_by = bundle.shared_by.clone();
+            selected_indices.push(index);
+            batch_items.push((input, resolution));
+        }
 
-            let outcome = db
-                .import_shared_recipe(&input, resolution)
-                .map_err(|err| match err {
-                    DbError::ImportConflictUnresolved { existing_title, .. } => sharing_error(
-                        "conflict_unresolved",
-                        &format!("Elige qué hacer con «{existing_title}» antes de guardar."),
-                    ),
-                    other => TauriBoundaryError::Db(other.to_string()),
-                })?;
+        let outcomes = db
+            .import_shared_recipes_batch(&batch_items)
+            .map_err(|err| match err {
+                DbError::ImportConflictUnresolved { existing_title, .. } => sharing_error(
+                    "conflict_unresolved",
+                    &format!("Elige qué hacer con «{existing_title}» antes de guardar."),
+                ),
+                other => TauriBoundaryError::Db(other.to_string()),
+            })?;
 
+        for (entry_index, outcome) in selected_indices.into_iter().zip(outcomes.into_iter()) {
             let stored: StoredRecipe = match outcome {
                 ImportOutcome::SavedNew(stored) => {
                     result.saved_new += 1;
@@ -1171,9 +1188,10 @@ impl TauriCoreState {
             };
 
             index_recipe_embedding(db, embedder, &stored)?;
-            if let Some(cover) = entry
-                .cover_webp
-                .as_deref()
+            if let Some(cover) = bundle
+                .recipes
+                .get(entry_index)
+                .and_then(|entry| entry.cover_webp.as_deref())
                 .and_then(cover_data_url_from_bytes)
             {
                 super::store_cover(media_dir.as_deref(), &stored.doc.id, &cover);
@@ -1619,5 +1637,206 @@ mod tests {
         assert_eq!(pasted.doc.title, "Garbanzos con espinacas");
 
         server.abort();
+    }
+
+    #[test]
+    fn apply_import_rolls_back_all_recipes_and_keeps_pending_import_on_second_recipe_failure() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+
+        let existing = state
+            .capture_from_ocr_text(
+                "Croquetas de jamón (4 personas)\nIngredientes:\n- 100 g de jamón serrano\n- 500 ml de leche entera\nPreparación:\n1. Cocer la bechamel 15 minutos.",
+            )
+            .expect("capture existing");
+        let count_before = state.list_recipes().expect("list").len();
+        assert_eq!(count_before, 4);
+
+        let sender = TauriCoreState::new_in_memory_seeded().expect("sender");
+        let r1 = sender
+            .capture_from_ocr_text(
+                "Gazpacho andaluz (4 personas)\nIngredientes:\n- 500 g de tomate\n- 30 ml de aceite de oliva\nPreparación:\n1. Triturar todo 3 minutos.",
+            )
+            .expect("capture r1");
+        let r2_conflict = sender
+            .capture_from_ocr_text(
+                "Croquetas de jamón (4 personas)\nIngredientes:\n- 200 g de jamón serrano\n- 600 ml de leche entera\nPreparación:\n1. Cocer la bechamel 20 minutos.",
+            )
+            .expect("capture r2");
+        let r3 = sender
+            .capture_from_ocr_text(
+                "Arroz con leche (4 personas)\nIngredientes:\n- 200 g de arroz\n- 1000 ml de leche entera\nPreparación:\n1. Cocer a fuego suave 40 minutos.",
+            )
+            .expect("capture r3");
+
+        let bundle = SharedPackView {
+            bundle_title: Some("Paquete de prueba".to_string()),
+            shared_by: Some("Tía Pili".to_string()),
+            exported_at: 1_700_000_000,
+            recipes: vec![
+                SharedRecipeView {
+                    doc: r1.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: r2_conflict.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: r3.doc.clone(),
+                    cover_data_url: None,
+                },
+            ],
+        }
+        .into_bundle()
+        .expect("bundle");
+
+        let preview = state.register_import_preview(bundle).expect("preview");
+        let decisions_unresolved = vec![
+            ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 1,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::Save,
+            },
+        ];
+
+        // 1. Conflicto en la 2ª receta: no guarda la 1ª y mantiene la importación pendiente.
+        let err = state
+            .apply_import(&preview.import_token, &decisions_unresolved)
+            .expect_err("unresolved second recipe must abort batch");
+        assert!(matches!(
+            err,
+            TauriBoundaryError::Sharing { ref code, .. } if code == "conflict_unresolved"
+        ));
+        assert_eq!(state.list_recipes().expect("list").len(), count_before);
+
+        // Reintento con la resolución completa: importa todo una sola vez y consume el token.
+        let decisions_resolved = vec![
+            ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 1,
+                choice: ImportChoiceDto::SaveAsFamilyVariant,
+            },
+            ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::Save,
+            },
+        ];
+        let ok = state
+            .apply_import(&preview.import_token, &decisions_resolved)
+            .expect("retry succeeds");
+        assert_eq!((ok.saved_new, ok.saved_as_variant), (2, 1));
+        assert_eq!(state.list_recipes().expect("list").len(), count_before + 3);
+        assert!(state
+            .apply_import(&preview.import_token, &decisions_resolved)
+            .is_err());
+
+        // 2. Fallo de escritura SQLite en mitad de lote (2ª receta de un paquete de 3 nuevas):
+        // hace rollback completo de la 1ª y conserva `pending_imports` para poder reintentar.
+        let b1 = sender
+            .capture_from_ocr_text(
+                "Lentejas estofadas (4 personas)\nIngredientes:\n- 300 g de lentejas\n- 100 g de zanahoria\nPreparación:\n1. Cocer 35 minutos.",
+            )
+            .expect("b1");
+        let b2 = sender
+            .capture_from_ocr_text(
+                "Fallo segunda receta (2 personas)\nIngredientes:\n- 2 huevos\nPreparación:\n1. Batir 2 minutos.",
+            )
+            .expect("b2");
+        let b3 = sender
+            .capture_from_ocr_text(
+                "Flan casero (4 personas)\nIngredientes:\n- 4 huevos\n- 500 ml de leche entera\nPreparación:\n1. Hornear al baño María 45 minutos.",
+            )
+            .expect("b3");
+        let bundle2 = SharedPackView {
+            bundle_title: Some("Segundo paquete".to_string()),
+            shared_by: Some("Abuelo".to_string()),
+            exported_at: 1_700_000_100,
+            recipes: vec![
+                SharedRecipeView {
+                    doc: b1.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: b2.doc.clone(),
+                    cover_data_url: None,
+                },
+                SharedRecipeView {
+                    doc: b3.doc.clone(),
+                    cover_data_url: None,
+                },
+            ],
+        }
+        .into_bundle()
+        .expect("bundle2");
+        let preview2 = state.register_import_preview(bundle2).expect("preview2");
+
+        {
+            let guard = state.inner.lock().expect("lock");
+            guard
+                .db
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_second_tauri_import
+                     BEFORE INSERT ON recipes
+                     WHEN NEW.title = 'Fallo segunda receta'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated sqlite write failure');
+                     END;",
+                )
+                .expect("trigger");
+        }
+
+        let all_save = vec![
+            ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 1,
+                choice: ImportChoiceDto::Save,
+            },
+            ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::Save,
+            },
+        ];
+        let write_err = state
+            .apply_import(&preview2.import_token, &all_save)
+            .expect_err("mid-batch sqlite failure must roll back");
+        assert!(matches!(write_err, TauriBoundaryError::Db(_)));
+        assert_eq!(state.list_recipes().expect("list").len(), count_before + 3);
+        {
+            let guard = state.inner.lock().expect("lock");
+            assert!(
+                guard
+                    .pending_imports
+                    .iter()
+                    .any(|p| p.token == preview2.import_token),
+                "pending_imports must retain token after failed import"
+            );
+            guard
+                .db
+                .connection()
+                .execute_batch("DROP TRIGGER temp.fail_second_tauri_import;")
+                .expect("drop trigger");
+        }
+
+        // Reintento tras desaparecer el fallo transitorio: el token sigue vivo e importa las 3.
+        let recovered = state
+            .apply_import(&preview2.import_token, &all_save)
+            .expect("retry after rollback succeeds");
+        assert_eq!(recovered.saved_new, 3);
+        assert_eq!(state.list_recipes().expect("list").len(), count_before + 6);
+        let _ = existing;
     }
 }
