@@ -197,6 +197,14 @@ pub struct PrintQuoteDto {
     pub shipping_cents: u64,
     pub total_cents: u64,
     pub estimated_delivery_days: u8,
+    #[serde(default)]
+    pub trim_size: String,
+    #[serde(default)]
+    pub paper_ppi: u16,
+    #[serde(default)]
+    pub shipping_included: bool,
+    #[serde(default)]
+    pub shipping_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -892,32 +900,79 @@ impl TauriCoreState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn quote_print_order(
         &self,
         page_count: u32,
         binding_type: BindingType,
+        trim_size: TrimSize,
+        paper_ppi: u16,
         copies: u16,
+        country_code: Option<&str>,
+        postal_code: Option<&str>,
     ) -> Result<PrintQuoteDto, TauriBoundaryError> {
+        let pages = u16::try_from(page_count).map_err(|_| {
+            TauriBoundaryError::BookEngine(format!(
+                "page_count fuera del rango admitido (16..=800): {page_count}"
+            ))
+        })?;
+        if !(16..=800).contains(&pages) {
+            return Err(TauriBoundaryError::BookEngine(format!(
+                "page_count debe estar entre 16 y 800 páginas (recibido: {pages})"
+            )));
+        }
+        if !(100..=1_200).contains(&paper_ppi) {
+            return Err(TauriBoundaryError::BookEngine(format!(
+                "paper_ppi fuera de rango (100..=1200): {paper_ppi}"
+            )));
+        }
+
+        let clean_country = country_code
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_ascii_uppercase);
+        let clean_postal = postal_code
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let has_delivery_address = clean_country.is_some() && clean_postal.is_some();
+
+        let trim_label = trim_size.label().to_string();
         let req = PrintQuoteRequest {
-            page_count: u16::try_from(page_count).unwrap_or(120).clamp(16, 800),
-            trim_size: "170x240mm".to_string(),
+            page_count: pages,
+            trim_size: trim_label.clone(),
             binding_type: binding_type.as_str().to_string(),
-            paper_ppi: 400,
-            copies: copies.max(1),
-            country_code: "ES".to_string(),
-            postal_code: "28001".to_string(),
+            paper_ppi,
+            copies,
+            country_code: clean_country.unwrap_or_else(|| "XX".to_string()),
+            postal_code: clean_postal.unwrap_or_default(),
         };
         let provider = LocalEstimatorPrintProvider;
         let q = provider
             .quote(&req)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
+
+        let (shipping_cents, total_cents, shipping_note) = if has_delivery_address {
+            (u64::from(q.shipping_cents), u64::from(q.total_cents), None)
+        } else {
+            (
+                0,
+                u64::from(q.printing_cents),
+                Some("Sin dirección de entrega: presupuesto solo de impresión".to_string()),
+            )
+        };
+
         Ok(PrintQuoteDto {
             quote_id: q.quote_id,
             currency: q.currency,
             printing_cents: u64::from(q.printing_cents),
-            shipping_cents: u64::from(q.shipping_cents),
-            total_cents: u64::from(q.total_cents),
+            shipping_cents,
+            total_cents,
             estimated_delivery_days: q.estimated_delivery_days,
+            trim_size: trim_label,
+            paper_ppi,
+            shipping_included: has_delivery_address,
+            shipping_note,
         })
     }
 
@@ -1775,7 +1830,7 @@ pub mod commands {
         ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
         LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto, PrintQuoteDto, RecipeCardDto,
         RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, TauriBoundaryError,
-        TauriCoreState, VariantSuggestionDto, WrittenRecipe,
+        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
     };
 
     #[tauri::command]
@@ -1923,13 +1978,26 @@ pub mod commands {
     }
 
     #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
     pub fn cmd_quote_print_order(
         state: State<'_, TauriCoreState>,
         page_count: u32,
         binding_type: BindingType,
         copies: u16,
+        trim_size: TrimSize,
+        paper_ppi: u16,
+        country_code: Option<String>,
+        postal_code: Option<String>,
     ) -> Result<PrintQuoteDto, TauriBoundaryError> {
-        state.quote_print_order(page_count, binding_type, copies)
+        state.quote_print_order(
+            page_count,
+            binding_type,
+            trim_size,
+            paper_ppi,
+            copies,
+            country_code.as_deref(),
+            postal_code.as_deref(),
+        )
     }
 
     #[tauri::command]
@@ -2164,7 +2232,15 @@ mod tests {
         assert!(pdfs.interior_page_count >= 4);
 
         let quote = state
-            .quote_print_order(pdfs.interior_page_count, BindingType::Hardcover, 1)
+            .quote_print_order(
+                pdfs.interior_page_count.max(16),
+                book_spec.binding_type,
+                book_spec.trim_size,
+                book_spec.paper_ppi,
+                1,
+                Some("ES"),
+                Some("46001"),
+            )
             .expect("quote");
         assert!(quote.total_cents > 0);
 
@@ -2562,5 +2638,88 @@ mod tests {
                 .any(|w| w == b"/Subtype /Image"),
             "el PDF interior de classic_family debe incluir el objeto de imagen"
         );
+    }
+
+    #[test]
+    fn print_quote_uses_book_configuration() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+
+        // 1. Pasa trim_size y paper_ppi reales del libro
+        let quote_editorial = state
+            .quote_print_order(
+                64,
+                BindingType::Hardcover,
+                TrimSize::Editorial170x240,
+                400,
+                2,
+                Some("ES"),
+                Some("46001"),
+            )
+            .expect("editorial quote");
+        assert_eq!(
+            quote_editorial.trim_size,
+            TrimSize::Editorial170x240.label()
+        );
+        assert_eq!(quote_editorial.paper_ppi, 400);
+        assert!(quote_editorial.shipping_included);
+        assert_eq!(quote_editorial.shipping_note, None);
+        assert_eq!(
+            quote_editorial.total_cents,
+            quote_editorial.printing_cents + quote_editorial.shipping_cents
+        );
+
+        let quote_a5_fr = state
+            .quote_print_order(
+                64,
+                BindingType::Hardcover,
+                TrimSize::CompactA5,
+                600,
+                2,
+                Some("FR"),
+                Some("75001"),
+            )
+            .expect("a5 fr quote");
+        assert_eq!(quote_a5_fr.trim_size, TrimSize::CompactA5.label());
+        assert_eq!(quote_a5_fr.paper_ppi, 600);
+        assert!(quote_a5_fr.shipping_included);
+        assert_ne!(quote_a5_fr.shipping_cents, quote_editorial.shipping_cents);
+
+        // 2. Sin dirección/CP: presupuesto solo de impresión, sin inventar código postal
+        let quote_no_addr = state
+            .quote_print_order(
+                64,
+                BindingType::Paperback,
+                TrimSize::Square210x210,
+                500,
+                1,
+                None,
+                None,
+            )
+            .expect("printing only quote");
+        assert_eq!(quote_no_addr.trim_size, TrimSize::Square210x210.label());
+        assert_eq!(quote_no_addr.paper_ppi, 500);
+        assert!(!quote_no_addr.shipping_included);
+        assert_eq!(quote_no_addr.shipping_cents, 0);
+        assert_eq!(quote_no_addr.total_cents, quote_no_addr.printing_cents);
+        assert!(quote_no_addr.shipping_note.is_some());
+
+        // 3. page_count fuera de rango o desbordado de u16 devuelve BookEngine error
+        for invalid_pages in [0, 15, 801, u32::MAX] {
+            let err = state
+                .quote_print_order(
+                    invalid_pages,
+                    BindingType::Hardcover,
+                    TrimSize::Editorial170x240,
+                    400,
+                    1,
+                    Some("ES"),
+                    Some("46001"),
+                )
+                .expect_err("out of range pages must fail");
+            assert!(
+                matches!(err, TauriBoundaryError::BookEngine(_)),
+                "esperado BookEngine error para {invalid_pages}, recibido {err:?}"
+            );
+        }
     }
 }
