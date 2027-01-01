@@ -64,7 +64,8 @@ WORKDIR /var/lib/cocinametu
 #   MAX_STORAGE_GB  cuota total del almacén; al superarla se purga lo caducado y, si no basta, se responde 507.
 #   SHARE_TTL_DAYS  caducidad por defecto y máxima de los enlaces compartidos (1-365).
 # Opcionales, sin valor por defecto en la imagen:
-#   PRINT_CHECKOUT_BASE_URL     URL del checkout alojado de la imprenta; sin ella se usa el estimador local.
+#   PRINT_CHECKOUT_BASE_URL     URL del checkout alojado de la imprenta; sin ella el servidor solo calcula
+#                               presupuestos, rechaza los pedidos (503) y no acepta PDF de imprenta.
 #   PRINT_CHECKOUT_MERCHANT_ID  identificador de comercio que se añade a la URL del checkout.
 #   RELAY_PUBLIC_BASE_URL       origen público con el que se construyen las URL de los PDF (https://cocinametu.es).
 #   PRINT_MAX_PDF_MB            tamaño máximo de cada PDF temporal de impresión (64).

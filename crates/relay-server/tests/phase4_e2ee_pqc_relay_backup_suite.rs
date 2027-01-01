@@ -15,10 +15,10 @@ use recetario_domain::{
     StepItem,
 };
 use recetario_relay_server::{
-    build_relay_router, InMemoryBlindStorage, IpRateLimiter, ListMailboxItemsResponse,
-    LocalEstimatorPrintProvider, PostMailboxItemResponse, PrintCheckoutRequest,
-    PrintCheckoutResponse, PrintQuoteRequest, PrintQuoteResponse, RegisterMailboxRequest,
-    RelayAppState, ShareUploadResponse, MAX_ENCRYPTED_BLOB_BYTES,
+    build_relay_router, HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter,
+    ListMailboxItemsResponse, LocalEstimatorPrintProvider, PostMailboxItemResponse,
+    PrintCheckoutRequest, PrintCheckoutResponse, PrintQuoteRequest, PrintQuoteResponse,
+    RegisterMailboxRequest, RelayAppState, ShareUploadResponse, MAX_ENCRYPTED_BLOB_BYTES,
 };
 use recetario_sync_backup::{
     export_snapshot_atomic, restore_snapshot_file_atomic, BackupError, BackupProtection,
@@ -336,10 +336,17 @@ async fn e2e_hybrid_pqt_signatures_in_wasm_rate_limiting_and_print_provider() {
         Ok(false)
     );
 
-    // 2. Verificar PrintProvider (/v1/print/quote + /v1/print/checkout) y rate-limiting
+    // 2. Verificar PrintProvider (/v1/print/quote + /v1/print/checkout) y rate-limiting.
+    // El pedido necesita una imprenta configurada: el estimador local solo calcula presupuestos.
     let strict_state = RelayAppState {
         storage: Arc::new(InMemoryBlindStorage::new()),
-        print_provider: Arc::new(LocalEstimatorPrintProvider),
+        print_provider: Arc::new(
+            HostedCheckoutPrintProvider::new(
+                "https://print.example.test/checkout",
+                "https://relay.example.test/",
+            )
+            .expect("proveedor de checkout alojado"),
+        ),
         rate_limiter: Arc::new(IpRateLimiter::new(3, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
         ..RelayAppState::new_in_memory()

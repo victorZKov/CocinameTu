@@ -13,8 +13,9 @@ use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use recetario_relay_server::{
-    build_relay_router, ApiErrorBody, IpRateLimiter, PrintCheckoutRequest, PrintCheckoutResponse,
-    PrintQuoteRequest, PrintQuoteResponse, RelayAppState,
+    build_relay_router, ApiErrorBody, HostedCheckoutPrintProvider, IpRateLimiter,
+    PrintCheckoutRequest, PrintCheckoutResponse, PrintQuoteRequest, PrintQuoteResponse,
+    RelayAppState,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,6 +27,14 @@ const BIG_DECLARED_LENGTH: usize = 50 * 1024 * 1024;
 
 fn relay(configure: impl FnOnce(&mut RelayAppState)) -> Router {
     let mut state = RelayAppState::new_in_memory();
+    // Sin imprenta configurada el relay no crea pedidos y no habría a qué subir los PDF.
+    state.print_provider = Arc::new(
+        HostedCheckoutPrintProvider::new(
+            "https://print.example.test/checkout",
+            "https://relay.example.test/",
+        )
+        .expect("proveedor de checkout alojado"),
+    );
     state.rate_limiter = Arc::new(IpRateLimiter::new(10_000, Duration::from_secs(60)));
     state.upload_rate_limiter = Arc::new(IpRateLimiter::new(10_000, Duration::from_secs(60)));
     configure(&mut state);

@@ -379,7 +379,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 | `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar | Sobre cifrado opaco + tamaño |
 | `GET /v1/mailbox/{box_id}/items` | Lista/descarga los sobres cifrados pendientes del buzón para que el dueño los descifre en local | Sobres cifrados opacos |
 | `POST /v1/print/quote` | Consulta coste de impresión + envío a través del trait `PrintProvider` (Lulu/Gelato) según páginas, formato y destino | Metadatos físicos del libro (páginas, tamaño, país) |
-| `POST /v1/print/checkout` | Inicia checkout y entrega el pedido al `PrintProvider` desacoplado | Metadatos de fabricación y URLs temporales |
+| `POST /v1/print/checkout` | Inicia checkout y entrega el pedido al `PrintProvider` desacoplado. Sin imprenta configurada (`PRINT_CHECKOUT_BASE_URL`) responde `503 print_checkout_unavailable` | Metadatos de fabricación y URLs temporales |
 | `PUT` / `GET /v1/print/files/{order_id}/{interior\|cover}.pdf` | Guarda 72 horas y sirve los PDF de un pedido de imprenta, verificando su SHA-256 | PDF del libro |
 | `DELETE /v1/mailbox/{box_id}/items/{item_id}` | Borra un sobre ya recogido si el organizador presenta el secreto del buzón | Secreto del buzón |
 

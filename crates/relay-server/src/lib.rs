@@ -319,7 +319,11 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
                 .delete(qr_sync::handle_revoke_sync_channel),
         )
         .route("/v1/print/quote", post(handle_print_quote))
-        .route("/v1/print/checkout", post(handle_print_checkout))
+        .route(
+            "/v1/print/checkout",
+            // Cada pedido reserva sitio para dos PDF: cuenta en el límite de subidas.
+            post(handle_print_checkout).layer(upload_limit.clone()),
+        )
         .route(
             "/v1/print/files/{order_id}/{file_name}",
             // Los PDF de imprenta pesan más que un blob de receta: esta ruta tiene su propio límite de cuerpo.
@@ -1046,11 +1050,19 @@ async fn handle_print_quote(
         Err(PrintProviderError::Upstream(msg)) => {
             json_error(StatusCode::BAD_GATEWAY, "print_provider_error", msg)
         }
+        Err(PrintProviderError::Unavailable(msg)) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "print_quote_unavailable",
+            msg,
+        ),
     }
 }
 
 /// `POST /v1/print/checkout` — Crea el pedido temporal y devuelve la URL de checkout del proveedor.
 /// El servidor solo guarda los hashes SHA-256 declarados de los dos PDF y la caducidad del pedido.
+///
+/// Sin imprenta configurada responde `503 print_checkout_unavailable` y no registra el pedido, de
+/// modo que `PUT /v1/print/files/...` no acepta ningún PDF.
 async fn handle_print_checkout(
     State(state): State<RelayAppState>,
     Json(req): Json<PrintCheckoutRequest>,
@@ -1070,6 +1082,13 @@ async fn handle_print_checkout(
         }
         Err(PrintProviderError::Upstream(msg)) => {
             return json_error(StatusCode::BAD_GATEWAY, "print_provider_error", msg);
+        }
+        Err(PrintProviderError::Unavailable(msg)) => {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "print_checkout_unavailable",
+                msg,
+            );
         }
     };
 
@@ -1306,6 +1325,9 @@ async fn handle_put_print_file(
 }
 
 /// `GET /v1/print/files/{order_id}/{interior|cover}.pdf` — URL temporal que descarga el proveedor de impresión.
+///
+/// Se sirve con `Content-Disposition: attachment`: el PDF no va cifrado y lo ha subido un cliente
+/// anónimo, así que el navegador lo guarda en disco en lugar de mostrarlo dentro del sitio.
 async fn handle_get_print_file(
     State(state): State<RelayAppState>,
     AxumPath((order_id, file_name)): AxumPath<(String, String)>,
@@ -1330,6 +1352,7 @@ async fn handle_get_print_file(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/pdf"),
+                (header::CONTENT_DISPOSITION, kind.attachment_disposition()),
                 (header::CACHE_CONTROL, "private, no-store"),
             ],
             bytes,

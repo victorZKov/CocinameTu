@@ -137,6 +137,14 @@ impl PrintFileKind {
         }
     }
 
+    /// Valor de `Content-Disposition` con el que se descarga este PDF.
+    pub fn attachment_disposition(self) -> &'static str {
+        match self {
+            Self::Interior => "attachment; filename=\"interior.pdf\"",
+            Self::Cover => "attachment; filename=\"cover.pdf\"",
+        }
+    }
+
     pub fn from_file_name(name: &str) -> Option<Self> {
         match name {
             "interior.pdf" => Some(Self::Interior),

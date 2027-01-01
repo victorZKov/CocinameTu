@@ -24,7 +24,8 @@ services:
       # Memoria máxima (MiB) para los datos de sincronización con navegadores vinculados, que viven
       # en memoria. Debe caber, con margen, dentro de `mem_limit`.
       RELAY_SYNC_MAX_MEMORY_MB: "256"
-      # Impresión con checkout alojado: sin PRINT_CHECKOUT_BASE_URL el servidor usa el estimador local.
+      # Impresión con checkout alojado. Sin PRINT_CHECKOUT_BASE_URL el servidor solo calcula
+      # presupuestos: POST /v1/print/checkout responde 503 y no se acepta ningún PDF de imprenta.
       # PRINT_CHECKOUT_BASE_URL: "https://checkout.imprenta.example/start"
       # PRINT_CHECKOUT_MERCHANT_ID: ""
       # PRINT_MAX_PDF_MB: "64"

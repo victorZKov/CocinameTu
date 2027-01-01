@@ -22,6 +22,10 @@ pub enum PrintProviderError {
 
     #[error("error del proveedor externo de impresión: {0}")]
     Upstream(String),
+
+    /// El adaptador no puede crear pedidos: el servidor no tiene ninguna imprenta configurada.
+    #[error("pedidos de impresión no disponibles: {0}")]
+    Unavailable(String),
 }
 
 /// Solicitud de presupuesto físico de impresión + envío (`POST /v1/print/quote`).
@@ -204,7 +208,10 @@ pub fn print_file_public_path(order_id: &str, kind: PrintFileKind) -> String {
     format!("/v1/print/files/{order_id}/{}", kind.file_name())
 }
 
-/// Proveedor local determinista de presupuestos y simulación de checkout (sin dependencia de claves privadas externas).
+/// Proveedor local determinista de presupuestos (sin dependencia de claves privadas externas).
+///
+/// Solo calcula presupuestos. No hay ninguna imprenta detrás, así que `create_checkout` no crea
+/// pedidos: devuelve `PrintProviderError::Unavailable` y el relay no registra nada ni acepta PDF.
 #[derive(Debug, Clone, Default)]
 pub struct LocalEstimatorPrintProvider;
 
@@ -223,12 +230,10 @@ impl PrintProvider for LocalEstimatorPrintProvider {
     ) -> Result<PrintCheckoutResponse, PrintProviderError> {
         validate_checkout_request(req)?;
 
-        let order_id = new_uuid_v7();
-        Ok(PrintCheckoutResponse {
-            checkout_url: format!("https://checkout.cocinametu.local/orders/{order_id}"),
-            order_id,
-            pdf_upload_ttl_seconds: PRINT_FILE_TTL_SECONDS,
-        })
+        Err(PrintProviderError::Unavailable(
+            "este servidor calcula presupuestos, pero no tiene ninguna imprenta configurada"
+                .to_string(),
+        ))
     }
 }
 
@@ -469,6 +474,15 @@ mod tests {
         assert!(matches!(
             provider.create_checkout(&non_hex_hash),
             Err(PrintProviderError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    fn local_estimator_quotes_but_never_creates_an_order() {
+        let provider = LocalEstimatorPrintProvider;
+        assert!(matches!(
+            provider.create_checkout(&checkout_request()),
+            Err(PrintProviderError::Unavailable(_))
         ));
     }
 

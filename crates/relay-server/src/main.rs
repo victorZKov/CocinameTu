@@ -220,14 +220,21 @@ async fn main() -> ExitCode {
                     // y aquí el fallo está en una URL de configuración.
                     let detail = match err {
                         PrintProviderError::InvalidSpec(msg)
-                        | PrintProviderError::Upstream(msg) => msg,
+                        | PrintProviderError::Upstream(msg)
+                        | PrintProviderError::Unavailable(msg) => msg,
                     };
                     eprintln!("Configuración de imprenta no válida: {detail}");
                     return ExitCode::from(1);
                 }
             }
         }
-        None => Arc::new(LocalEstimatorPrintProvider),
+        None => {
+            println!(
+                "Imprenta: sin PRINT_CHECKOUT_BASE_URL; se calculan presupuestos, pero \
+                 POST /v1/print/checkout responde 503 y no se aceptan PDF"
+            );
+            Arc::new(LocalEstimatorPrintProvider)
+        }
     };
 
     if let Some(ref static_dir) = config.static_dir {
