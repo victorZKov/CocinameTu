@@ -55,6 +55,30 @@ pub use sharing::{
     OfflineQrDto, ShareLinkDto, ShareRequestDto, DEFAULT_RELAY_BASE_URL, MAX_SHARE_BLOB_BYTES,
 };
 
+const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
+
+fn format_unix_to_iso8601_utc(unix_seconds: i64) -> String {
+    let days = unix_seconds.div_euclid(86_400);
+    let rem = unix_seconds.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    // Algoritmo civil_from_days (Howard Hinnant) sobre días desde 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Error tipado y serializable en la frontera IPC de Tauri (`AGENTS.md` Guardarraíl #2).
 #[derive(Debug, Clone, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
@@ -397,6 +421,9 @@ impl TauriCoreState {
 
         let device_signing_kp = HybridSigningKeypair::generate()
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let last_backup_iso = db
+            .get_app_setting(APP_SETTING_LAST_BACKUP_ISO)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
 
         Ok(Self {
             inner: Arc::new(CoreCell::new(CoreInner {
@@ -410,7 +437,7 @@ impl TauriCoreState {
                 biometric_approved: true,
                 device_signing_kp,
                 linked_browsers: Vec::new(),
-                last_backup_iso: None,
+                last_backup_iso,
                 mailboxes: HashMap::new(),
                 last_mailbox_invite: None,
                 relay_base_url: DEFAULT_RELAY_BASE_URL.to_string(),
@@ -1055,11 +1082,16 @@ impl TauriCoreState {
         drop(temp_snap);
         let bytes_b64 = BASE64_STD.encode(&raw_bytes);
 
+        let backup_iso = format_unix_to_iso8601_utc(manifest.created_at_unix);
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        guard.last_backup_iso = Some("2026-12-31T16:00:00Z".to_string());
+        guard
+            .db
+            .set_app_setting(APP_SETTING_LAST_BACKUP_ISO, &backup_iso)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        guard.last_backup_iso = Some(backup_iso);
         Ok(ExportedBackupDto {
             filename,
             bytes_b64,
@@ -2932,5 +2964,82 @@ mod tests {
             .expect("thread join")
             .expect("compile succeeds");
         assert!(compiled.interior_page_count >= 1);
+    }
+
+    fn parse_iso8601_utc_to_unix(iso: &str) -> i64 {
+        let bytes = iso.as_bytes();
+        assert_eq!(bytes.len(), 20, "ISO-8601 UTC length must be 20: {iso}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b'T');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+        assert_eq!(bytes[19], b'Z');
+
+        let year: i64 = iso[0..4].parse().expect("year");
+        let month: i64 = iso[5..7].parse().expect("month");
+        let day: i64 = iso[8..10].parse().expect("day");
+        let hour: i64 = iso[11..13].parse().expect("hour");
+        let minute: i64 = iso[14..16].parse().expect("minute");
+        let second: i64 = iso[17..19].parse().expect("second");
+
+        // days_from_civil (Howard Hinnant)
+        let y = year - if month <= 2 { 1 } else { 0 };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+
+        days * 86_400 + hour * 3_600 + minute * 60 + second
+    }
+
+    #[test]
+    fn last_backup_date_is_real_and_persisted() {
+        assert_eq!(format_unix_to_iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_unix_to_iso8601_utc(1_735_689_600),
+            "2025-01-01T00:00:00Z"
+        );
+
+        let dir = std::env::temp_dir().join(format!("rust28-backup-iso-{}", new_uuid_v7()));
+        let db_path = dir.join("recetario.sqlite");
+        let media_dir = dir.join("media");
+
+        let exported_iso = {
+            let state = TauriCoreState::open_at_path(db_path.clone(), Some(media_dir.clone()))
+                .expect("open state");
+            assert_eq!(
+                state
+                    .get_backup_status()
+                    .expect("initial status")
+                    .last_backup_iso,
+                None
+            );
+
+            let before_unix = current_unix_seconds();
+            let _exported = state
+                .export_encrypted_backup(Some("clave-segura".to_string()))
+                .expect("export backup");
+            let after_unix = current_unix_seconds();
+
+            let status = state.get_backup_status().expect("status after export");
+            let iso = status
+                .last_backup_iso
+                .expect("last_backup_iso should be populated");
+            let parsed_unix = parse_iso8601_utc_to_unix(&iso);
+            assert!(
+                (parsed_unix - before_unix).abs() < 60 && (after_unix - parsed_unix).abs() < 60,
+                "la fecha exportada {iso} ({parsed_unix}) debe estar a menos de 60s de [{before_unix}, {after_unix}]"
+            );
+            iso
+        };
+
+        let reopened =
+            TauriCoreState::open_at_path(db_path, Some(media_dir)).expect("reopen state");
+        let reopened_status = reopened.get_backup_status().expect("reopened status");
+        assert_eq!(reopened_status.last_backup_iso, Some(exported_iso));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
