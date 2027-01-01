@@ -6,6 +6,7 @@
 pub mod import;
 pub mod local_ai;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -65,6 +66,9 @@ pub enum DomainError {
 
     #[error("el ingrediente en posición {index} es inválido: {reason}")]
     InvalidIngredient { index: usize, reason: String },
+
+    #[error("identificador de ingrediente repetido '{id}' en posición {index}")]
+    DuplicateIngredientId { index: usize, id: String },
 
     #[error("la receta debe contener al menos un paso de preparación")]
     EmptySteps,
@@ -648,8 +652,15 @@ impl RecipeDocV1 {
         if self.ingredients.is_empty() {
             return Err(DomainError::EmptyIngredients);
         }
+        let mut seen_ingredient_ids = HashSet::with_capacity(self.ingredients.len());
         for (idx, ingredient) in self.ingredients.iter().enumerate() {
             ingredient.validate(idx)?;
+            if !seen_ingredient_ids.insert(ingredient.id.as_str()) {
+                return Err(DomainError::DuplicateIngredientId {
+                    index: idx,
+                    id: ingredient.id.clone(),
+                });
+            }
         }
 
         if self.steps.is_empty() {
@@ -1087,6 +1098,20 @@ mod tests {
             Err(DomainError::FlavorScoreOutOfRange {
                 dimension: "umami".to_string(),
                 score: 6
+            })
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_ingredient_ids() {
+        let mut doc = sample_recipe();
+        let dup_id = doc.ingredients[0].id.clone();
+        doc.ingredients[1].id = dup_id.clone();
+        assert_eq!(
+            doc.validate(),
+            Err(DomainError::DuplicateIngredientId {
+                index: 1,
+                id: dup_id,
             })
         );
     }
