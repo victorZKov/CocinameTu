@@ -17,6 +17,73 @@ pub const QR_PAIRING_URI_PREFIX: &str = "cocinametu://pair";
 const QR_TRANSCRIPT_DOMAIN: &[u8] = b"cocinametu-qr-pair-v1|";
 const SYNC_INNER_MAGIC: &[u8; 8] = b"CMTSYN01";
 
+/// Bytes del secreto de emparejamiento que solo viaja dentro del QR (parámetro `c`).
+pub const QR_PAIRING_SECRET_BYTES: usize = 16;
+/// Cabecera del sobre de aprobación v2, cifrado con una clave derivada del secreto del QR.
+const QR_APPROVAL_MAGIC_V2: &[u8; 8] = b"CMTQRP02";
+const QR_APPROVAL_KEY_CONTEXT: &str = "cocinametu qr pairing v2 approval key";
+const QR_APPROVAL_AAD_DOMAIN: &[u8] = b"cocinametu-qr-approval-v2|";
+const AEAD_TAG_BYTES: usize = 16;
+
+/// Secreto aleatorio de 128 bits que el navegador genera para cada sesión QR.
+///
+/// Solo se transmite por la pantalla, dentro del QR: el navegador no lo envía en ninguna petición y
+/// el relay no lo ve. El móvil cifra con él su aprobación, de modo que el navegador solo acepta la
+/// aprobación de quien ha leído el QR.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct QrPairingSecret([u8; QR_PAIRING_SECRET_BYTES]);
+
+impl QrPairingSecret {
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut raw = [0_u8; QR_PAIRING_SECRET_BYTES];
+        fill_random_bytes(&mut raw)?;
+        Ok(Self(raw))
+    }
+
+    pub fn from_base64url(s: &str) -> Result<Self, CryptoError> {
+        let mut vec = decode_base64url(s)?;
+        if vec.len() != QR_PAIRING_SECRET_BYTES {
+            let actual = vec.len();
+            vec.zeroize();
+            return Err(CryptoError::InvalidLength {
+                item: "qr_pairing_secret".to_string(),
+                expected: QR_PAIRING_SECRET_BYTES,
+                actual,
+            });
+        }
+        let mut out = [0_u8; QR_PAIRING_SECRET_BYTES];
+        out.copy_from_slice(&vec);
+        vec.zeroize();
+        Ok(Self(out))
+    }
+
+    pub fn to_base64url(&self) -> String {
+        encode_base64url(&self.0)
+    }
+
+    /// Clave AEAD del sobre de aprobación, derivada del secreto con `BLAKE3 derive_key`.
+    fn approval_key(&self) -> zeroize::Zeroizing<[u8; SYMMETRIC_KEY_BYTES]> {
+        zeroize::Zeroizing::new(blake3::derive_key(QR_APPROVAL_KEY_CONTEXT, &self.0))
+    }
+}
+
+impl std::fmt::Debug for QrPairingSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QrPairingSecret(<oculto>)")
+    }
+}
+
+/// Datos autenticados del sobre de aprobación: lo atan a la sesión y a la clave pública del navegador.
+fn approval_aad(session_id: &str, pk_hash_b64: &str) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(QR_APPROVAL_AAD_DOMAIN.len() + session_id.len() + pk_hash_b64.len() + 1);
+    out.extend_from_slice(QR_APPROVAL_AAD_DOMAIN);
+    out.extend_from_slice(session_id.as_bytes());
+    out.push(b'|');
+    out.extend_from_slice(pk_hash_b64.as_bytes());
+    out
+}
+
 /// Clave simétrica de canal E2EE `K_sync` de 256 bits (limpiada con `zeroize` al destruirse).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SyncChannelKey([u8; SYMMETRIC_KEY_BYTES]);
@@ -59,19 +126,33 @@ impl SyncChannelKey {
 }
 
 /// URI de emparejamiento QR parseada y validada antes de contactar con el relay.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `pairing_secret` no debe salir del dispositivo que ha leído el QR: no se serializa ni se envía
+/// al relay.
+#[derive(Debug, Clone)]
 pub struct ParsedQrPairingUri {
     pub session_id: String,
     pub pk_hash_b64: String,
     pub expected_pk_hash: [u8; BLAKE3_HASH_BYTES],
+    pub pairing_secret: QrPairingSecret,
 }
 
-/// Construye el payload QR compacto `cocinametu://pair?s={session_id}&h={base64url(blake3_256(pk_web))}`.
-pub fn build_qr_pairing_uri(session_id: &str, pk_web_hash_b64: &str) -> String {
-    format!("{QR_PAIRING_URI_PREFIX}?s={session_id}&h={pk_web_hash_b64}")
+/// Construye el payload QR compacto
+/// `cocinametu://pair?s={session_id}&h={base64url(blake3_256(pk_web))}&c={base64url(secreto)}`.
+pub fn build_qr_pairing_uri(
+    session_id: &str,
+    pk_web_hash_b64: &str,
+    pairing_secret: &QrPairingSecret,
+) -> String {
+    format!(
+        "{QR_PAIRING_URI_PREFIX}?s={session_id}&h={pk_web_hash_b64}&c={}",
+        pairing_secret.to_base64url()
+    )
 }
 
-/// Parsea y valida estrictamente un código QR `cocinametu://pair?s=...&h=...`.
+/// Parsea y valida estrictamente un código QR `cocinametu://pair?s=...&h=...&c=...`.
+///
+/// Un QR sin el parámetro `c` es de la versión anterior del protocolo y se rechaza.
 pub fn parse_qr_pairing_uri(uri: &str) -> Result<ParsedQrPairingUri, CryptoError> {
     let trimmed = uri.trim();
     let Some(rest) = trimmed.strip_prefix(QR_PAIRING_URI_PREFIX) else {
@@ -80,17 +161,19 @@ pub fn parse_qr_pairing_uri(uri: &str) -> Result<ParsedQrPairingUri, CryptoError
         ));
     };
     let query = rest.strip_prefix('?').ok_or_else(|| {
-        CryptoError::InvalidQrPairingUri("faltan parámetros ?s=...&h=...".to_string())
+        CryptoError::InvalidQrPairingUri("faltan parámetros ?s=...&h=...&c=...".to_string())
     })?;
 
     let mut session_id: Option<String> = None;
     let mut pk_hash_b64: Option<String> = None;
+    let mut pairing_secret_b64: Option<String> = None;
 
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
                 "s" if !v.is_empty() => session_id = Some(v.to_string()),
                 "h" if !v.is_empty() => pk_hash_b64 = Some(v.to_string()),
+                "c" if !v.is_empty() => pairing_secret_b64 = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -123,10 +206,20 @@ pub fn parse_qr_pairing_uri(uri: &str) -> Result<ParsedQrPairingUri, CryptoError
     let mut expected_pk_hash = [0_u8; BLAKE3_HASH_BYTES];
     expected_pk_hash.copy_from_slice(&raw_hash);
 
+    let mut secret_str = pairing_secret_b64.ok_or_else(|| {
+        CryptoError::InvalidQrPairingUri(
+            "parámetro 'c' (secreto de emparejamiento) ausente: el código QR es de una versión anterior"
+                .to_string(),
+        )
+    })?;
+    let pairing_secret = QrPairingSecret::from_base64url(&secret_str);
+    secret_str.zeroize();
+
     Ok(ParsedQrPairingUri {
         session_id: sid,
         pk_hash_b64: hash_str,
         expected_pk_hash,
+        pairing_secret: pairing_secret?,
     })
 }
 
@@ -202,9 +295,14 @@ pub struct QrWebEphemeralSession {
     session_id: String,
     xwing_kp: MailboxKeypair,
     pk_hash_b64: String,
+    pairing_secret: QrPairingSecret,
 }
 
-/// Canal E2EE establecido en el navegador tras verificar la firma híbrida `Ed25519 + ML-DSA-65` del móvil.
+/// Canal E2EE establecido en el navegador tras abrir una aprobación cifrada con el secreto del QR.
+///
+/// `mobile_verifying_key` es la clave con la que el móvil firmó el emparejamiento. Llega dentro de
+/// la propia aprobación, así que no es lo que autentica la aprobación: eso lo hace el secreto del
+/// QR. Quien reciba este valor puede guardarla para reconocer después al mismo móvil.
 pub struct VerifiedWebSyncChannel {
     pub channel_id: String,
     pub sync_key: SyncChannelKey,
@@ -216,10 +314,12 @@ impl QrWebEphemeralSession {
     pub fn generate(session_id: String) -> Result<Self, CryptoError> {
         let xwing_kp = MailboxKeypair::generate()?;
         let pk_hash_b64 = xwing_kp.public_key_fingerprint_b64();
+        let pairing_secret = QrPairingSecret::generate()?;
         Ok(Self {
             session_id,
             xwing_kp,
             pk_hash_b64,
+            pairing_secret,
         })
     }
 
@@ -239,19 +339,44 @@ impl QrWebEphemeralSession {
         &self.pk_hash_b64
     }
 
+    /// Texto del QR. Contiene el secreto de emparejamiento: solo debe mostrarse en pantalla, nunca
+    /// enviarse al relay.
     pub fn qr_uri(&self) -> String {
-        build_qr_pairing_uri(&self.session_id, &self.pk_hash_b64)
+        build_qr_pairing_uri(&self.session_id, &self.pk_hash_b64, &self.pairing_secret)
     }
 
-    /// Decapsula el sobre `X-Wing` enviado por el móvil y verifica obligatoriamente la firma híbrida
-    /// `Ed25519 + ML-DSA-65` sobre `(session_id || pk_web_hash || channel_id)`.
+    /// Decapsula el sobre `X-Wing` enviado por el móvil, descifra la aprobación con la clave derivada
+    /// del secreto del QR y verifica la firma híbrida `Ed25519 + ML-DSA-65` sobre
+    /// `(session_id || pk_web_hash || channel_id)`.
+    ///
+    /// Una aprobación creada sin conocer el secreto del QR (por ejemplo, por el relay, que conoce
+    /// `session_id` y `pk_web`) no se descifra y devuelve [`CryptoError::QrPairingSecretMismatch`].
     pub fn complete_handshake(
         &self,
         sealed_handshake: &[u8],
     ) -> Result<VerifiedWebSyncChannel, CryptoError> {
-        let mut plain = self
+        let mut envelope = self
             .xwing_kp
             .open_item(&self.session_id, sealed_handshake)?;
+        let header_len = QR_APPROVAL_MAGIC_V2.len() + XCHACHA20_NONCE_BYTES;
+        if envelope.get(..QR_APPROVAL_MAGIC_V2.len()) != Some(QR_APPROVAL_MAGIC_V2.as_slice())
+            || envelope.len() < header_len + AEAD_TAG_BYTES
+        {
+            envelope.zeroize();
+            return Err(CryptoError::UnsupportedQrPairingVersion);
+        }
+        let (nonce, ct) = envelope[QR_APPROVAL_MAGIC_V2.len()..].split_at(XCHACHA20_NONCE_BYTES);
+        let approval_key = self.pairing_secret.approval_key();
+        let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(approval_key.as_ref()));
+        let opened = cipher.decrypt(
+            XNonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &approval_aad(&self.session_id, &self.pk_hash_b64),
+            },
+        );
+        envelope.zeroize();
+        let mut plain = opened.map_err(|_| CryptoError::QrPairingSecretMismatch)?;
         let parsed_res: Result<QrHandshakeInner, _> = serde_json::from_slice(&plain);
         plain.zeroize();
 
@@ -284,7 +409,8 @@ pub struct MobileQrApprovalBundle {
 }
 
 /// Verifica en tiempo constante `BLAKE3(fetched_pk_web) == h`, genera `K_sync` (256 bits) y secreto de revocación,
-/// firma el emparejamiento con `Ed25519 + ML-DSA-65` y encapsula hacia `pk_web` usando `X-Wing`.
+/// firma el emparejamiento con `Ed25519 + ML-DSA-65`, cifra la aprobación con la clave derivada del
+/// secreto del QR (`parsed_qr.pairing_secret`) y encapsula el resultado hacia `pk_web` usando `X-Wing`.
 pub fn approve_qr_session_from_mobile(
     parsed_qr: &ParsedQrPairingUri,
     fetched_pk_web: &[u8],
@@ -333,13 +459,34 @@ pub fn approve_qr_session_from_mobile(
         serde_json::to_vec(&inner).map_err(|e| CryptoError::Serialization(e.to_string()))?;
     inner.sync_key_b64.zeroize();
 
+    // Capa que autentica la aprobación: solo quien ha leído el QR conoce el secreto del que sale
+    // la clave. El relay conoce `session_id` y `pk_web`, pero no puede producir este cifrado.
+    let mut nonce = [0_u8; XCHACHA20_NONCE_BYTES];
+    fill_random_bytes(&mut nonce)?;
+    let approval_key = parsed_qr.pairing_secret.approval_key();
+    let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(approval_key.as_ref()));
+    let encrypted = cipher.encrypt(
+        XNonce::from_slice(&nonce),
+        Payload {
+            msg: &inner_bytes,
+            aad: &approval_aad(&parsed_qr.session_id, &parsed_qr.pk_hash_b64),
+        },
+    );
+    inner_bytes.zeroize();
+    let ct = encrypted.map_err(|_| CryptoError::AeadAuthenticationFailed)?;
+
+    let mut envelope =
+        Vec::with_capacity(QR_APPROVAL_MAGIC_V2.len() + XCHACHA20_NONCE_BYTES + ct.len());
+    envelope.extend_from_slice(QR_APPROVAL_MAGIC_V2);
+    envelope.extend_from_slice(&nonce);
+    envelope.extend_from_slice(&ct);
+
     let sealed_handshake = crate::verify_and_seal_for_mailbox(
         fetched_pk_web,
         &parsed_qr.pk_hash_b64,
         &parsed_qr.session_id,
-        &inner_bytes,
+        &envelope,
     )?;
-    inner_bytes.zeroize();
 
     Ok(MobileQrApprovalBundle {
         channel_id: channel_id.to_string(),
