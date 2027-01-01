@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::OnceLock;
 
 use recetario_domain::{normalize_search_text, Difficulty, DishCategory};
@@ -13,7 +14,10 @@ use typst::{Library, World};
 use typst_pdf::PdfOptions;
 
 use crate::curation::{curate_book_chapters, BookCurationOptions, CuratableRecipe};
-use crate::dpi::{audit_photo_for_box, DpiAuditReport, DpiWarning, PhotoLayoutMode, MM_PER_INCH};
+use crate::dpi::{
+    audit_photo_for_box, BookPhotoAsset, DpiAuditReport, DpiWarning, PhotoLayoutMode,
+    MIN_PRINT_DPI, MM_PER_INCH,
+};
 use crate::{
     BindingType, BookEngineError, BookProjectSpec, BookTemplateStyle, CompiledBookBundle,
     CoverDimensions, InteriorDimensions, BLEED_MM,
@@ -293,10 +297,14 @@ pub fn compile_book_pdfs_with_food_names(
     let hero_box_width_mm = (trim_w - gutter_mm - outer_margin_mm).max(60.0);
     let hero_box_height_mm = 48.0;
 
-    let mut warnings: Vec<DpiWarning> = Vec::new();
-    let mut audited_photos = 0usize;
-    let mut min_dpi: Option<f64> = None;
-    let mut virtual_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut photo_collector = PhotoMountCollector {
+        hero_box_width_mm,
+        hero_box_height_mm,
+        audited_photos: 0,
+        min_dpi: None,
+        warnings: Vec::new(),
+        virtual_files: Vec::new(),
+    };
 
     // Índice alfabético por ingrediente agrupado por `canonical_food_id` (o texto normalizado si falta)
     let mut ingredient_acc = IngredientIndexAccumulator::new();
@@ -314,25 +322,7 @@ pub fn compile_book_pdfs_with_food_names(
             let doc = &entry.doc;
 
             let (photo_layout, photo_vpath) = if let Some(ref photo) = entry.cover_photo {
-                audited_photos += 1;
-                let (layout, dpi, maybe_warn) =
-                    audit_photo_for_box(&doc.title, photo, hero_box_width_mm, hero_box_height_mm);
-                min_dpi = Some(min_dpi.map_or(dpi, |cur| cur.min(dpi)));
-                if let Some(w) = maybe_warn {
-                    warnings.push(w);
-                }
-                let mounted_path = if let Some(ref raw_img) = photo.image_bytes {
-                    let clean_ext = match photo.format_ext.to_ascii_lowercase().as_str() {
-                        "jpg" | "jpeg" => "jpg",
-                        _ => "png",
-                    };
-                    let vpath = format!("/media/{}.{clean_ext}", photo.media_id);
-                    virtual_files.push((vpath.clone(), raw_img.clone()));
-                    Some(vpath)
-                } else {
-                    None
-                };
-                (layout, mounted_path)
+                photo_collector.prepare(&doc.title, photo)
             } else {
                 (PhotoLayoutMode::NoPhoto, None)
             };
@@ -425,9 +415,10 @@ pub fn compile_book_pdfs_with_food_names(
 
     let book_data_bytes = serde_json::to_vec(&book_data)
         .map_err(|e| BookEngineError::Serialization(e.to_string()))?;
-    let mut interior_files: Vec<(&str, Vec<u8>)> = Vec::with_capacity(virtual_files.len() + 1);
+    let mut interior_files: Vec<(&str, Vec<u8>)> =
+        Vec::with_capacity(photo_collector.virtual_files.len() + 1);
     interior_files.push(("/book_data.json", book_data_bytes));
-    for (ref path, ref bytes) in &virtual_files {
+    for (ref path, ref bytes) in &photo_collector.virtual_files {
         interior_files.push((path.as_str(), bytes.clone()));
     }
 
@@ -482,10 +473,10 @@ pub fn compile_book_pdfs_with_food_names(
         .map_err(|diags| BookEngineError::TypstCompilation(format_typst_diagnostics(&diags)))?;
 
     let dpi_report = DpiAuditReport {
-        audited_photos,
-        minimum_observed_dpi: min_dpi,
-        all_pass_threshold: warnings.is_empty(),
-        warnings,
+        audited_photos: photo_collector.audited_photos,
+        minimum_observed_dpi: photo_collector.min_dpi,
+        all_pass_threshold: photo_collector.warnings.is_empty(),
+        warnings: photo_collector.warnings,
     };
 
     Ok(CompiledBookBundle {
@@ -498,6 +489,119 @@ pub fn compile_book_pdfs_with_food_names(
         dpi_report,
         used_on_device_assistant: curated_plan.used_on_device_assistant,
     })
+}
+
+enum DetectedImageFormat {
+    Png,
+    Jpeg,
+    Gif,
+    WebP,
+    Unknown,
+}
+
+fn detect_image_format(bytes: &[u8]) -> DetectedImageFormat {
+    if bytes.len() >= 8 && bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n") {
+        DetectedImageFormat::Png
+    } else if bytes.len() >= 3 && bytes.get(..3) == Some(&[0xFF, 0xD8, 0xFF]) {
+        DetectedImageFormat::Jpeg
+    } else if bytes.len() >= 6
+        && (bytes.get(..6) == Some(b"GIF87a") || bytes.get(..6) == Some(b"GIF89a"))
+    {
+        DetectedImageFormat::Gif
+    } else if bytes.len() >= 12
+        && bytes.get(..4) == Some(b"RIFF")
+        && bytes.get(8..12) == Some(b"WEBP")
+    {
+        DetectedImageFormat::WebP
+    } else {
+        DetectedImageFormat::Unknown
+    }
+}
+
+fn convert_webp_to_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+        .map_err(|e| format!("no se pudo decodificar WebP: {e}"))?;
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|e| format!("no se pudo codificar PNG: {e}"))?;
+    Ok(png_bytes)
+}
+
+struct PhotoMountCollector {
+    hero_box_width_mm: f64,
+    hero_box_height_mm: f64,
+    audited_photos: usize,
+    min_dpi: Option<f64>,
+    warnings: Vec<DpiWarning>,
+    virtual_files: Vec<(String, Vec<u8>)>,
+}
+
+impl PhotoMountCollector {
+    fn prepare(
+        &mut self,
+        recipe_title: &str,
+        photo: &BookPhotoAsset,
+    ) -> (PhotoLayoutMode, Option<String>) {
+        self.audited_photos += 1;
+
+        let Some(ref raw_img) = photo.image_bytes else {
+            let (layout, dpi, maybe_warn) = audit_photo_for_box(
+                recipe_title,
+                photo,
+                self.hero_box_width_mm,
+                self.hero_box_height_mm,
+            );
+            self.min_dpi = Some(self.min_dpi.map_or(dpi, |cur| cur.min(dpi)));
+            if let Some(w) = maybe_warn {
+                self.warnings.push(w);
+            }
+            return (layout, None);
+        };
+
+        let prepared = match detect_image_format(raw_img) {
+            DetectedImageFormat::Png => Ok(("png", raw_img.clone())),
+            DetectedImageFormat::Jpeg => Ok(("jpg", raw_img.clone())),
+            DetectedImageFormat::Gif => Ok(("gif", raw_img.clone())),
+            DetectedImageFormat::WebP => convert_webp_to_png(raw_img).map(|png| ("png", png)),
+            DetectedImageFormat::Unknown => Err("formato de imagen no compatible".to_string()),
+        };
+
+        match prepared {
+            Ok((clean_ext, mounted_bytes)) => {
+                let (layout, dpi, maybe_warn) = audit_photo_for_box(
+                    recipe_title,
+                    photo,
+                    self.hero_box_width_mm,
+                    self.hero_box_height_mm,
+                );
+                self.min_dpi = Some(self.min_dpi.map_or(dpi, |cur| cur.min(dpi)));
+                if let Some(w) = maybe_warn {
+                    self.warnings.push(w);
+                }
+                let vpath = format!("/media/{}.{clean_ext}", photo.media_id);
+                self.virtual_files.push((vpath.clone(), mounted_bytes));
+                (layout, Some(vpath))
+            }
+            Err(reason) => {
+                self.warnings.push(DpiWarning {
+                    recipe_id: photo.recipe_id.clone(),
+                    recipe_title: recipe_title.to_string(),
+                    media_id: photo.media_id.clone(),
+                    width_px: photo.width_px,
+                    height_px: photo.height_px,
+                    target_box_width_mm: self.hero_box_width_mm,
+                    target_box_height_mm: self.hero_box_height_mm,
+                    effective_dpi: 0.0,
+                    minimum_required_dpi: MIN_PRINT_DPI,
+                    applied_layout: PhotoLayoutMode::NoPhoto,
+                    message_es: format!(
+                        "La foto de «{recipe_title}» no se pudo incluir ({reason}); se usa la maqueta sin foto."
+                    ),
+                });
+                (PhotoLayoutMode::NoPhoto, None)
+            }
+        }
+    }
 }
 
 fn compile_typst_document(world: &InMemoryTypstWorld) -> Result<PagedDocument, BookEngineError> {
