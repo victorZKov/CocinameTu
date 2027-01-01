@@ -134,6 +134,8 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   | `PRINT_MAX_PDF_MB` | `64` | Tamaño máximo de cada PDF de imprenta |
   | `RELAY_SYNC_MAX_MEMORY_MB` | `256` | Memoria máxima para los blobs de los canales de sincronización |
   | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Proxies inversos propios delante del servidor, de 0 a 8; decide de dónde sale la IP de los límites de peticiones |
+  | `RELAY_HSTS_INCLUDE_SUBDOMAINS` | sin valor | Con `1` o `true`, añade `includeSubDomains` a `Strict-Transport-Security`: los navegadores exigirán HTTPS durante un año en todos los subdominios del dominio |
+  | `RELAY_HSTS_PRELOAD` | sin valor | Con `1` o `true`, añade `preload` (declara que el dominio acepta entrar en la lista de precarga de los navegadores). Necesita `RELAY_HSTS_INCLUDE_SUBDOMAINS`; sin ella el servidor no arranca |
 
   Un valor presente pero no válido detiene el arranque con un mensaje de error.
 * **Sin migración del formato anterior.** Un `DATA_DIR` creado antes de la Fase 7 (`shares/{id}.json`) no se lee.

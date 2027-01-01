@@ -14,12 +14,12 @@ use std::time::Duration;
 
 use recetario_relay_server::{
     build_relay_router, spawn_periodic_purge, spawn_periodic_sync_purge, validate_static_dir,
-    BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage,
-    IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub,
-    RelayAppState, SyncLimits, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_PRINT_FILE_MAX_BYTES,
-    DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_MAX_TOTAL_BYTES,
-    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
-    SYNC_PURGE_INTERVAL,
+    BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, HstsPolicy,
+    InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider,
+    PrintProviderError, QrSyncHub, RelayAppState, SyncLimits, DEFAULT_CONCURRENT_PRINT_UPLOADS,
+    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS,
+    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -45,6 +45,7 @@ struct RelayConfig {
     shutdown_timeout: Duration,
     trusted_proxy_hops: usize,
     sync_max_total_bytes: usize,
+    hsts_policy: HstsPolicy,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -63,6 +64,23 @@ fn parse_env<T: FromStr>(name: &str) -> Result<Option<T>, String> {
             .parse::<T>()
             .map(Some)
             .map_err(|_| format!("valor no válido en {name}: '{raw}'")),
+    }
+}
+
+/// Lee una variable de entorno de sí o no. Sin valor es `false`; admite `1`/`true` y `0`/`false`.
+fn parse_bool_env(name: &str) -> Result<bool, String> {
+    match non_empty_env(name) {
+        None => Ok(false),
+        Some(raw) => parse_bool_value(&raw)
+            .ok_or_else(|| format!("valor no válido en {name}: '{raw}' (use 1, true, 0 o false)")),
+    }
+}
+
+fn parse_bool_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
     }
 }
 
@@ -122,6 +140,12 @@ fn load_config() -> Result<RelayConfig, String> {
         Some(megabytes) => megabytes.saturating_mul(BYTES_PER_MIB),
     };
 
+    let hsts_policy = HstsPolicy::new(
+        parse_bool_env("RELAY_HSTS_INCLUDE_SUBDOMAINS")?,
+        parse_bool_env("RELAY_HSTS_PRELOAD")?,
+    )
+    .map_err(|err| err.to_string())?;
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
@@ -136,6 +160,7 @@ fn load_config() -> Result<RelayConfig, String> {
         shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
         trusted_proxy_hops,
         sync_max_total_bytes,
+        hsts_policy,
     })
 }
 
@@ -272,6 +297,7 @@ async fn main() -> ExitCode {
             DEFAULT_CONCURRENT_PRINT_UPLOADS,
         )),
         print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
+        hsts_policy: config.hsts_policy,
     };
 
     let app = build_relay_router(state);
@@ -299,6 +325,15 @@ async fn main() -> ExitCode {
             config.trusted_proxy_hops
         );
     }
+
+    println!(
+        "Strict-Transport-Security: {}",
+        config
+            .hsts_policy
+            .header_value()
+            .to_str()
+            .unwrap_or_default()
+    );
 
     // `ConnectInfo` da a los manejadores la dirección del socket, que es la base de los límites de tasa.
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
@@ -348,4 +383,22 @@ async fn main() -> ExitCode {
     purge_task.abort();
     sync_purge_task.abort();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool_value;
+
+    #[test]
+    fn boolean_settings_accept_only_explicit_values() {
+        for raw in ["1", "true", "TRUE", " true "] {
+            assert_eq!(parse_bool_value(raw), Some(true), "{raw}");
+        }
+        for raw in ["0", "false", "False"] {
+            assert_eq!(parse_bool_value(raw), Some(false), "{raw}");
+        }
+        for raw in ["yes", "on", "2", "preload"] {
+            assert_eq!(parse_bool_value(raw), None, "{raw}");
+        }
+    }
 }

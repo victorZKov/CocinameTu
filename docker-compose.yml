@@ -24,6 +24,11 @@ services:
       # Memoria máxima (MiB) para los datos de sincronización con navegadores vinculados, que viven
       # en memoria. Debe caber, con margen, dentro de `mem_limit`.
       RELAY_SYNC_MAX_MEMORY_MB: "256"
+      # Strict-Transport-Security lleva solo max-age. Estas dos variables añaden includeSubDomains y
+      # preload, que obligan a usar HTTPS en todos los subdominios del dominio durante un año;
+      # preload necesita la primera.
+      # RELAY_HSTS_INCLUDE_SUBDOMAINS: "1"
+      # RELAY_HSTS_PRELOAD: "1"
       # Impresión con checkout alojado. Sin PRINT_CHECKOUT_BASE_URL el servidor solo calcula
       # presupuestos: POST /v1/print/checkout responde 503 y no se acepta ningún PDF de imprenta.
       # PRINT_CHECKOUT_BASE_URL: "https://checkout.imprenta.example/start"

@@ -152,6 +152,8 @@ El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su pr
 | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
 | `PRINT_CHECKOUT_BASE_URL` | — | Activa el checkout alojado de imprenta |
 | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Número de proxies inversos propios delante del servidor (ver abajo) |
+| `RELAY_HSTS_INCLUDE_SUBDOMAINS` | sin valor | Con `1` o `true`, la cabecera `Strict-Transport-Security` incluye `includeSubDomains` |
+| `RELAY_HSTS_PRELOAD` | sin valor | Con `1` o `true`, la cabecera incluye `preload`; necesita la variable anterior |
 
 El límite de peticiones se aplica por dirección IP. Con `RELAY_TRUSTED_PROXY_HOPS=0` el servidor usa la dirección de la conexión e ignora `X-Forwarded-For`, que es lo correcto cuando recibe las conexiones directamente. Detrás de proxies inversos propios hay que indicar cuántos son: con `1` (el valor de `docker-compose.yml`) el servidor toma el último valor de `X-Forwarded-For`; con `2`, el penúltimo, y el proxy más cercano al servidor debe conservar la cabecera que recibe del anterior (en Caddy, `trusted_proxies`). Un número menor que el real hace que todos los visitantes compartan un mismo límite; uno mayor permite a un visitante elegir la dirección con la que se le cuenta. La lista completa de variables, el contrato HTTP y lo pendiente están en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 

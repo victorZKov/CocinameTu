@@ -4,6 +4,7 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use thiserror::Error;
 
 use crate::{current_unix_seconds, is_safe_identifier, json_error, run_storage, RelayAppState};
 
@@ -27,8 +28,54 @@ pub fn validate_static_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Directivas opcionales de `Strict-Transport-Security`. El servidor envía siempre
+/// `max-age=31536000`; `includeSubDomains` y `preload` afectan a todo el dominio de quien
+/// despliega, así que solo se añaden si la configuración lo pide
+/// (`RELAY_HSTS_INCLUDE_SUBDOMAINS`, `RELAY_HSTS_PRELOAD`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HstsPolicy {
+    include_subdomains: bool,
+    preload: bool,
+}
+
+/// Combinación de directivas de HSTS que el servidor no acepta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum HstsPolicyError {
+    /// La lista de precarga de los navegadores exige `includeSubDomains`.
+    #[error(
+        "RELAY_HSTS_PRELOAD necesita RELAY_HSTS_INCLUDE_SUBDOMAINS: la lista de precarga de HSTS solo admite dominios que incluyen sus subdominios"
+    )]
+    PreloadWithoutSubdomains,
+}
+
+impl HstsPolicy {
+    /// Valida la combinación pedida. `preload` sin `include_subdomains` se rechaza.
+    pub fn new(include_subdomains: bool, preload: bool) -> Result<Self, HstsPolicyError> {
+        if preload && !include_subdomains {
+            return Err(HstsPolicyError::PreloadWithoutSubdomains);
+        }
+        Ok(Self {
+            include_subdomains,
+            preload,
+        })
+    }
+
+    /// Valor de la cabecera `Strict-Transport-Security`.
+    pub fn header_value(self) -> HeaderValue {
+        HeaderValue::from_static(match (self.include_subdomains, self.preload) {
+            (true, true) => "max-age=31536000; includeSubDomains; preload",
+            (true, false) => "max-age=31536000; includeSubDomains",
+            (false, _) => "max-age=31536000",
+        })
+    }
+}
+
 /// Cabeceras estrictas de seguridad para servir `cocinametu.es` (`CSP`, `COOP/COEP`, `CORP`, `HSTS`, `nosniff`, `DENY`).
-pub async fn security_headers_middleware(request: Request, next: Next) -> Response {
+pub async fn security_headers_middleware(
+    State(state): State<RelayAppState>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
 
@@ -40,7 +87,7 @@ pub async fn security_headers_middleware(request: Request, next: Next) -> Respon
     );
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=31536000; includeSubDomains; preload"),
+        state.hsts_policy.header_value(),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

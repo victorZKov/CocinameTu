@@ -51,7 +51,8 @@ pub use storage::{
     DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
 };
 pub use web_static::{
-    validate_static_dir, GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME,
+    validate_static_dir, HstsPolicy, HstsPolicyError, GENERIC_SHARE_OG_DESCRIPTION,
+    GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME,
 };
 
 /// Límite máximo por blob cifrado según `SPEC.md` §7 y `SHARING_SPEC.md` §3 (5 MiB).
@@ -148,6 +149,8 @@ pub struct RelayAppState {
     pub print_upload_slots: Arc<tokio::sync::Semaphore>,
     /// Tiempo máximo para recibir el cuerpo de un PDF de imprenta.
     pub print_upload_timeout: Duration,
+    /// Directivas de `Strict-Transport-Security`. Por defecto solo `max-age`.
+    pub hsts_policy: HstsPolicy,
 }
 
 impl RelayAppState {
@@ -175,6 +178,7 @@ impl RelayAppState {
                 DEFAULT_CONCURRENT_PRINT_UPLOADS,
             )),
             print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
+            hsts_policy: HstsPolicy::default(),
         }
     }
 
@@ -339,7 +343,10 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn(api_no_store_middleware))
-        .layer(middleware::from_fn(web_static::security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            web_static::security_headers_middleware,
+        ))
         .with_state(state)
 }
 
