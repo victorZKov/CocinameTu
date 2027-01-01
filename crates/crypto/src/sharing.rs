@@ -6,7 +6,7 @@ use recetario_domain::{
     SHARE_BUNDLE_VERSION_V1,
 };
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     blake3_256, compress_zstd, compress_zstd_with_level, decode_base64url, decompress_zstd_bounded,
@@ -142,31 +142,44 @@ pub fn export_cocina_bundle(
     }
 }
 
-/// Importa y valida un archivo `.cocina` desde disco, AirDrop, WhatsApp o USB (100 % offline).
-pub fn import_cocina_bundle(
+/// Devuelve el contenido comprimido de un archivo `.cocina`, descifrándolo si lleva contraseña.
+///
+/// El resultado es `Zeroizing`: se borra de la memoria al destruirse, también cuando una etapa
+/// posterior falla.
+fn decrypt_cocina_payload(
     bytes: &[u8],
     passphrase: Option<&str>,
-) -> Result<ShareBundleV1, CryptoError> {
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     if bytes.len() < 16 {
         return Err(CryptoError::InvalidCocinaHeader);
     }
 
-    let zstd_payload = if bytes.get(..8) == Some(COCINA_PLAIN_MAGIC.as_slice()) {
-        bytes[8..].to_vec()
+    if bytes.get(..8) == Some(COCINA_PLAIN_MAGIC.as_slice()) {
+        Ok(Zeroizing::new(bytes[8..].to_vec()))
     } else if bytes.get(..8) == Some(COCINA_ENCRYPTED_MAGIC.as_slice()) {
         let pw = passphrase
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or(CryptoError::CocinaPassphraseRequired)?;
-        decrypt_backup_with_passphrase(&bytes[8..], pw)?
+        decrypt_backup_with_passphrase(&bytes[8..], pw).map(Zeroizing::new)
     } else {
-        return Err(CryptoError::InvalidCocinaHeader);
-    };
+        Err(CryptoError::InvalidCocinaHeader)
+    }
+}
 
-    let mut plain = decompress_zstd_bounded(&zstd_payload, MAX_DECOMPRESSED_SHARE_BYTES)?;
+/// Importa y valida un archivo `.cocina` desde disco, AirDrop, WhatsApp o USB (100 % offline).
+pub fn import_cocina_bundle(
+    bytes: &[u8],
+    passphrase: Option<&str>,
+) -> Result<ShareBundleV1, CryptoError> {
+    let zstd_payload = decrypt_cocina_payload(bytes, passphrase)?;
+    // `Zeroizing`: el contenido descomprimido se borra también si el JSON no es válido.
+    let plain = Zeroizing::new(decompress_zstd_bounded(
+        &zstd_payload,
+        MAX_DECOMPRESSED_SHARE_BYTES,
+    )?);
     let bundle: ShareBundleV1 =
         serde_json::from_slice(&plain).map_err(|e| CryptoError::Serialization(e.to_string()))?;
-    plain.zeroize();
     bundle
         .validate()
         .map_err(|e| CryptoError::Serialization(e.to_string()))?;
@@ -898,6 +911,41 @@ mod tests {
             import_cocina_bundle(&sealed, Some("cuchara-de-palo")).expect("import enc"),
             bundle
         );
+    }
+
+    #[test]
+    fn decrypt_cocina_payload_returns_zeroizing_buffer() {
+        let bundle = pack_of_three();
+        let fast = Argon2BackupParams::interactive_fast();
+
+        for passphrase in [None, Some("cuchara-de-palo")] {
+            let file = export_cocina_bundle(&bundle, passphrase, fast).expect("export");
+            // La anotación de tipo hace que el test deje de compilar si la función devuelve otra cosa.
+            let payload: Zeroizing<Vec<u8>> =
+                decrypt_cocina_payload(&file, passphrase).expect("payload");
+            let inner =
+                decompress_zstd_bounded(&payload, MAX_DECOMPRESSED_SHARE_BYTES).expect("zstd");
+            assert!(inner.starts_with(b"{\"bundle_version\":1"));
+        }
+    }
+
+    #[test]
+    fn cocina_import_with_invalid_json_returns_error() {
+        // `.cocina` cifrado cuyo contenido, una vez descifrado y descomprimido, no es JSON.
+        let compressed = compress_zstd(b"esto no es un paquete de recetas").expect("zstd");
+        let encrypted = encrypt_backup_with_passphrase(
+            &compressed,
+            "cuchara-de-palo",
+            Argon2BackupParams::interactive_fast(),
+        )
+        .expect("encrypt");
+        let mut file = COCINA_ENCRYPTED_MAGIC.to_vec();
+        file.extend_from_slice(&encrypted);
+
+        assert!(matches!(
+            import_cocina_bundle(&file, Some("cuchara-de-palo")),
+            Err(CryptoError::Serialization(_))
+        ));
     }
 
     #[test]
