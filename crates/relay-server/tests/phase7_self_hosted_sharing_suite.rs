@@ -1550,3 +1550,150 @@ async fn phase7_print_checkout_rejects_invalid_specs_and_non_hex_hashes() {
         .expect("count");
     assert_eq!(count, 0);
 }
+
+fn build_multipart_share_payload(
+    boundary: &str,
+    blob: &[u8],
+    public_hint_title: Option<&str>,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(hint) = public_hint_title {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"public_hint_title\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        );
+        body.extend_from_slice(hint.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"blob\"; filename=\"share.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+    );
+    body.extend_from_slice(blob);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+#[tokio::test]
+async fn phase7_share_accepts_multipart_hint_title_without_query_and_validates() {
+    let relay = disk_relay_with("multipart-hint", GIB, |mut state| {
+        state.max_blob_bytes = 2048;
+        state
+    });
+    let boundary = "----cocinametu-test-boundary-01";
+    let blob = opaque_blob(256, 77);
+
+    // 1. Multipart con `public_hint_title` en el cuerpo y sin parámetros en la URL -> 201 y og:title.
+    let body_hint = "Croquetas de la abuela Carmen";
+    let req_body = build_multipart_share_payload(boundary, &blob, Some(body_hint));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/share")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(req_body))
+        .expect("request");
+    let (status, _, resp_bytes) = send(&relay.app, req).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: ShareUploadResponse = serde_json::from_slice(&resp_bytes).expect("json");
+    assert_eq!(created.public_hint_title.as_deref(), Some(body_hint));
+    assert_eq!(created.size_bytes, blob.len());
+
+    let (_, _, downloaded_blob) = send(
+        &relay.app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/v1/share/{}", created.id))
+            .body(Body::empty())
+            .expect("get blob"),
+    )
+    .await;
+    assert_eq!(downloaded_blob.as_ref(), blob.as_slice());
+
+    let (_, _, landing_bytes) = send(
+        &relay.app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/s/{}", created.id))
+            .body(Body::empty())
+            .expect("get /s/{id}"),
+    )
+    .await;
+    let landing_html = String::from_utf8(landing_bytes.to_vec()).expect("html utf8");
+    assert!(landing_html.contains(&format!(
+        "<meta property=\"og:title\" content=\"{body_hint}\">"
+    )));
+
+    // 2. Compatibilidad hacia atrás: application/octet-stream con query param sigue devolviendo 201.
+    let legacy = upload_share(
+        &relay.app,
+        &format!("?public_hint_title={}", pct(body_hint)),
+        &blob,
+    )
+    .await;
+    assert_eq!(legacy.public_hint_title.as_deref(), Some(body_hint));
+
+    // 3. Si llegan ambos títulos (cuerpo y consulta), prevalece el del cuerpo.
+    let both_req = Request::builder()
+        .method("POST")
+        .uri("/v1/share?public_hint_title=TituloDeConsulta")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(build_multipart_share_payload(
+            boundary,
+            &blob,
+            Some("TituloDelCuerpo"),
+        )))
+        .expect("both request");
+    let (status, _, both_bytes) = send(&relay.app, both_req).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let both_created: ShareUploadResponse = serde_json::from_slice(&both_bytes).expect("json");
+    assert_eq!(
+        both_created.public_hint_title.as_deref(),
+        Some("TituloDelCuerpo")
+    );
+
+    // 4. Título de 71 caracteres o con caracteres de control en el cuerpo -> 400 invalid_public_hint_title.
+    let too_long = "ñ".repeat(71);
+    for invalid in [too_long.as_str(), "Linea\nProhibida"] {
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/v1/share")
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(build_multipart_share_payload(
+                boundary,
+                &blob,
+                Some(invalid),
+            )))
+            .expect("bad hint req");
+        let (status, _, err_bytes) = send(&relay.app, bad_req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(&err_bytes), "invalid_public_hint_title");
+    }
+
+    // 5. Paquete mayor que el límite en multipart -> 413.
+    let oversized_blob = opaque_blob(2049, 99);
+    let oversized_req = Request::builder()
+        .method("POST")
+        .uri("/v1/share")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(build_multipart_share_payload(
+            boundary,
+            &oversized_blob,
+            Some("Paquete gigante"),
+        )))
+        .expect("oversized req");
+    let (status, _, err_bytes) = send(&relay.app, oversized_req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(&err_bytes), "blob_too_large");
+}
