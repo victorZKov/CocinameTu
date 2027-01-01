@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -851,4 +852,166 @@ async fn delta_contains_only_changes_since_last_push() {
     destroy_web_session_core();
     reconnected_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Sesión QR nueva del navegador simulado: devuelve la URI del código y la clave pública `X-Wing`.
+fn fresh_web_qr_session(session_id: &str) -> (String, Vec<u8>) {
+    destroy_web_session_core();
+    let started: WasmQrSessionStarted =
+        serde_json::from_str(&begin_qr_web_session_core(session_id).expect("sesión QR Wasm"))
+            .expect("parsear WasmQrSessionStarted");
+    let pk = decode_base64url(&started.xwing_pubkey_b64).expect("clave pública");
+    (started.qr_uri, pk)
+}
+
+#[tokio::test]
+async fn pairing_and_revocation_send_nothing_to_a_disallowed_origin() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+
+    // Servidor local que cuenta todo lo que recibe. `http://0.0.0.0:<puerto>` llega a él, pero no es
+    // un origen admitido: solo lo son `https://` y `http://` con 127.0.0.1, localhost o [::1].
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let router = Router::new().fallback({
+        let hits = Arc::clone(&hits);
+        move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }
+    });
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let blocked_url = format!("http://0.0.0.0:{port}");
+
+    let (qr_uri, pk) = fresh_web_qr_session("qrs-app02-origin-01");
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    mobile
+        .set_biometric_approval(true)
+        .expect("aprobar biometría");
+
+    let err = mobile
+        .pair_web_qr_via_relay(&blocked_url, &qr_uri, "Navegador")
+        .await
+        .expect_err("un origen no admitido debe rechazarse");
+    match err {
+        TauriBoundaryError::Sharing { code, message } => {
+            assert_eq!(code, "invalid_server");
+            assert!(!message.trim().is_empty());
+        }
+        other => panic!("se esperaba Sharing(invalid_server), recibido: {other:?}"),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Revocación de un navegador cuyo servidor guardado no es un origen admitido: se anula en el
+    // dispositivo y el secreto de revocación no sale hacia ese servidor.
+    let (_, _, linked) = mobile
+        .prepare_web_qr_approval(&qr_uri, &pk, &blocked_url, "Navegador")
+        .expect("preparar aprobación");
+    mobile
+        .revoke_linked_browser_via_relay(&linked.channel_id)
+        .await
+        .expect("anular en el dispositivo");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "el servidor no admitido no debe recibir ninguna petición"
+    );
+
+    destroy_web_session_core();
+    server.abort();
+}
+
+#[tokio::test]
+async fn pairing_rejects_an_oversized_public_key_response() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+
+    // Una clave pública X-Wing mide 1216 bytes; el servidor responde con 64 KiB.
+    let router = Router::new().route(
+        "/v1/qr/session/{session_id}/pubkey",
+        get(|| async {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(vec![0_u8; 64 * 1024]))
+                .expect("build oversized response")
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let (qr_uri, _) = fresh_web_qr_session("qrs-app02-oversize-01");
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    mobile
+        .set_biometric_approval(true)
+        .expect("aprobar biometría");
+
+    let err = mobile
+        .pair_web_qr_via_relay(&base_url, &qr_uri, "Navegador")
+        .await
+        .expect_err("una clave pública mayor que el tope debe rechazarse");
+    match err {
+        TauriBoundaryError::Sharing { code, .. } => assert_eq!(code, "too_large"),
+        other => panic!("se esperaba Sharing(too_large), recibido: {other:?}"),
+    }
+    assert!(mobile
+        .list_linked_browsers()
+        .expect("navegadores vinculados")
+        .is_empty());
+
+    destroy_web_session_core();
+    server.abort();
+}
+
+#[tokio::test]
+async fn pairing_fails_when_the_relay_does_not_answer_in_time() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+
+    // El servidor acepta la conexión y tarda 5 segundos en responder.
+    let router = Router::new().route(
+        "/v1/qr/session/{session_id}/pubkey",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            StatusCode::OK
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let (qr_uri, _) = fresh_web_qr_session("qrs-app02-timeout-01");
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    mobile
+        .set_biometric_approval(true)
+        .expect("aprobar biometría");
+
+    let started_at = std::time::Instant::now();
+    let result = mobile
+        .pair_web_qr_via_relay_with_timeout(
+            &base_url,
+            &qr_uri,
+            "Navegador",
+            Duration::from_millis(200),
+        )
+        .await;
+    let elapsed = started_at.elapsed();
+    assert!(
+        result.is_err(),
+        "un servidor que no responde debe dar error"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "el error debe llegar al vencer el tiempo máximo, no cuando responde el servidor: {elapsed:?}"
+    );
+
+    destroy_web_session_core();
+    server.abort();
 }

@@ -1879,6 +1879,27 @@ impl TauriCoreState {
         qr_uri: &str,
         device_label: &str,
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        self.pair_web_qr_via_relay_with_timeout(
+            relay_base_url,
+            qr_uri,
+            device_label,
+            sharing::HTTP_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Igual que [`Self::pair_web_qr_via_relay`], con el tiempo máximo de cada petición como parámetro.
+    ///
+    /// El relay tiene que ser un origen admitido (`https://`, o `http://` en esta misma máquina), las
+    /// peticiones no siguen redirecciones y la clave pública de la sesión se lee con el tamaño exacto
+    /// de una clave `X-Wing` como tope.
+    pub async fn pair_web_qr_via_relay_with_timeout(
+        &self,
+        relay_base_url: &str,
+        qr_uri: &str,
+        device_label: &str,
+        timeout: std::time::Duration,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
         let parsed = parse_qr_pairing_uri(qr_uri)
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         let base = relay_base_url.trim_end_matches('/');
@@ -1888,7 +1909,7 @@ impl TauriCoreState {
                 "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
             ));
         }
-        let client = sharing::http_client()?;
+        let client = sharing::http_client_with_timeout(timeout)?;
 
         let pk_resp = client
             .get(format!("{base}/v1/qr/session/{}/pubkey", parsed.session_id))
@@ -1901,7 +1922,8 @@ impl TauriCoreState {
                 pk_resp.status()
             )));
         }
-        let fetched_pk = sharing::read_body_bounded(pk_resp, 16 * 1024).await?;
+        let fetched_pk =
+            sharing::read_body_bounded(pk_resp, recetario_crypto::XWING_PUBLIC_KEY_BYTES).await?;
 
         let (session_id, approve_req, dto) =
             self.prepare_web_qr_approval(qr_uri, &fetched_pk, base, device_label)?;
@@ -1967,13 +1989,16 @@ impl TauriCoreState {
         channel_id: &str,
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
         let (base_url, secret, dto) = self.mark_linked_browser_revoked(channel_id)?;
-        if !base_url.is_empty() {
-            let client = reqwest::Client::new();
-            let _ = client
-                .delete(format!("{base_url}/v1/sync/{channel_id}"))
-                .header("x-revoke-secret", secret.as_str())
-                .send()
-                .await;
+        // El secreto de revocación solo se envía a un origen admitido, con el mismo cliente que el
+        // resto de peticiones al servidor: tiempo máximo y sin seguir redirecciones.
+        if sharing::is_allowed_server_origin(&base_url) {
+            if let Ok(client) = sharing::http_client() {
+                let _ = client
+                    .delete(format!("{base_url}/v1/sync/{channel_id}"))
+                    .header("x-revoke-secret", secret.as_str())
+                    .send()
+                    .await;
+            }
         }
         Ok(dto)
     }

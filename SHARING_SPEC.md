@@ -10,6 +10,7 @@ Este documento define el modelo funcional, criptográfico, de almacenamiento y d
 3. **Resiliencia Offline:** Toda receta o pack debe poder compartirse también sin tocar internet (mediante archivo `.cocina` o código QR directo de pantalla a pantalla).
 
 ---
+* **Peticiones de la app al servidor:** la app nativa solo envía peticiones a un origen `https://`, o `http://` con `127.0.0.1`, `localhost` o `[::1]` (pruebas en la misma máquina). Todas usan el mismo cliente: 25 segundos de tiempo máximo, sin seguir redirecciones (una respuesta `3xx` se trata como fallo del servidor) y con tope de tamaño al leer cada respuesta. Esto incluye la vinculación de un navegador por QR y su revocación: el secreto de revocación no se envía a un origen no admitido.
 
 ## 2. Formato Unificado de Paquete (`ShareBundleV1`)
 

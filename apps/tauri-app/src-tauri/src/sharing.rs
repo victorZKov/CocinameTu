@@ -53,7 +53,7 @@ pub const MAX_SHARE_BLOB_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_SYNC_PULL_BYTES: usize = 24 * 1024 * 1024;
 /// Importaciones abiertas a la vez pendientes de confirmar; al superarlo se descarta la más antigua.
 const MAX_PENDING_IMPORTS: usize = 4;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Tamaño máximo aceptado para la clave pública de un buzón descargada del servidor.
 const MAX_MAILBOX_PUBKEY_BYTES: usize = 4 * 1024;
 /// Tamaño máximo de la respuesta paginada de metadatos `GET /v1/mailbox/{box_id}/items`.
