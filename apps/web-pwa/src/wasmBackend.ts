@@ -863,7 +863,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       gutter_mm: metrics.gutter_mm,
       chapters,
       audited_photos: 0,
-      minimum_observed_dpi: 300,
+      minimum_observed_dpi: null,
       all_photos_pass_dpi: true,
       dpi_warnings: [],
     };
