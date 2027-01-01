@@ -60,8 +60,9 @@ mod tests {
         );
 
         assert!(!engine.wake_lock_state().expect("wl").enabled);
-        assert!(engine.set_wake_lock(true).expect("enable wl").enabled);
-        assert!(engine.status().expect("status").wake_lock_active);
+        assert!(!engine.set_wake_lock(true).expect("enable wl").enabled);
+        assert!(!engine.status().expect("status").wake_lock_active);
+        assert!(!engine.wake_lock_state().expect("wl remains false").enabled);
 
         engine
             .vault_store_secret("backup_master_key", "xchacha20_secret_b64", &prompt)

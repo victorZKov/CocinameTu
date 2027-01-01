@@ -363,10 +363,10 @@ fn state_unavailable_and_full_ocr_ai_security_pipeline_on_ubuntu_desktop() {
     assert_eq!(structured.doc.steps[0].timer_seconds, Some(1500));
     assert_eq!(structured.doc.steps[0].temperature_celsius, Some(180));
 
-    // 3. Seguridad biométrica y Modo Cocina (WakeLock)
+    // 3. Seguridad biométrica y Modo Cocina (WakeLock en escritorio: no inhibe suspensión -> false)
     let security = DesktopSecurityEngine::new();
-    let wl = security.set_wake_lock(true).expect("wake lock on");
-    assert!(wl.enabled);
+    let wl = security.set_wake_lock(true).expect("wake lock query");
+    assert!(!wl.enabled);
 
     let prompt = BiometricPromptRequest::new("Bóveda Familiar", "Guardar clave de receta");
     security
