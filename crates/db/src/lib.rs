@@ -244,7 +244,30 @@ impl Database {
         }
 
         ensure_food_catalog_provenance_columns(&mut self.conn)?;
+        ensure_app_settings_table(&mut self.conn)?;
 
+        Ok(())
+    }
+
+    /// Lee un ajuste persistido en la tabla `app_settings` por clave.
+    pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(DbError::from)
+    }
+
+    /// Inserta o actualiza un ajuste persistido en la tabla `app_settings`.
+    pub fn set_app_setting(&mut self, key: &str, value: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
         Ok(())
     }
 
@@ -1324,6 +1347,16 @@ fn ensure_food_catalog_provenance_columns(conn: &mut Connection) -> Result<(), D
     Ok(())
 }
 
+fn ensure_app_settings_table(conn: &mut Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
 fn decode_substitution_row(row: &rusqlite::Row<'_>) -> Result<CulinarySubstitution, DbError> {
     let goal_raw: String = row.get(1)?;
     let role_opt: Option<String> = row.get(3)?;
@@ -1792,5 +1825,36 @@ mod tests {
         let fts_ids: Vec<&str> = fts_hits.iter().map(|h| h.recipe_id.as_str()).collect();
         let hybrid_ids: Vec<&str> = hybrid_hits.iter().map(|h| h.recipe_id.as_str()).collect();
         assert_eq!(fts_ids, hybrid_ids);
+    }
+
+    #[test]
+    fn app_settings_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("app-settings-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+
+        {
+            let mut db = Database::open(&path).expect("open db");
+            assert_eq!(db.get_app_setting("last_backup_iso").expect("get"), None);
+            db.set_app_setting("last_backup_iso", "2025-02-10T12:34:56Z")
+                .expect("set");
+            assert_eq!(
+                db.get_app_setting("last_backup_iso")
+                    .expect("get after set"),
+                Some("2025-02-10T12:34:56Z".to_string())
+            );
+            db.set_app_setting("last_backup_iso", "2025-02-11T08:00:00Z")
+                .expect("overwrite");
+        }
+
+        let reopened = Database::open(&path).expect("reopen db");
+        assert_eq!(
+            reopened
+                .get_app_setting("last_backup_iso")
+                .expect("get reopened"),
+            Some("2025-02-11T08:00:00Z".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
