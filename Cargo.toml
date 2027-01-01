@@ -47,7 +47,7 @@ qrcodegen = "1.8.0"
 regex = "1.11.1"
 reqwest = { version = "0.12.15", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.41.0", features = ["bundled", "functions", "backup"] }
-ruzstd = "0.8.1"
+ruzstd = "0.9.1"
 scraper = "0.29.0"
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
