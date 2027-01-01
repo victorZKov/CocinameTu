@@ -398,7 +398,6 @@ export interface RecetarioBackend {
   ): Promise<CompiledBookDownload>;
   quotePrintOrder(pageCount: number, bindingType: BindingType, copies: number): Promise<PrintQuoteView>;
   getBackupStatus(): Promise<BackupStatusView>;
-  exportEncryptedBackup(passphrase: string | null): Promise<{ filename: string; bytes_b64: string; unique_blobs: number }>;
   /** Cifra las recetas, sube el paquete al servidor y devuelve el enlace para enviar. */
   createShareLink(request: ShareLinkRequest): Promise<ShareLinkView>;
   /** Enlaces activos creados desde este dispositivo; con `recipeId`, solo los que incluyen esa receta. */

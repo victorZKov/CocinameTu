@@ -149,13 +149,11 @@ export async function readEncryptedVaultBytes(): Promise<Uint8Array | null> {
   }
 }
 
-export async function wipeEncryptedDeviceStorage(): Promise<void> {
+/** Borra las recetas guardadas en este navegador. Conserva el tamaño de letra y las demás preferencias. */
+export async function wipeSavedRecipes(): Promise<void> {
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(MODE_STORAGE_KEY);
-    localStorage.removeItem(SETUP_STORAGE_KEY);
     localStorage.removeItem('cocinametu_pwa_recipes_v1');
-    sessionStorage.clear();
   } catch {
     // Ignorar
   }
@@ -180,6 +178,24 @@ export async function wipeEncryptedDeviceStorage(): Promise<void> {
     } catch {
       // Ignorar
     }
+  }
+}
+
+/** Borra todo lo que la aplicación ha guardado en este navegador, también sin conexión. */
+export async function wipeDeviceStorage(): Promise<void> {
+  await wipeSavedRecipes();
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('cocinametu')) localStorage.removeItem(key);
+    }
+    sessionStorage.clear();
+  } catch {
+    // El navegador puede tener bloqueado el almacenamiento.
+  }
+  try {
+    for (const name of await caches.keys()) await caches.delete(name);
+  } catch {
+    // Sin conexión segura no hay `caches`.
   }
 
   try {

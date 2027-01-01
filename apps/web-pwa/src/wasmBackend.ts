@@ -35,7 +35,8 @@ import {
   savePersistenceMode,
   saveSetupDone,
   type WebPersistenceMode,
-  wipeEncryptedDeviceStorage,
+  wipeDeviceStorage,
+  wipeSavedRecipes,
   writeEncryptedVaultBytes,
 } from './deviceVault.js';
 import seedData from './generated/catalog_seed.json';
@@ -282,7 +283,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   async setPersistenceMode(nextMode: WebPersistenceMode): Promise<void> {
     await this.ensureOpened();
     this.persistenceMode = nextMode;
-    if (nextMode === 'ephemeral_ram') await wipeEncryptedDeviceStorage();
+    if (nextMode === 'ephemeral_ram') await wipeSavedRecipes();
     savePersistenceMode(nextMode);
     await this.persistIfConfigured();
   }
@@ -522,7 +523,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.shareLinks = [];
     this.pendingImports.clear();
     this.initialized = false;
-    await wipeEncryptedDeviceStorage();
+    await wipeDeviceStorage();
     this.persistenceMode = readSavedPersistenceMode();
   }
 
@@ -837,33 +838,11 @@ export class WasmPwaBackend implements RecetarioBackend {
       local_ai_status: this.linkedChannelId
         ? `Vinculado E2EE (${this.linkedDeviceLabel ?? this.linkedChannelId})`
         : 'Motor Rust en WebAssembly · Post-Cuántico X-Wing',
-      biometric_available: typeof window !== 'undefined' && 'PublicKeyCredential' in window,
+      biometric_available: false,
       wake_lock_active: this.wakeLockSentinel !== null,
       last_backup_iso: null,
       active_recipes_count: this.recipes.length,
       mailbox_invite_url: this.lastMailboxUrl,
-    };
-  }
-
-  async exportEncryptedBackup(): Promise<{
-    filename: string;
-    bytes_b64: string;
-    unique_blobs: number;
-  }> {
-    await this.ensureOpened();
-    const snapshotJson = JSON.stringify({
-      exported_at: new Date().toISOString(),
-      recipes: this.recipes,
-    });
-    const utf8 = new TextEncoder().encode(snapshotJson);
-    let bin = '';
-    for (const byte of utf8) {
-      bin += String.fromCharCode(byte);
-    }
-    return {
-      filename: 'cocinametu_web_recetas.json',
-      bytes_b64: btoa(bin),
-      unique_blobs: 0,
     };
   }
 
