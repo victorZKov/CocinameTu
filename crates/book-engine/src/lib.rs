@@ -54,10 +54,12 @@ pub enum BookEngineError {
 pub enum TrimSize {
     /// Formato editorial clásico de recetario (`170 x 240 mm`, por defecto en `SPEC.md` §4).
     #[default]
+    #[serde(rename = "editorial_170x240", alias = "editorial170x240")]
     Editorial170x240,
     /// Formato compacto A5 (`148 x 210 mm`).
     CompactA5,
     /// Formato cuadrado de mesa (`210 x 210 mm`).
+    #[serde(rename = "square_210x210", alias = "square210x210")]
     Square210x210,
 }
 
@@ -243,4 +245,23 @@ pub struct CompiledBookBundle {
     pub outline: BookOutline,
     pub dpi_report: DpiAuditReport,
     pub used_on_device_assistant: bool,
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    /// Los nombres son los que envía la interfaz (`TrimSize` en `apps/ui-shared/src/types.ts`).
+    #[test]
+    fn trim_sizes_use_the_names_the_interface_sends() {
+        let types = include_str!("../../../apps/ui-shared/src/types.ts");
+        for size in [
+            TrimSize::Editorial170x240,
+            TrimSize::CompactA5,
+            TrimSize::Square210x210,
+        ] {
+            let name = serde_json::to_string(&size).unwrap_or_default();
+            assert!(types.contains(&name.replace('"', "'")), "falta {name}");
+        }
+    }
 }

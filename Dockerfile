@@ -12,7 +12,7 @@ COPY --from=node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates pkg-config \
-    && corepack enable \
+    && corepack enable pnpm \
     && rustup target add wasm32-unknown-unknown \
     && rm -rf /var/lib/apt/lists/*
 
