@@ -56,6 +56,7 @@ import initWasm, {
   wasm_export_cocina_file,
   wasm_generate_mailbox_invite,
   wasm_import_cocina_file,
+  wasm_import_recipe_from_html,
   wasm_open_active_sync_delta,
   wasm_open_device_vault,
   wasm_open_share_link,
@@ -203,6 +204,24 @@ function wasmFailure(err: unknown, fallback: string): Error {
   }
   if (parsed?.kind === 'import_conflict_unresolved' && detail?.existing_title) {
     return new Error(`Falta elegir qué hacer con «${detail.existing_title}».`);
+  }
+  if (parsed?.kind === 'web_url_import_unsupported') {
+    return new Error(
+      'En la versión web no se pueden descargar enlaces directamente. Pega el código HTML de la receta o usa la app instalada.',
+    );
+  }
+  if (parsed?.kind === 'importer') {
+    switch (detail?.kind) {
+      case 'empty_html':
+        return new Error('Pega el código HTML de la página con la receta.');
+      case 'recipe_schema_not_found':
+      case 'missing_title':
+      case 'missing_ingredients':
+      case 'missing_instructions':
+        return new Error('No hemos encontrado una receta estructurada en ese código HTML.');
+      default:
+        break;
+    }
   }
   if (parsed?.kind === 'crypto') {
     switch (detail?.kind) {
@@ -614,7 +633,18 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem> {
-    return this.captureFromOcrText(urlOrHtml);
+    await this.ensureOpened();
+    let docJson: string;
+    try {
+      docJson = wasm_import_recipe_from_html(urlOrHtml, CATALOG_JSON);
+    } catch (err) {
+      throw wasmFailure(err, 'No hemos encontrado una receta en ese código HTML.');
+    }
+    const card = this.buildRecipeCard(docJson);
+    this.recipes = [card, ...this.recipes];
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([card.doc]);
+    return card;
   }
 
   async scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe> {

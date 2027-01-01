@@ -7308,6 +7308,7 @@ dependencies = [
  "recetario-crypto",
  "recetario-domain",
  "recetario-heuristic-nlp",
+ "recetario-importer",
  "recetario-nutrition",
  "seed-builder",
  "serde",
