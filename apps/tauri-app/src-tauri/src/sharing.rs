@@ -1182,7 +1182,7 @@ impl TauriCoreState {
                 other => TauriBoundaryError::Db(other.to_string()),
             })?;
 
-        for (entry_index, outcome) in selected_indices.into_iter().zip(outcomes.into_iter()) {
+        for (entry_index, outcome) in selected_indices.into_iter().zip(outcomes) {
             let stored: StoredRecipe = match outcome {
                 ImportOutcome::SavedNew(stored) => {
                     result.saved_new += 1;
