@@ -38,7 +38,7 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Para elegir fotos de tus recetas.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Para que solo tú puedas abrir tus recetas.</string>
+	<string>Para confirmar que eres tú al abrir tus recetas o al conectar un ordenador.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Para escucharte cuando dictas una receta. Tu voz no se guarda ni sale de tu teléfono.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
