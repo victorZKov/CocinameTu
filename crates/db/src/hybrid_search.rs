@@ -51,9 +51,8 @@ pub fn decode_f32_vec_le(blob: &[u8]) -> Option<[f32; VECTOR_DIMS]> {
         return None;
     }
     let mut out = [0.0_f32; VECTOR_DIMS];
-    for (i, chunk) in blob.chunks_exact(4).enumerate() {
-        let arr: [u8; 4] = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        out[i] = f32::from_le_bytes(arr);
+    for (i, chunk) in blob.as_chunks::<4>().0.iter().enumerate() {
+        out[i] = f32::from_le_bytes(*chunk);
     }
     Some(out)
 }
@@ -67,9 +66,9 @@ pub fn blob_cosine_similarity(a: &[u8], b: &[u8]) -> Option<f64> {
     let mut norm_a = 0.0_f64;
     let mut norm_b = 0.0_f64;
 
-    for (ca, cb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-        let va = f64::from(f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]]));
-        let vb = f64::from(f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]));
+    for (ca, cb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        let va = f64::from(f32::from_le_bytes(*ca));
+        let vb = f64::from(f32::from_le_bytes(*cb));
         dot += va * vb;
         norm_a += va * va;
         norm_b += vb * vb;
