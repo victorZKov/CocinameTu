@@ -255,13 +255,31 @@ mod wire_tests {
     #[test]
     fn trim_sizes_use_the_names_the_interface_sends() {
         let types = include_str!("../../../apps/ui-shared/src/types.ts");
-        for size in [
-            TrimSize::Editorial170x240,
-            TrimSize::CompactA5,
-            TrimSize::Square210x210,
+        for (variant, expected_wire) in [
+            (TrimSize::Editorial170x240, "editorial_170x240"),
+            (TrimSize::CompactA5, "compact_a5"),
+            (TrimSize::Square210x210, "square_210x210"),
         ] {
-            let name = serde_json::to_string(&size).unwrap_or_default();
-            assert!(types.contains(&name.replace('"', "'")), "falta {name}");
+            let serialized = serde_json::to_string(&variant).expect("serialize TrimSize");
+            assert_eq!(serialized, format!("\"{expected_wire}\""));
+            assert!(
+                types.contains(&format!("'{expected_wire}'")),
+                "falta {expected_wire} en types.ts"
+            );
+
+            let deserialized: TrimSize =
+                serde_json::from_str(&serialized).expect("deserialize TrimSize");
+            assert_eq!(deserialized, variant);
+        }
+
+        // Compatibilidad hacia atrás con las cadenas heredadas sin guion bajo
+        for (legacy_wire, expected_variant) in [
+            ("\"editorial170x240\"", TrimSize::Editorial170x240),
+            ("\"square210x210\"", TrimSize::Square210x210),
+        ] {
+            let deserialized: TrimSize =
+                serde_json::from_str(legacy_wire).expect("deserialize legacy TrimSize alias");
+            assert_eq!(deserialized, expected_variant);
         }
     }
 }
