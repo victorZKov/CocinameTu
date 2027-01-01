@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -30,7 +30,7 @@ use recetario_domain::{
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
     SubstitutionGoal,
 };
-use recetario_heuristic_nlp::{build_written_recipe, parse_ocr_recipe, WrittenRecipe};
+use recetario_heuristic_nlp::{build_written_recipe, WrittenRecipe};
 use recetario_importer::import_recipe_from_html;
 use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
@@ -41,6 +41,9 @@ use recetario_relay_server::{
 use recetario_sync_backup::{create_snapshot_bytes, BackupProtection};
 use seed_builder::{default_culinary_substitutions, default_food_catalog};
 use serde::{Deserialize, Serialize};
+use tauri_plugin_local_ai::{
+    LocalAiCapability, LocalAiError, LocalAiOrchestrator, OnDeviceAssistant,
+};
 use thiserror::Error;
 
 pub use sharing::{
@@ -263,8 +266,8 @@ impl CoreCell {
 
 struct CoreInner {
     db: Database,
-    catalog_index: FoodCatalogIndex,
-    substitutions: Vec<recetario_domain::CulinarySubstitution>,
+    catalog_index: Arc<FoodCatalogIndex>,
+    substitutions: Arc<Vec<recetario_domain::CulinarySubstitution>>,
     embedder: DeterministicEmbedder,
     cover_images: HashMap<String, String>,
     media_dir: Option<PathBuf>,
@@ -346,7 +349,8 @@ impl TauriCoreState {
                 .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         }
 
-        let catalog_index = FoodCatalogIndex::new(foods);
+        let catalog_index = Arc::new(FoodCatalogIndex::new(foods));
+        let substitutions = Arc::new(substitutions);
         let embedder =
             DeterministicEmbedder::new().map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
 
@@ -460,12 +464,43 @@ impl TauriCoreState {
         &self,
         raw_text: &str,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        self.capture_from_ocr_text_with_assistant(raw_text, None)
+    }
+
+    pub fn capture_from_ocr_text_with_assistant(
+        &self,
+        raw_text: &str,
+        assistant: Option<&dyn OnDeviceAssistant>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let (catalog_index, substitutions) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            (
+                Arc::clone(&guard.catalog_index),
+                Arc::clone(&guard.substitutions),
+            )
+        };
+
+        let orchestrated = match assistant {
+            Some(ai) => LocalAiOrchestrator::new(
+                BorrowedOnDeviceAssistant(ai),
+                catalog_index,
+                substitutions,
+            )
+            .structure_ocr_with_fallback(raw_text),
+            None => {
+                LocalAiOrchestrator::new(UnavailableOnDeviceAssistant, catalog_index, substitutions)
+                    .structure_ocr_with_fallback(raw_text)
+            }
+        }
+        .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let doc = parse_ocr_recipe(raw_text, &guard.catalog_index)
-            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
         let CoreInner {
             ref mut db,
             ref catalog_index,
@@ -477,9 +512,9 @@ impl TauriCoreState {
             db,
             catalog_index,
             embedder,
-            doc,
+            orchestrated.doc,
             SourceType::OcrPhoto,
-            ExtractionEngine::RustHeuristic,
+            orchestrated.engine_used,
         )?;
         Ok(map_stored_to_card(stored, cover_images))
     }
@@ -757,6 +792,15 @@ impl TauriCoreState {
         spec: &BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
     ) -> Result<BookPreviewDto, TauriBoundaryError> {
+        self.preview_book_studio_with_assistant(spec, chapters_override, None)
+    }
+
+    pub fn preview_book_studio_with_assistant(
+        &self,
+        spec: &BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+        assistant: Option<&dyn OnDeviceAssistant>,
+    ) -> Result<BookPreviewDto, TauriBoundaryError> {
         let guard = self
             .inner
             .lock()
@@ -785,7 +829,7 @@ impl TauriCoreState {
                     theme_title: Some(spec.title.clone()),
                     ..BookCurationOptions::default()
                 },
-                None,
+                assistant,
             )
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
             plan.outline
@@ -833,6 +877,15 @@ impl TauriCoreState {
         &self,
         spec: &BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
+    ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
+        self.compile_book_pdfs_cmd_with_assistant(spec, chapters_override, None)
+    }
+
+    pub fn compile_book_pdfs_cmd_with_assistant(
+        &self,
+        spec: &BookSpecInputDto,
+        chapters_override: Option<Vec<BookChapterDto>>,
+        assistant: Option<&dyn OnDeviceAssistant>,
     ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
         let guard = self
             .inner
@@ -886,7 +939,7 @@ impl TauriCoreState {
             custom_outline,
         };
 
-        let bundle = compile_book_pdfs(&project, &curatables, None)
+        let bundle = compile_book_pdfs(&project, &curatables, assistant)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
 
         Ok(CompiledBookDownloadDto {
@@ -1270,6 +1323,64 @@ impl TauriCoreState {
     }
 }
 
+/// Puente ligero para pasar `&dyn OnDeviceAssistant` a `LocalAiOrchestrator<A>`.
+struct BorrowedOnDeviceAssistant<'a>(&'a dyn OnDeviceAssistant);
+
+impl OnDeviceAssistant for BorrowedOnDeviceAssistant<'_> {
+    fn capability(&self) -> LocalAiCapability {
+        self.0.capability()
+    }
+
+    fn structure_ocr_recipe(&self, clean_ocr_text: &str) -> Result<RecipeDocV1, LocalAiError> {
+        self.0.structure_ocr_recipe(clean_ocr_text)
+    }
+
+    fn polish_improvement_tips(
+        &self,
+        recipe: &RecipeDocV1,
+        rule_hints: &[String],
+    ) -> Result<Vec<String>, LocalAiError> {
+        self.0.polish_improvement_tips(recipe, rule_hints)
+    }
+
+    fn organize_book_chapters(
+        &self,
+        compact_catalog: &str,
+        user_theme: &str,
+    ) -> Result<BookOutline, LocalAiError> {
+        self.0.organize_book_chapters(compact_catalog, user_theme)
+    }
+}
+
+/// Asistente nulo cuando no se inyecta asistente nativo (fuerza la vía determinista en `LocalAiOrchestrator`).
+struct UnavailableOnDeviceAssistant;
+
+impl OnDeviceAssistant for UnavailableOnDeviceAssistant {
+    fn capability(&self) -> LocalAiCapability {
+        LocalAiCapability::Unavailable("sin asistente local configurado".to_string())
+    }
+
+    fn structure_ocr_recipe(&self, _clean_ocr_text: &str) -> Result<RecipeDocV1, LocalAiError> {
+        Err(LocalAiError::NotSupported)
+    }
+
+    fn polish_improvement_tips(
+        &self,
+        _recipe: &RecipeDocV1,
+        _rule_hints: &[String],
+    ) -> Result<Vec<String>, LocalAiError> {
+        Err(LocalAiError::NotSupported)
+    }
+
+    fn organize_book_chapters(
+        &self,
+        _compact_catalog: &str,
+        _user_theme: &str,
+    ) -> Result<BookOutline, LocalAiError> {
+        Err(LocalAiError::NotSupported)
+    }
+}
+
 /// Archivo donde se guarda la foto de una receta. `None` si no hay carpeta o el `id` no sirve de nombre.
 fn cover_path(media_dir: Option<&Path>, recipe_id: &str) -> Option<PathBuf> {
     let safe = !recipe_id.is_empty()
@@ -1625,6 +1736,7 @@ pub mod setup;
 
 pub mod commands {
     use tauri::{Manager, Runtime, State};
+    use tauri_plugin_local_ai::LocalAiExt;
 
     use super::{
         BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
@@ -1651,11 +1763,12 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_capture_ocr(
+    pub async fn cmd_capture_ocr<R: Runtime>(
+        app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         raw_ocr_text: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.capture_from_ocr_text(&raw_ocr_text)
+        state.capture_from_ocr_text_with_assistant(&raw_ocr_text, Some(app.local_ai().assistant()))
     }
 
     #[tauri::command]
@@ -1751,21 +1864,31 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_preview_book_studio(
+    pub fn cmd_preview_book_studio<R: Runtime>(
+        app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         spec: BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
     ) -> Result<BookPreviewDto, TauriBoundaryError> {
-        state.preview_book_studio(&spec, chapters_override)
+        state.preview_book_studio_with_assistant(
+            &spec,
+            chapters_override,
+            Some(app.local_ai().assistant()),
+        )
     }
 
     #[tauri::command]
-    pub fn cmd_compile_book_pdfs(
+    pub fn cmd_compile_book_pdfs<R: Runtime>(
+        app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         spec: BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
     ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
-        state.compile_book_pdfs_cmd(&spec, chapters_override)
+        state.compile_book_pdfs_cmd_with_assistant(
+            &spec,
+            chapters_override,
+            Some(app.local_ai().assistant()),
+        )
     }
 
     #[tauri::command]
@@ -2027,5 +2150,228 @@ mod tests {
             .expect("submit xwing");
         assert_eq!(box_id, "libro-tauri");
         assert!(env_len > 1100);
+    }
+
+    struct MockLocalAssistant {
+        capability: LocalAiCapability,
+        ocr_result: Result<RecipeDocV1, LocalAiError>,
+        outline_result: Result<BookOutline, LocalAiError>,
+    }
+
+    impl OnDeviceAssistant for MockLocalAssistant {
+        fn capability(&self) -> LocalAiCapability {
+            self.capability.clone()
+        }
+
+        fn structure_ocr_recipe(&self, _clean_ocr_text: &str) -> Result<RecipeDocV1, LocalAiError> {
+            self.ocr_result.clone()
+        }
+
+        fn polish_improvement_tips(
+            &self,
+            _recipe: &RecipeDocV1,
+            _rule_hints: &[String],
+        ) -> Result<Vec<String>, LocalAiError> {
+            Err(LocalAiError::NotSupported)
+        }
+
+        fn organize_book_chapters(
+            &self,
+            _compact_catalog: &str,
+            _user_theme: &str,
+        ) -> Result<BookOutline, LocalAiError> {
+            self.outline_result.clone()
+        }
+    }
+
+    fn sample_ai_structured_recipe(title: &str) -> RecipeDocV1 {
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: title.to_string(),
+            author_note: Some("Receta estructurada por NPU local".to_string()),
+            servings_base: 4,
+            prep_minutes: 10,
+            cook_minutes: 20,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![IngredientItem {
+                id: new_uuid_v7(),
+                display_text: "200 g de arroz".to_string(),
+                canonical_food_id: Some("arroz".to_string()),
+                quantity_value: Some(200.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: None,
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            }],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocer el arroz 18 minutos.".to_string(),
+                timer_seconds: Some(1080),
+                temperature_celsius: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn ocr_capture_and_book_curation_wire_local_ai_orchestrator_with_fallback() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let ocr_text = "Arroz blanco (4 personas)\nIngredientes:\n- 200 g de arroz\nPreparación:\n1. Cocer 18 minutos.";
+
+        // 1a. Available con AppleFoundationModels -> guarda ExtractionEngine::AppleFm
+        let apple_ai = MockLocalAssistant {
+            capability: LocalAiCapability::AppleFoundationModels,
+            ocr_result: Ok(sample_ai_structured_recipe("Arroz al estilo Apple FM")),
+            outline_result: Err(LocalAiError::NotSupported),
+        };
+        let apple_card = state
+            .capture_from_ocr_text_with_assistant(ocr_text, Some(&apple_ai))
+            .expect("apple capture");
+        assert_eq!(apple_card.doc.title, "Arroz al estilo Apple FM");
+        {
+            let guard = state.inner.lock().expect("lock");
+            let stored = guard
+                .db
+                .get_recipe(&apple_card.doc.id)
+                .expect("db")
+                .expect("stored");
+            assert_eq!(stored.extraction_engine, ExtractionEngine::AppleFm);
+        }
+
+        // 1b. Available con AndroidGeminiNano -> guarda ExtractionEngine::GeminiNano
+        let gemini_ai = MockLocalAssistant {
+            capability: LocalAiCapability::AndroidGeminiNano,
+            ocr_result: Ok(sample_ai_structured_recipe("Arroz al estilo Gemini Nano")),
+            outline_result: Err(LocalAiError::NotSupported),
+        };
+        let gemini_card = state
+            .capture_from_ocr_text_with_assistant(ocr_text, Some(&gemini_ai))
+            .expect("gemini capture");
+        assert_eq!(gemini_card.doc.title, "Arroz al estilo Gemini Nano");
+        {
+            let guard = state.inner.lock().expect("lock");
+            let stored = guard
+                .db
+                .get_recipe(&gemini_card.doc.id)
+                .expect("db")
+                .expect("stored");
+            assert_eq!(stored.extraction_engine, ExtractionEngine::GeminiNano);
+        }
+
+        // 2. Unavailable -> cae a RustHeuristic sin perder datos
+        let unavailable_ai = MockLocalAssistant {
+            capability: LocalAiCapability::Unavailable("sin NPU".to_string()),
+            ocr_result: Ok(sample_ai_structured_recipe("No debe usarse")),
+            outline_result: Err(LocalAiError::NotSupported),
+        };
+        let unavail_card = state
+            .capture_from_ocr_text_with_assistant(ocr_text, Some(&unavailable_ai))
+            .expect("unavailable fallback");
+        assert_ne!(unavail_card.doc.title, "No debe usarse");
+        assert!(!unavail_card.doc.ingredients.is_empty());
+        {
+            let guard = state.inner.lock().expect("lock");
+            let stored = guard
+                .db
+                .get_recipe(&unavail_card.doc.id)
+                .expect("db")
+                .expect("stored");
+            assert_eq!(stored.extraction_engine, ExtractionEngine::RustHeuristic);
+        }
+
+        // 3. BatteryQuotaExceeded -> cae a RustHeuristic sin perder datos
+        let battery_ai = MockLocalAssistant {
+            capability: LocalAiCapability::AndroidGeminiNano,
+            ocr_result: Err(LocalAiError::BatteryQuotaExceeded),
+            outline_result: Err(LocalAiError::BatteryQuotaExceeded),
+        };
+        let battery_card = state
+            .capture_from_ocr_text_with_assistant(ocr_text, Some(&battery_ai))
+            .expect("battery fallback");
+        assert!(!battery_card.doc.ingredients.is_empty());
+        assert!(!battery_card.doc.steps.is_empty());
+        {
+            let guard = state.inner.lock().expect("lock");
+            let stored = guard
+                .db
+                .get_recipe(&battery_card.doc.id)
+                .expect("db")
+                .expect("stored");
+            assert_eq!(stored.extraction_engine, ExtractionEngine::RustHeuristic);
+        }
+
+        // 4. SchemaValidationFailed -> cae a RustHeuristic sin perder datos
+        let bad_schema_ai = MockLocalAssistant {
+            capability: LocalAiCapability::AppleFoundationModels,
+            ocr_result: Err(LocalAiError::SchemaValidationFailed(
+                "campo faltante".to_string(),
+            )),
+            outline_result: Err(LocalAiError::SchemaValidationFailed(
+                "capítulo vacío".to_string(),
+            )),
+        };
+        let schema_card = state
+            .capture_from_ocr_text_with_assistant(ocr_text, Some(&bad_schema_ai))
+            .expect("schema fallback");
+        assert!(!schema_card.doc.ingredients.is_empty());
+        assert!(!schema_card.doc.steps.is_empty());
+        {
+            let guard = state.inner.lock().expect("lock");
+            let stored = guard
+                .db
+                .get_recipe(&schema_card.doc.id)
+                .expect("db")
+                .expect("stored");
+            assert_eq!(stored.extraction_engine, ExtractionEngine::RustHeuristic);
+        }
+
+        // 5. Curación del libro usa el asistente si está disponible y cae al orden determinista si falla
+        let all_ids: Vec<String> = state
+            .list_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.id)
+            .collect();
+        let book_ai = MockLocalAssistant {
+            capability: LocalAiCapability::AppleFoundationModels,
+            ocr_result: Err(LocalAiError::NotSupported),
+            outline_result: Ok(BookOutline {
+                book_title_suggestion: Some("Recetario Organizado por NPU".to_string()),
+                chapters: vec![BookChapterPlan {
+                    title: "Capítulo Único IA Local".to_string(),
+                    subtitle: Some("Ordenado en el dispositivo".to_string()),
+                    recipe_ids: all_ids,
+                }],
+            }),
+        };
+        let spec = BookSpecInputDto {
+            title: "Mi Libro".to_string(),
+            subtitle: String::new(),
+            dedication: String::new(),
+            binding_type: BindingType::Hardcover,
+            trim_size: TrimSize::Editorial170x240,
+            paper_ppi: 400,
+            template_style: BookTemplateStyle::ClassicFamily,
+        };
+        let preview_ai = state
+            .preview_book_studio_with_assistant(&spec, None, Some(&book_ai))
+            .expect("preview ai");
+        assert_eq!(preview_ai.chapters.len(), 1);
+        assert_eq!(preview_ai.chapters[0].title, "Capítulo Único IA Local");
+
+        let preview_fallback = state
+            .preview_book_studio_with_assistant(&spec, None, Some(&battery_ai))
+            .expect("preview fallback");
+        assert!(preview_fallback
+            .chapters
+            .iter()
+            .all(|c| c.title != "Capítulo Único IA Local"));
+
+        let compiled_ai = state
+            .compile_book_pdfs_cmd_with_assistant(&spec, None, Some(&book_ai))
+            .expect("compile ai");
+        assert!(compiled_ai.interior_page_count >= 1);
     }
 }
