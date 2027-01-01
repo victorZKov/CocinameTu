@@ -743,7 +743,6 @@ impl Database {
         let servings_i64: i64 = row.get(7)?;
         let prep_i64: i64 = row.get(8)?;
         let cook_i64: i64 = row.get(9)?;
-        let total_i64: i64 = row.get(10)?;
         let difficulty_str: String = row.get(11)?;
         let category_str: String = row.get(12)?;
         let flavor_json: String = row.get(13)?;
@@ -775,7 +774,6 @@ impl Database {
         // tiempos para que el documento cargado sea válido y se pueda escalar, compartir, exportar
         // y volver a guardar.
         let (prep_minutes, cook_minutes) = fit_phase_minutes_to_total(prep_minutes, cook_minutes);
-        let total_minutes = total_minutes_from_row(total_i64);
         let times_cooked =
             u32::try_from(times_cooked_i64).map_err(|e| DbError::NumericConversion {
                 column: "times_cooked".to_string(),
@@ -808,12 +806,12 @@ impl Database {
         };
 
         Ok(Some(StoredRecipe {
+            total_minutes: doc.total_minutes(),
             doc,
             slug,
             source_type: SourceType::from_str(&source_type_str)?,
             source_url,
             extraction_engine: ExtractionEngine::from_str(&engine_str)?,
-            total_minutes,
             dietary_flags,
             nutrition_per_serving_json: nutrition_json,
             times_cooked,

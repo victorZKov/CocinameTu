@@ -362,7 +362,7 @@ pub fn compile_book_pdfs_with_food_names(
                 // La nota familiar se preserva byte a byte intacta
                 author_note: doc.author_note.clone(),
                 servings_base: doc.servings_base,
-                total_minutes: u32::from(doc.prep_minutes) + u32::from(doc.cook_minutes),
+                total_minutes: u32::from(doc.total_minutes()),
                 difficulty_es: difficulty_label_es(doc.difficulty).to_string(),
                 category_es: category_label_es(doc.category).to_string(),
                 photo_path: photo_vpath,

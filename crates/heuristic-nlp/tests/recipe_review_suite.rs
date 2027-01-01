@@ -300,3 +300,22 @@ fn tidies_the_text_without_changing_what_it_says() {
     );
     assert_eq!(tidy_recipe(&long).steps.lines().count(), 3);
 }
+
+#[test]
+fn unknown_cooking_time_is_not_invented() {
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+    let build = |steps: &str| {
+        let fields = recipe("Lentejas", 4, "300 g de lentejas\n1 chorizo", steps);
+        build_written_recipe(&fields, None, &catalog).expect("receta válida")
+    };
+    assert_eq!(build("Cocer todo").total_minutes(), 0);
+    assert_eq!(build("Cocer todo 45 minutos").total_minutes(), 50);
+
+    // Guardada por una versión anterior, con la preparación calculada por el número de líneas.
+    let mut old = build("Cocer todo");
+    old.prep_minutes = 5;
+    assert_eq!(old.total_minutes(), 0);
+    // Y una ensalada con su tiempo escrito se respeta.
+    old.prep_minutes = 15;
+    assert_eq!(old.total_minutes(), 15);
+}

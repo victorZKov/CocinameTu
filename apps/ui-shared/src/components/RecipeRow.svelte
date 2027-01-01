@@ -16,9 +16,16 @@
   </span>
   <span class="row-text">
     <strong>{item.doc.title}</strong>
-    <small>
-      {item.total_minutes} minutos{item.shared_by ? ` · De ${item.shared_by}` : ''}
-    </small>
+    {#if item.total_minutes > 0 || item.shared_by}
+      <small>
+        {[
+          item.total_minutes > 0 ? `${item.total_minutes} minutos` : '',
+          item.shared_by ? `De ${item.shared_by}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </small>
+    {/if}
   </span>
   <span class="row-arrow"><Icon name="arrow" size={22} /></span>
 </button>

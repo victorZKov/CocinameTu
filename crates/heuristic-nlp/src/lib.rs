@@ -2024,12 +2024,11 @@ fn estimate_prep_and_cook_minutes(
         .iter()
         .filter_map(|s| s.timer_seconds)
         .fold(0_u32, u32::saturating_add);
-    let cook_minutes = if total_timer_secs > 0 {
-        let mins = total_timer_secs.div_ceil(60);
-        u16::try_from(mins).unwrap_or(60)
-    } else {
-        0
-    };
+    // Sin ningún tiempo en los pasos no se sabe cuánto se tarda: mejor no decir nada.
+    if total_timer_secs == 0 {
+        return (0, 0);
+    }
+    let cook_minutes = u16::try_from(total_timer_secs.div_ceil(60)).unwrap_or(60);
 
     let base_prep = ingredients.len().saturating_add(steps.len()).clamp(5, 35);
     let prep_minutes = u16::try_from(base_prep).unwrap_or(10);

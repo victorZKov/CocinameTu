@@ -44,7 +44,7 @@
       </div>
       <div class="hero-text">
         <h2 id="idea-title">{idea.doc.title}</h2>
-        <p>Se hace en {idea.total_minutes} minutos</p>
+        {#if idea.total_minutes > 0}<p>Se hace en {idea.total_minutes} minutos</p>{/if}
         <button
           type="button"
           class="btn-pill btn-primary-tangerine main-action"

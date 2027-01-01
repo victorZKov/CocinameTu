@@ -103,7 +103,7 @@
         == #recipe.title #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[
-          #text(size: 8pt, weight: "bold", fill: tangerine)[#recipe.total_minutes min · #recipe.servings_base comensales]
+          #text(size: 8pt, weight: "bold", fill: tangerine)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
         ]
         #h(4pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: mint-soft)[

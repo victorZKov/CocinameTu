@@ -910,10 +910,7 @@ fn preview_stored_recipe(input: &SaveRecipeInput) -> StoredRecipe {
         source_type: input.source_type,
         source_url: input.source_url.clone(),
         extraction_engine: input.extraction_engine,
-        total_minutes: input
-            .doc
-            .prep_minutes
-            .saturating_add(input.doc.cook_minutes),
+        total_minutes: input.doc.total_minutes(),
         dietary_flags: input.dietary_flags.clone(),
         nutrition_per_serving_json: input.nutrition_per_serving_json.clone(),
         times_cooked: 0,

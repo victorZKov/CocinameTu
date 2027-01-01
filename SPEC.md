@@ -376,6 +376,7 @@ Repasa una receta escrita, dictada, pegada, importada o fotografiada antes de gu
 2. **Cantidades que faltan (`suggestions`, sitio `ingredients`):** salen de una tabla de cantidades habituales por persona, según el alimento y el tipo de plato, multiplicadas por el número de comensales. También se proponen los ingredientes que aparecen en los pasos y no en la lista.
 3. **Datos que faltan en los pasos (`suggestions`, sitio `steps`):** tiempo de cocción y temperatura del horno habituales.
 4. **Avisos (`advice`):** cantidad muy alta o muy baja para los comensales, temperatura imposible, tiempo demasiado corto o largo, pasos en un orden que no cuadra, pasos sin ninguna acción e ingredientes que no se usan. Un aviso no cambia la receta ni impide guardarla.
+   * Si ningún paso dice cuánto dura, el tiempo total es desconocido (`RecipeDocV1::total_minutes() == 0`): no se muestra ni en pantalla ni en el libro, y la receta no sale al buscar platos rápidos.
 5. **Decide la persona:** ninguna sugerencia se aplica sin pulsar «Poner» o «Ponerlo todo», y se puede deshacer. Un alimento que no está en la tabla se deja sin sugerencia.
 
 Contrato: `review_recipe(fields, catalog) -> RecipeReview { tidy, untidy, suggestions, advice }` y `apply_suggestions(fields, chosen)`. Se expone como `cmd_review_recipe` y `cmd_apply_suggestions` (Tauri) y `wasm_review_recipe` y `wasm_apply_suggestions` (web). Suite: `recipe_review_suite`.

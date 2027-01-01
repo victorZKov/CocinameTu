@@ -660,7 +660,7 @@ fn preview_card(
     Ok(RecipeCardDto {
         doc: doc.clone(),
         slug: doc.slug(),
-        total_minutes: doc.prep_minutes.saturating_add(doc.cook_minutes),
+        total_minutes: doc.total_minutes(),
         dietary_flags: report.dietary_flags,
         times_cooked: 0,
         family_rating: None,

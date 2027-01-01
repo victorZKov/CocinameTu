@@ -535,7 +535,7 @@ pub fn search_recipes_json_core(
 
     let mut matched_ids = Vec::new();
     for doc in &docs {
-        let total = doc.prep_minutes.saturating_add(doc.cook_minutes);
+        let total = doc.total_minutes();
         let ing_joined = doc
             .ingredients
             .iter()

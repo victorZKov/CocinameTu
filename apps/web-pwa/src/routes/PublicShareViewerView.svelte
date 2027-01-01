@@ -177,7 +177,9 @@
         </div>
         <div>
           <h1>{card.doc.title}</h1>
-          <p class="lead">Se hace en {card.total_minutes} minutos</p>
+          {#if card.total_minutes > 0}
+            <p class="lead">Se hace en {card.total_minutes} minutos</p>
+          {/if}
         </div>
 
         <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={cook}>

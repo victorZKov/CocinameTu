@@ -679,6 +679,20 @@ pub fn fit_phase_minutes_to_total(prep_minutes: u16, cook_minutes: u16) -> (u16,
 }
 
 impl RecipeDocV1 {
+    /// Minutos que se tarda en total, o 0 si no se saben.
+    ///
+    /// Antes, una receta sin ningún tiempo en los pasos se guardaba con una preparación calculada
+    /// por el número de líneas (unas lentejas salían en 5 minutos). Ese valor se reconoce aquí y
+    /// se trata como desconocido.
+    #[must_use]
+    pub fn total_minutes(&self) -> u16 {
+        let lines = self.ingredients.len().saturating_add(self.steps.len());
+        if self.cook_minutes == 0 && usize::from(self.prep_minutes) == lines.clamp(5, 35) {
+            return 0;
+        }
+        self.prep_minutes.saturating_add(self.cook_minutes)
+    }
+
     /// Valida estrictamente todos los invariantes del documento `RecipeDocV1`.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.schema_version != RECIPE_SCHEMA_VERSION_V1 {

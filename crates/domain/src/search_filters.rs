@@ -312,7 +312,8 @@ pub fn recipe_matches_filters(
     filters: &SearchFilters,
 ) -> bool {
     if let Some(max_mins) = filters.max_total_minutes {
-        if total_minutes > max_mins {
+        // 0 es «no se sabe»: no se puede prometer que sea rápida.
+        if total_minutes == 0 || total_minutes > max_mins {
             return false;
         }
     }

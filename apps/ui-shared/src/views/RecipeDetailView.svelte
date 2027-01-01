@@ -58,6 +58,17 @@
     scaled ? scaled.ingredients.map((entry) => entry.item) : item.doc.ingredients,
   );
   let steps = $derived(scaled?.steps ?? item.doc.steps);
+  let about = $derived(
+    [
+      item.total_minutes > 0 ? `Se hace en ${item.total_minutes} minutos` : '',
+      item.times_cooked > 0
+        ? `Cocinada ${item.times_cooked} ${item.times_cooked === 1 ? 'vez' : 'veces'}`
+        : '',
+      item.shared_by ? `Te la envió ${item.shared_by}` : '',
+    ]
+      .filter(Boolean)
+      .join('. '),
+  );
 
   function pickPhoto(event: Event): void {
     const input = event.currentTarget as HTMLInputElement;
@@ -76,11 +87,7 @@
 
   <header>
     <h1>{item.doc.title}</h1>
-    <p class="lead">
-      Se hace en {item.total_minutes} minutos{item.times_cooked > 0
-        ? ` · Cocinada ${item.times_cooked} ${item.times_cooked === 1 ? 'vez' : 'veces'}`
-        : ''}{item.shared_by ? `. Te la envió ${item.shared_by}` : ''}
-    </p>
+    {#if about}<p class="lead">{about}</p>{/if}
     {#if onRate}
       <div class="rating-row" role="group" aria-label="Valoración de la familia">
         <span class="rating-label">¿Qué tal sale?</span>

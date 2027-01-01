@@ -495,7 +495,8 @@
               <div class="recipe-text">
                 <strong>{entry.card.doc.title}</strong>
                 <span class="meta">
-                  {entry.card.total_minutes} min · {entry.card.doc.servings_base}
+                  {entry.card.total_minutes > 0 ? `${entry.card.total_minutes} min · ` : ''}{entry.card.doc
+                    .servings_base}
                   {entry.card.doc.servings_base === 1 ? 'ración' : 'raciones'}
                   {#if kcalByIndex[entry.index] !== undefined}
                     · {kcalByIndex[entry.index]} kcal por ración

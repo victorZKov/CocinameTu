@@ -302,7 +302,8 @@ fn convert_schema_org_recipe(
                 cook_minutes = u16::try_from(step_secs.div_ceil(60)).unwrap_or(30);
             }
         }
-        if prep_minutes == 0 {
+        // Sin tiempos en la página ni en los pasos, el total queda en 0: no se sabe.
+        if prep_minutes == 0 && cook_minutes > 0 {
             let est = ingredients.len().saturating_mul(2).clamp(5, 30);
             prep_minutes = u16::try_from(est).unwrap_or(10);
         }
