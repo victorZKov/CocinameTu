@@ -26,8 +26,8 @@ impl Default for DesktopSecurityInner {
     }
 }
 
-/// Motor de seguridad simulado en memoria para Linux/macOS (permite verificar bóveda biométrica,
-/// denegación biométrica y `WakeLock` de Modo Cocina en runners CI Ubuntu sin GUI).
+/// Motor de seguridad simulado en memoria para Linux/macOS (permite verificar bóveda biométrica
+/// y denegación biométrica; en escritorio `WakeLock` no inhibe la suspensión del SO y devuelve `false`).
 #[derive(Debug, Clone, Default)]
 pub struct DesktopSecurityEngine {
     inner: Arc<Mutex<DesktopSecurityInner>>,
@@ -129,13 +129,16 @@ impl DesktopSecurityEngine {
         Ok(guard.vault.remove(key_id.trim()).is_some())
     }
 
+    /// En escritorio no inhibe la suspensión del sistema operativo, por lo que devuelve `enabled: false`
+    /// para no mostrar un estado falso en la interfaz del Modo Cocina.
     pub fn set_wake_lock(&self, enabled: bool) -> Result<WakeLockState, MobileSecurityError> {
+        let _ = enabled;
         let mut guard = self
             .inner
             .lock()
             .map_err(|e| MobileSecurityError::InternalState(e.to_string()))?;
-        guard.wake_lock_active = enabled;
-        Ok(WakeLockState { enabled })
+        guard.wake_lock_active = false;
+        Ok(WakeLockState { enabled: false })
     }
 
     pub fn wake_lock_state(&self) -> Result<WakeLockState, MobileSecurityError> {
