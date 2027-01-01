@@ -136,4 +136,44 @@ describe('service worker build version injection', () => {
     expect(claimed).toBe(true);
     expect(deleted).toEqual(['cocinametu-offline-v1', `cocinametu-offline-${match1?.[1]}`]);
   });
+
+  it('stores the front page but never mailbox or shared recipe pages', async () => {
+    const sw = fs.readFileSync(path.resolve(import.meta.dirname, '../public/sw.js'), 'utf8');
+    const puts: string[] = [];
+    type FetchEvent = {
+      request: { method: string; mode: string; url: string };
+      respondWith: (resp: Promise<unknown>) => void;
+      waitUntil: (work: Promise<unknown>) => void;
+    };
+    const handlers: Record<string, (event: FetchEvent) => void> = {};
+    const fakeSelf = {
+      location: { origin: 'https://cocinametu.es' },
+      addEventListener: (name: string, handler: (event: FetchEvent) => void) => {
+        handlers[name] = handler;
+      },
+    };
+    let current = '';
+    const fakeCaches = {
+      open: async () => ({
+        put: async () => {
+          puts.push(current);
+        },
+      }),
+    };
+    const fakeFetch = async () => ({ ok: true, clone: () => ({}) });
+    new Function('self', 'caches', 'fetch', sw)(fakeSelf, fakeCaches, fakeFetch);
+
+    for (const target of ['/', '/m/caja-1#huella', '/s/receta-1#clave', '/mi-pagina']) {
+      current = target;
+      const pending: Promise<unknown>[] = [];
+      handlers.fetch?.({
+        request: { method: 'GET', mode: 'navigate', url: `https://cocinametu.es${target}` },
+        respondWith: (resp) => pending.push(resp),
+        waitUntil: (work) => pending.push(work),
+      });
+      await pending[0];
+      await Promise.all(pending);
+    }
+    expect(puts).toEqual(['/', '/mi-pagina']);
+  });
 });

@@ -317,6 +317,11 @@
         Se crea un archivo con {recipes.length === 1 ? 'tu receta' : `tus ${recipes.length} recetas`}.
         Te sirve si cambias de teléfono o lo pierdes.
       </p>
+      {#if !password.trim()}
+        <p class="lead">
+          Sin contraseña, cualquiera que tenga el archivo puede abrirlo y ver tus recetas.
+        </p>
+      {/if}
       <button
         type="button"
         class="btn-pill btn-primary-tangerine main-action"

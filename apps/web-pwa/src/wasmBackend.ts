@@ -411,14 +411,18 @@ export class WasmPwaBackend implements RecetarioBackend {
     }
     const previousMode = this.persistenceMode;
     this.persistenceMode = nextMode;
-    if (nextMode === 'ephemeral_ram') {
-      await this.deps.wipeSavedRecipes();
-      this.lastPersistError = null;
-    }
     try {
+      if (nextMode === 'ephemeral_ram') {
+        await this.deps.wipeSavedRecipes();
+        this.lastPersistError = null;
+      }
       await this.persistIfConfigured();
     } catch (err) {
       this.persistenceMode = previousMode;
+      if (nextMode === 'ephemeral_ram') {
+        // El borrado a medias pudo quitar la clave o la copia: se vuelven a guardar las recetas abiertas.
+        await this.persistIfConfigured().catch(() => undefined);
+      }
       this.notifyState();
       throw err;
     }
@@ -716,9 +720,12 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.pendingImports.clear();
     this.lastBookPreview = null;
     this.initialized = false;
-    await this.deps.wipeDeviceStorage();
-    this.persistenceMode = this.deps.readSavedPersistenceMode();
-    this.notifyState();
+    try {
+      await this.deps.wipeDeviceStorage();
+    } finally {
+      this.persistenceMode = this.deps.readSavedPersistenceMode();
+      this.notifyState();
+    }
   }
 
   async listRecipes(): Promise<RecipeCardItem[]> {

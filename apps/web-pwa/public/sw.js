@@ -43,8 +43,9 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(req, { cache: 'no-cache' })
         .then((resp) => {
-          // Los enlaces de recetas (`/s/…`) llevan etiquetas propias: no se guardan como página común.
-          if (resp.ok && !url.pathname.startsWith('/s/')) {
+          // Los enlaces de recetas (`/s/…`) llevan etiquetas propias, y los de buzones (`/m/…`) dirían en
+          // qué buzón se entró: ninguno se guarda como página común.
+          if (resp.ok && !/^\/[sm]\//.test(url.pathname)) {
             const copy = resp.clone();
             event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)));
           }

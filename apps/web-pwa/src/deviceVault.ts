@@ -263,54 +263,90 @@ export async function readEncryptedVaultBytes(
   return readFromIdb(env);
 }
 
-/** Borra las recetas guardadas en este navegador. Conserva el tamaño de letra y las demás preferencias. */
-export async function wipeSavedRecipes(): Promise<void> {
+const WIPE_FAILED =
+  'No se ha podido borrar todo de este navegador. Cierra las demás páginas de CocinameTu y vuelve a intentarlo.';
+
+async function deleteOpfsVault(env: DeviceVaultEnv, wasActive: boolean): Promise<boolean> {
+  if (!env.getStorageDirectory) return true;
+  let root: FileSystemDirectoryHandle;
   try {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(ACTIVE_STORE_KEY);
-    localStorage.removeItem('cocinametu_pwa_recipes_v1');
+    root = await env.getStorageDirectory();
   } catch {
-    // Ignorar
+    // Hay navegadores que no dejan usar este almacén: solo es un fallo si las recetas estaban en él.
+    return !wasActive;
   }
-
-  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-    try {
-      const root = await navigator.storage.getDirectory();
-      await root.removeEntry(OPFS_VAULT_FILENAME);
-    } catch {
-      // Puede no existir
-    }
-  }
-
-  if (typeof indexedDB !== 'undefined') {
-    try {
-      await new Promise<void>((resolve) => {
-        const del = indexedDB.deleteDatabase(IDB_NAME);
-        del.onsuccess = () => resolve();
-        del.onerror = () => resolve();
-        del.onblocked = () => resolve();
-      });
-    } catch {
-      // Ignorar
-    }
+  try {
+    await root.removeEntry(OPFS_VAULT_FILENAME);
+    return true;
+  } catch (err) {
+    return (err as { name?: unknown } | null)?.name === 'NotFoundError';
   }
 }
 
-/** Borra todo lo que la aplicación ha guardado en este navegador, también sin conexión. */
-export async function wipeDeviceStorage(): Promise<void> {
-  await wipeSavedRecipes();
+async function deleteIdbVault(env: DeviceVaultEnv, wasActive: boolean): Promise<boolean> {
+  const factory = env.indexedDB;
+  if (!factory) return true;
+  try {
+    return await new Promise<boolean>((resolve) => {
+      const del = factory.deleteDatabase(IDB_NAME);
+      del.onsuccess = () => resolve(true);
+      del.onerror = () => resolve(false);
+      // Otra página abierta impide borrarlo.
+      del.onblocked = () => resolve(false);
+    });
+  } catch {
+    return !wasActive;
+  }
+}
+
+/**
+ * Borra las recetas guardadas en este navegador. Conserva el tamaño de letra y las demás preferencias.
+ * Intenta borrar todos los almacenes y, si alguno falla, termina con un error.
+ */
+export async function wipeSavedRecipes(overrideEnv?: DeviceVaultEnv): Promise<void> {
+  const env = defaultEnv(overrideEnv);
+  const active = readActiveStore(env);
+  const opfsDone = await deleteOpfsVault(env, active === 'opfs');
+  const idbDone = await deleteIdbVault(env, active === 'indexeddb');
+  let keysDone = true;
+  try {
+    env.localStorage?.removeItem(TOKEN_STORAGE_KEY);
+    env.localStorage?.removeItem('cocinametu_pwa_recipes_v1');
+    // Si queda una copia, se conserva el dato de dónde está para poder reintentar el borrado.
+    if (opfsDone && idbDone) env.localStorage?.removeItem(ACTIVE_STORE_KEY);
+  } catch {
+    keysDone = false;
+  }
+  if (!opfsDone || !idbDone || !keysDone) throw new Error(WIPE_FAILED);
+}
+
+/**
+ * Borra todo lo que la aplicación ha guardado en este navegador, también sin conexión. Intenta todos los
+ * pasos y, si alguno falla, termina con un error.
+ */
+export async function wipeDeviceStorage(overrideEnv?: DeviceVaultEnv): Promise<void> {
+  let complete = true;
+  try {
+    await wipeSavedRecipes(overrideEnv);
+  } catch {
+    complete = false;
+  }
   try {
     for (const key of Object.keys(localStorage)) {
-      if (key.startsWith('cocinametu')) localStorage.removeItem(key);
+      if (!key.startsWith('cocinametu')) continue;
+      if (key === ACTIVE_STORE_KEY && !complete) continue;
+      localStorage.removeItem(key);
     }
     sessionStorage.clear();
   } catch {
-    // El navegador puede tener bloqueado el almacenamiento.
+    complete = false;
   }
-  try {
-    for (const name of await caches.keys()) await caches.delete(name);
-  } catch {
-    // Sin conexión segura no hay `caches`.
+  if (typeof caches !== 'undefined') {
+    try {
+      for (const name of await caches.keys()) await caches.delete(name);
+    } catch {
+      complete = false;
+    }
   }
 
   try {
@@ -318,4 +354,5 @@ export async function wipeDeviceStorage(): Promise<void> {
   } catch {
     // En modo 100 % offline el servidor local puede no estar activo
   }
+  if (!complete) throw new Error(WIPE_FAILED);
 }
