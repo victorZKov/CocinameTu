@@ -45,10 +45,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin cocinametu \
     && mkdir -p /srv/www /var/lib/cocinametu \
-    && chown -R cocinametu:cocinametu /srv/www /var/lib/cocinametu
+    && chown -R cocinametu:cocinametu /var/lib/cocinametu
 
-COPY --from=builder --chown=cocinametu:cocinametu /build/target/release/recetario-relay-server /usr/local/bin/recetario-relay-server
-COPY --from=builder --chown=cocinametu:cocinametu /build/apps/web-pwa/dist /srv/www
+COPY --from=builder /build/target/release/recetario-relay-server /usr/local/bin/recetario-relay-server
+COPY --from=builder /build/apps/web-pwa/dist /srv/www
+
+RUN chmod 0555 /usr/local/bin/recetario-relay-server \
+    && chmod -R a+rX,go-w /srv/www
 
 USER cocinametu
 WORKDIR /var/lib/cocinametu
