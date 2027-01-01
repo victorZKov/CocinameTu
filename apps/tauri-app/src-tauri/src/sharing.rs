@@ -4,7 +4,7 @@
 //! Las funciones que hablan con el servidor siguen el mismo orden: preparar los datos con el estado
 //! bloqueado, soltar el bloqueo, hacer la petición HTTP y volver a bloquear para guardar el resultado.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use recetario_crypto::{
-    cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr,
+    cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr, encode_base64url,
     encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1,
     open_sync_delta, parse_share_link, seal_share_bundle_v1, seal_sync_delta,
-    verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, ParsedShareLink, SharedPackView,
-    SharedRecipeBundle, SharedRecipeView, SyncDeltaPayloadV1, MAX_OFFLINE_QR_BYTES,
+    verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, MailboxKeypair, ParsedShareLink,
+    SharedPackView, SharedRecipeBundle, SharedRecipeView, SyncDeltaPayloadV1, MAX_OFFLINE_QR_BYTES,
     OFFLINE_QR_PREFIX,
 };
 use recetario_db::{
@@ -30,16 +30,17 @@ use recetario_domain::{
 };
 use recetario_nutrition::analyze_recipe_nutrition;
 use recetario_relay_server::{
-    current_unix_seconds, ListSyncDeltasResponse, PostSyncDeltaResponse, RegisterMailboxRequest,
-    ShareUploadResponse, DELETE_SECRET_HEADER,
+    current_unix_seconds, ListMailboxItemsResponse, ListSyncDeltasResponse, MailboxItemMeta,
+    PostSyncDeltaResponse, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
 };
 use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cover_path, enqueue_sync_for_active_browsers, index_recipe_embedding, map_stored_to_card,
-    prepare_save_input, store_cover, CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState,
-    BASE64_STD,
+    collaborative_mailbox_row_from_record, cover_path, enqueue_sync_for_active_browsers,
+    generate_owner_token_b64, index_recipe_embedding, map_stored_to_card,
+    owner_token_hash_from_b64, prepare_save_input, store_cover, CollaborativeMailboxRecord,
+    CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState, BASE64_STD,
 };
 
 /// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
@@ -55,6 +56,10 @@ const MAX_PENDING_IMPORTS: usize = 4;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 /// Tamaño máximo aceptado para la clave pública de un buzón descargada del servidor.
 const MAX_MAILBOX_PUBKEY_BYTES: usize = 4 * 1024;
+/// Tamaño máximo de la respuesta paginada de metadatos `GET /v1/mailbox/{box_id}/items`.
+pub const MAX_MAILBOX_LIST_BYTES: usize = 2 * 1024 * 1024;
+/// Tamaño máximo de un sobre cifrado individual descargado desde `GET /v1/mailbox/{box_id}/items/{item_id}`.
+pub const MAX_MAILBOX_ITEM_BYTES: usize = MAX_SHARE_BLOB_BYTES + 64 * 1024;
 
 const MSG_OFFLINE: &str =
     "No se pudo conectar con el servidor de CocinameTu. Comprueba tu conexión a internet e inténtalo de nuevo.";
@@ -187,6 +192,29 @@ pub struct SyncPushResultDto {
     pub upserted_recipes: u32,
     pub deleted_recipes: u32,
     pub revoked_channels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollaborativeMailboxDto {
+    pub box_id: String,
+    pub invite_url: String,
+    pub relay_base_url: String,
+    pub created_at_unix: i64,
+    pub pending_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxUnreadableItemDto {
+    pub item_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailboxPickupPreviewDto {
+    pub box_id: String,
+    pub preview: Option<ImportPreviewDto>,
+    pub unreadable_items: Vec<MailboxUnreadableItemDto>,
+    pub total_fetched: usize,
 }
 
 /// Paquete abierto y pendiente de que el usuario decida qué guardar.
@@ -1264,55 +1292,428 @@ impl TauriCoreState {
     }
 
     /// Crea un buzón de libro familiar y lo registra en el servidor para que la invitación funcione.
+    ///
+    /// Si el identificador ya existe en local, reutiliza su par de claves sin sobrescribirlo ni
+    /// destruirlo nunca. Un buzón nuevo se guarda en memoria y en SQLite únicamente tras recibir 2xx
+    /// del servidor, distinguiendo `409 Conflict` (`mailbox_id_taken`) de fallos de red.
     pub async fn create_collaborative_mailbox_via_relay(
         &self,
         box_id: &str,
     ) -> Result<String, TauriBoundaryError> {
-        let invite = self.create_collaborative_mailbox(box_id)?;
-        let (base_url, request) = {
+        let clean_box = box_id.trim();
+        let valid_box_id = (3..=64).contains(&clean_box.len())
+            && clean_box
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid_box_id {
+            return Err(sharing_error(
+                "invalid_box_id",
+                "El nombre del buzón debe tener entre 3 y 64 caracteres (solo letras, números, guiones o guiones bajos).",
+            ));
+        }
+        let box_key = clean_box.to_ascii_lowercase();
+
+        enum MailboxDraft {
+            Existing {
+                base_url: String,
+                request: RegisterMailboxRequest,
+                invite_url: String,
+            },
+            New {
+                base_url: String,
+                request: RegisterMailboxRequest,
+                record: Box<CollaborativeMailboxRecord>,
+            },
+        }
+
+        let draft = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-            let clean_box = box_id.trim();
-            let keypair = guard
-                .mailboxes
-                .get(clean_box)
-                .ok_or(TauriBoundaryError::StatePoisoned)?;
-            (
-                guard.relay_base_url.clone(),
-                RegisterMailboxRequest {
+            if let Some(existing) = guard.mailboxes.get(&box_key) {
+                let owner_hash = owner_token_hash_from_b64(&existing.owner_token_b64)?;
+                MailboxDraft::Existing {
+                    base_url: existing.relay_base_url.clone(),
+                    request: RegisterMailboxRequest {
+                        box_id: existing.box_id.clone(),
+                        xwing_pubkey_b64: encode_base64url(existing.keypair.public_key_bytes()),
+                        owner_token_hash_b64: Some(owner_hash),
+                    },
+                    invite_url: existing.invite_url.clone(),
+                }
+            } else {
+                let base_url = guard.relay_base_url.trim_end_matches('/').to_string();
+                let keypair = MailboxKeypair::generate()
+                    .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+                let owner_token_b64 = generate_owner_token_b64()?;
+                let owner_hash = owner_token_hash_from_b64(&owner_token_b64)?;
+                let invite_url = keypair.build_invite_link(&base_url, clean_box);
+                let request = RegisterMailboxRequest {
                     box_id: clean_box.to_string(),
-                    xwing_pubkey_b64: recetario_crypto::encode_base64url(
-                        keypair.public_key_bytes(),
-                    ),
-                    owner_token_hash_b64: None,
-                },
+                    xwing_pubkey_b64: encode_base64url(keypair.public_key_bytes()),
+                    owner_token_hash_b64: Some(owner_hash),
+                };
+                let record = CollaborativeMailboxRecord {
+                    box_id: clean_box.to_string(),
+                    relay_base_url: base_url.clone(),
+                    keypair,
+                    owner_token_b64,
+                    invite_url,
+                    created_at: current_unix_seconds(),
+                };
+                MailboxDraft::New {
+                    base_url,
+                    request,
+                    record: Box::new(record),
+                }
+            }
+        };
+
+        let (base_url, request) = match &draft {
+            MailboxDraft::Existing {
+                base_url, request, ..
+            }
+            | MailboxDraft::New {
+                base_url, request, ..
+            } => (base_url.as_str(), request),
+        };
+
+        if !is_allowed_server_origin(base_url) {
+            return Err(sharing_error(
+                "invalid_server",
+                "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
+            ));
+        }
+
+        let response = http_client()?
+            .post(format!("{base_url}/v1/mailbox"))
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| {
+                sharing_error(
+                    "mailbox_not_registered",
+                    "No se pudo crear el buzón en el servidor. Comprueba tu conexión a internet e inténtalo de nuevo.",
+                )
+            })?;
+
+        match response.status().as_u16() {
+            200..=299 => {}
+            409 => {
+                return Err(sharing_error(
+                    "mailbox_id_taken",
+                    "Ese nombre de buzón ya está en uso. Elige otro.",
+                ));
+            }
+            _ => {
+                return Err(sharing_error(
+                    "mailbox_not_registered",
+                    "No se pudo crear el buzón en el servidor. Comprueba tu conexión a internet e inténtalo de nuevo.",
+                ));
+            }
+        }
+
+        match draft {
+            MailboxDraft::Existing { invite_url, .. } => Ok(invite_url),
+            MailboxDraft::New { record, .. } => {
+                let record = *record;
+                let invite_url = record.invite_url.clone();
+                let row = collaborative_mailbox_row_from_record(&record);
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+                guard
+                    .db
+                    .upsert_collaborative_mailbox(&row)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                guard.mailboxes.insert(box_key, record);
+                guard.last_mailbox_invite = Some(invite_url.clone());
+                Ok(invite_url)
+            }
+        }
+    }
+
+    /// Lista los buzones propios persistidos junto con el número de envíos pendientes en el servidor.
+    pub async fn list_collaborative_mailboxes(
+        &self,
+    ) -> Result<Vec<CollaborativeMailboxDto>, TauriBoundaryError> {
+        let mut snapshots: Vec<(String, String, String, i64)> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard
+                .mailboxes
+                .values()
+                .map(|m| {
+                    (
+                        m.box_id.clone(),
+                        m.invite_url.clone(),
+                        m.relay_base_url.clone(),
+                        m.created_at,
+                    )
+                })
+                .collect()
+        };
+        snapshots.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+        let client = http_client()?;
+        let mut out = Vec::with_capacity(snapshots.len());
+        for (box_id, invite_url, relay_base_url, created_at_unix) in snapshots {
+            let pending_count =
+                fetch_mailbox_items_meta(&client, &relay_base_url, &box_id, MAX_MAILBOX_LIST_BYTES)
+                    .await
+                    .ok()
+                    .map(|items| items.len());
+            out.push(CollaborativeMailboxDto {
+                box_id,
+                invite_url,
+                relay_base_url,
+                created_at_unix,
+                pending_count,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Descarga los sobres del buzón familiar, los descifra con la clave privada local y prepara la
+    /// vista previa de importación sin guardar ni borrar nada hasta que el organizador confirme.
+    pub async fn pickup_collaborative_mailbox(
+        &self,
+        box_id: &str,
+    ) -> Result<MailboxPickupPreviewDto, TauriBoundaryError> {
+        self.pickup_collaborative_mailbox_with_limits(
+            box_id,
+            MAX_MAILBOX_LIST_BYTES,
+            MAX_MAILBOX_ITEM_BYTES,
+        )
+        .await
+    }
+
+    pub async fn pickup_collaborative_mailbox_with_limits(
+        &self,
+        box_id: &str,
+        max_list_bytes: usize,
+        max_item_bytes: usize,
+    ) -> Result<MailboxPickupPreviewDto, TauriBoundaryError> {
+        let box_key = box_id.trim().to_ascii_lowercase();
+        let (canonical_box_id, base_url, keypair) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let rec = guard.mailboxes.get(&box_key).ok_or_else(|| {
+                sharing_error(
+                    "mailbox_not_found",
+                    "No tienes ningún buzón con ese nombre en este dispositivo.",
+                )
+            })?;
+            let seed = rec.keypair.export_secret_seed();
+            (
+                rec.box_id.clone(),
+                rec.relay_base_url.trim_end_matches('/').to_string(),
+                MailboxKeypair::from_secret_seed(*seed),
             )
         };
 
-        let registered = match http_client()?
-            .post(format!("{base_url}/v1/mailbox"))
-            .json(&request)
-            .send()
-            .await
-        {
-            Ok(response) => response.status().is_success(),
-            Err(_) => false,
-        };
-        if !registered {
+        let client = http_client()?;
+        let metas =
+            fetch_mailbox_items_meta(&client, &base_url, &canonical_box_id, max_list_bytes).await?;
+
+        let mut valid_entries: Vec<SharedRecipeEntry> = Vec::new();
+        let mut valid_item_ids: Vec<String> = Vec::new();
+        let mut unreadable_items: Vec<MailboxUnreadableItemDto> = Vec::new();
+        let total_fetched = metas.len();
+
+        for meta in metas {
+            let item_url = format!(
+                "{base_url}/v1/mailbox/{canonical_box_id}/items/{}",
+                meta.item_id
+            );
+            let item_resp = client
+                .get(&item_url)
+                .send()
+                .await
+                .map_err(|_| offline_error())?;
+            if item_resp.status().as_u16() == 404 {
+                continue;
+            }
+            if !item_resp.status().is_success() {
+                return Err(offline_error());
+            }
+            if item_resp
+                .content_length()
+                .is_some_and(|len| len > max_item_bytes as u64)
+            {
+                unreadable_items.push(MailboxUnreadableItemDto {
+                    item_id: meta.item_id,
+                    reason: "No se pudo leer este envío porque supera el tamaño permitido."
+                        .to_string(),
+                });
+                continue;
+            }
+
+            let envelope = match read_body_bounded(item_resp, max_item_bytes).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    unreadable_items.push(MailboxUnreadableItemDto {
+                        item_id: meta.item_id,
+                        reason: "No se pudo leer este envío porque supera el tamaño permitido."
+                            .to_string(),
+                    });
+                    continue;
+                }
+            };
+
+            let Ok(plaintext) = keypair.open_item(&canonical_box_id, &envelope) else {
+                unreadable_items.push(MailboxUnreadableItemDto {
+                    item_id: meta.item_id,
+                    reason: "No se pudo leer este envío.".to_string(),
+                });
+                continue;
+            };
+            let Ok(doc) = serde_json::from_slice::<RecipeDocV1>(&plaintext) else {
+                unreadable_items.push(MailboxUnreadableItemDto {
+                    item_id: meta.item_id,
+                    reason: "No se pudo leer este envío.".to_string(),
+                });
+                continue;
+            };
+            if doc.validate().is_err() {
+                unreadable_items.push(MailboxUnreadableItemDto {
+                    item_id: meta.item_id,
+                    reason: "No se pudo leer este envío.".to_string(),
+                });
+                continue;
+            }
+
+            valid_item_ids.push(meta.item_id);
+            valid_entries.push(SharedRecipeEntry {
+                doc,
+                cover_webp: None,
+            });
+        }
+
+        let preview = if valid_entries.is_empty() {
+            None
+        } else {
+            let bundle = ShareBundleV1 {
+                bundle_version: 1,
+                bundle_title: Some(format!("Buzón «{canonical_box_id}»")),
+                shared_by: None,
+                exported_at: current_unix_seconds(),
+                recipes: valid_entries,
+            };
+            let registered = self.register_import_preview(bundle)?;
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-            guard.mailboxes.remove(box_id.trim());
-            guard.last_mailbox_invite = None;
+            guard
+                .pending_mailbox_pickups
+                .insert(registered.import_token.clone(), (box_key, valid_item_ids));
+            Some(registered)
+        };
+
+        Ok(MailboxPickupPreviewDto {
+            box_id: canonical_box_id,
+            preview,
+            unreadable_items,
+            total_fetched,
+        })
+    }
+
+    /// Aplica las decisiones del organizador sobre los envíos recogidos de un buzón y confirma
+    /// en el servidor el borrado de los sobres procesados mediante `DELETE .../items/{item_id}`.
+    pub async fn confirm_mailbox_pickup(
+        &self,
+        import_token: &str,
+        decisions: &[ImportDecisionDto],
+    ) -> Result<ImportResultDto, TauriBoundaryError> {
+        let result = self.apply_import(import_token, decisions)?;
+        self.confirm_pending_mailbox_pickup_items(import_token)
+            .await?;
+        Ok(result)
+    }
+
+    pub async fn confirm_pending_mailbox_pickup_items(
+        &self,
+        import_token: &str,
+    ) -> Result<usize, TauriBoundaryError> {
+        let pending = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard.pending_mailbox_pickups.remove(import_token)
+        };
+        let Some((box_key, item_ids)) = pending else {
+            return Ok(0);
+        };
+        self.delete_mailbox_items(&box_key, &item_ids).await
+    }
+
+    /// Confirma en el servidor el borrado de los sobres `item_ids` usando el `owner_token` guardado.
+    pub async fn delete_mailbox_items(
+        &self,
+        box_id: &str,
+        item_ids: &[String],
+    ) -> Result<usize, TauriBoundaryError> {
+        if item_ids.is_empty() {
+            return Ok(0);
+        }
+        let box_key = box_id.trim().to_ascii_lowercase();
+        let (canonical_box_id, base_url, owner_token_b64) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let rec = guard.mailboxes.get(&box_key).ok_or_else(|| {
+                sharing_error(
+                    "mailbox_not_found",
+                    "No tienes ningún buzón con ese nombre en este dispositivo.",
+                )
+            })?;
+            (
+                rec.box_id.clone(),
+                rec.relay_base_url.trim_end_matches('/').to_string(),
+                rec.owner_token_b64.clone(),
+            )
+        };
+
+        if !is_allowed_server_origin(&base_url) {
             return Err(sharing_error(
-                "mailbox_not_registered",
-                "No se pudo crear el buzón en el servidor. Comprueba tu conexión a internet e inténtalo de nuevo.",
+                "invalid_server",
+                "La dirección del servidor del buzón no es segura.",
             ));
         }
-        Ok(invite)
+
+        let client = http_client()?;
+        let mut deleted = 0usize;
+        for item_id in item_ids {
+            let resp = client
+                .delete(format!(
+                    "{base_url}/v1/mailbox/{canonical_box_id}/items/{item_id}"
+                ))
+                .header(DELETE_SECRET_HEADER, owner_token_b64.as_str())
+                .send()
+                .await
+                .map_err(|_| offline_error())?;
+
+            match resp.status().as_u16() {
+                200 | 204 | 404 => deleted = deleted.saturating_add(1),
+                403 => {
+                    return Err(sharing_error(
+                        "mailbox_delete_forbidden",
+                        "El servidor rechazó confirmar la recepción de este buzón.",
+                    ));
+                }
+                _ => return Err(offline_error()),
+            }
+        }
+        Ok(deleted)
     }
 
     /// Envía una receta al buzón de un libro familiar a partir de su enlace de invitación.
@@ -1899,6 +2300,78 @@ fn build_share_multipart_body(
     body.extend_from_slice(boundary.as_bytes());
     body.extend_from_slice(b"--\r\n");
     body
+}
+
+async fn fetch_mailbox_items_meta(
+    client: &reqwest::Client,
+    base_url: &str,
+    box_id: &str,
+    max_list_bytes: usize,
+) -> Result<Vec<MailboxItemMeta>, TauriBoundaryError> {
+    let base = base_url.trim_end_matches('/');
+    if !is_allowed_server_origin(base) {
+        return Err(sharing_error(
+            "invalid_server",
+            "La dirección del servidor del buzón no es segura.",
+        ));
+    }
+
+    let mut all_items = Vec::new();
+    let mut after: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+
+    for _page in 0..100 {
+        let url = match after.as_deref() {
+            Some(cursor) => format!("{base}/v1/mailbox/{box_id}/items?limit=100&after={cursor}"),
+            None => format!("{base}/v1/mailbox/{box_id}/items?limit=100"),
+        };
+        let resp = client.get(&url).send().await.map_err(|_| offline_error())?;
+        match resp.status().as_u16() {
+            200 => {}
+            404 => {
+                return Err(sharing_error(
+                    "mailbox_not_found",
+                    "Este buzón ya no existe en el servidor.",
+                ));
+            }
+            _ => return Err(offline_error()),
+        }
+
+        if resp
+            .content_length()
+            .is_some_and(|len| len > max_list_bytes as u64)
+        {
+            return Err(sharing_error(
+                "too_large",
+                "La lista de envíos del buzón supera el tamaño máximo permitido.",
+            ));
+        }
+
+        let body = read_body_bounded(resp, max_list_bytes)
+            .await
+            .map_err(|err| match err {
+                TauriBoundaryError::Sharing { code, .. } if code == "too_large" => sharing_error(
+                    "too_large",
+                    "La lista de envíos del buzón supera el tamaño máximo permitido.",
+                ),
+                other => other,
+            })?;
+
+        let page: ListMailboxItemsResponse = serde_json::from_slice(&body).map_err(|_| {
+            sharing_error(
+                "mailbox_invalid_response",
+                "La respuesta del servidor para este buzón no es válida.",
+            )
+        })?;
+        all_items.extend(page.items);
+
+        match page.next_after {
+            Some(next) if seen_cursors.insert(next.clone()) => after = Some(next),
+            _ => break,
+        }
+    }
+
+    Ok(all_items)
 }
 
 #[cfg(test)]

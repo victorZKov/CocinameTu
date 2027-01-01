@@ -2,13 +2,23 @@
 //! través de un `relay-server` real en un puerto local, y también sin servidor (archivo `.cocina` y QR).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::Router;
 use base64::Engine as _;
 use recetario_crypto::{cover_data_url_from_bytes, encode_offline_recipe_qr, Argon2BackupParams};
-use recetario_relay_server::{build_relay_router, RelayAppState, GENERIC_SHARE_OG_TITLE};
+use recetario_domain::new_uuid_v7;
+use recetario_relay_server::{
+    build_relay_router, ListMailboxItemsResponse, RelayAppState, GENERIC_SHARE_OG_TITLE,
+};
 use recetario_tauri_app_lib::{
     ImportChoiceDto, ImportDecisionDto, ImportPreviewDto, ImportPreviewOutcomeDto, ImportSourceDto,
-    RecipeCardDto, ShareRequestDto, TauriBoundaryError, TauriCoreState,
+    RecipeCardDto, ShareRequestDto, TauriBoundaryError, TauriCoreState, MAX_MAILBOX_LIST_BYTES,
 };
 use tokio::net::TcpListener;
 
@@ -602,4 +612,333 @@ async fn phase7_cocina_file_and_direct_qr_work_without_any_server() {
     assert_eq!(sharing_code(&empty), "no_recipes");
 
     std::fs::remove_dir_all(&dir).expect("limpiar carpeta temporal");
+}
+
+#[tokio::test]
+async fn mailbox_keypair_survives_restart() {
+    let (base_url, server_handle) = spawn_relay().await;
+    let dir = std::env::temp_dir().join(format!("app26-restart-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+
+    let invite = {
+        let organizer =
+            TauriCoreState::open_at_path(db_path.clone(), None).expect("open organizer");
+        organizer
+            .set_relay_base_url(&base_url)
+            .expect("relay local");
+        organizer
+            .create_collaborative_mailbox_via_relay("libro-abuela-persistente")
+            .await
+            .expect("crear buzón")
+    };
+
+    // Un familiar envía una receta antes de que el organizador vuelva a abrir la app.
+    let sender = TauriCoreState::new_in_memory_seeded().expect("sender");
+    let recipe = sender
+        .capture_from_ocr_text(CROQUETAS_V1)
+        .expect("croquetas")
+        .doc;
+    let (box_id, _) = sender
+        .submit_to_mailbox_via_relay(&invite, &recipe)
+        .await
+        .expect("enviar al buzón");
+    assert_eq!(box_id, "libro-abuela-persistente");
+
+    // Reabrir sobre la misma base SQLite: debe reconstruir el par X-Wing desde la semilla de 32 bytes y descifrar el sobre.
+    let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen organizer");
+    let pickup = reopened
+        .pickup_collaborative_mailbox("libro-abuela-persistente")
+        .await
+        .expect("recoger tras reinicio");
+    assert!(pickup.unreadable_items.is_empty());
+    let preview = pickup.preview.expect("preview tras reinicio");
+    assert_eq!(preview.recipes.len(), 1);
+    assert_eq!(preview.recipes[0].card.doc.title, recipe.title);
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn recreating_mailbox_keeps_first_keypair() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_handler = Arc::clone(&calls);
+    let mock_router = Router::new().route(
+        "/v1/mailbox",
+        post(move || {
+            let n = calls_handler.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    (
+                        StatusCode::CREATED,
+                        r#"{"box_id":"libro-abuela","pubkey_bytes":1216}"#,
+                    )
+                } else {
+                    (
+                        StatusCode::CONFLICT,
+                        r#"{"error":"mailbox_already_exists","detail":"ya existe"}"#,
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let app = TauriCoreState::new_in_memory_seeded().expect("state");
+    app.set_relay_base_url(&base_url).expect("relay local");
+    let recipe = app.list_recipes().expect("list").remove(0).doc;
+
+    let invite = app
+        .create_collaborative_mailbox_via_relay("libro-abuela")
+        .await
+        .expect("primer buzón");
+    assert!(app
+        .submit_to_collaborative_mailbox(&invite, &recipe)
+        .is_ok());
+
+    let second_err = app
+        .create_collaborative_mailbox_via_relay("libro-abuela")
+        .await
+        .expect_err("el 409 debe informar nombre en uso");
+    assert_eq!(sharing_code(&second_err), "mailbox_id_taken");
+    assert!(
+        app.submit_to_collaborative_mailbox(&invite, &recipe)
+            .is_ok(),
+        "la clave del primer buzón debe seguir intacta tras el 409"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mailbox_network_failure_on_first_creation_leaves_no_trace() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_url = format!("http://{}", listener.local_addr().expect("addr"));
+    drop(listener);
+
+    let dir = std::env::temp_dir().join(format!("app26-netfail-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let app = TauriCoreState::open_at_path(db_path.clone(), None).expect("open");
+    app.set_relay_base_url(&dead_url).expect("dead relay");
+
+    let err = app
+        .create_collaborative_mailbox_via_relay("buzon-sin-red")
+        .await
+        .expect_err("fallo de red en primera creación");
+    assert_eq!(sharing_code(&err), "mailbox_not_registered");
+    assert!(app
+        .list_collaborative_mailboxes()
+        .await
+        .expect("list")
+        .is_empty());
+
+    let db = recetario_db::Database::open(&db_path).expect("open raw db");
+    assert!(db
+        .list_collaborative_mailboxes()
+        .expect("list db")
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mailbox_e2e_organizer_pickup_and_confirmation() {
+    let (base_url, server_handle) = spawn_relay().await;
+    let organizer = TauriCoreState::new_in_memory_seeded().expect("organizer");
+    organizer
+        .set_relay_base_url(&base_url)
+        .expect("relay local");
+    let initial_count = organizer.list_recipes().expect("initial").len();
+
+    let invite = organizer
+        .create_collaborative_mailbox_via_relay("navidad-familia")
+        .await
+        .expect("A crea buzón");
+
+    let sender = TauriCoreState::new_in_memory_seeded().expect("sender B");
+    let sent_recipe = sender
+        .capture_from_ocr_text(CROQUETAS_V1)
+        .expect("croquetas")
+        .doc;
+    sender
+        .submit_to_mailbox_via_relay(&invite, &sent_recipe)
+        .await
+        .expect("B envía receta");
+
+    let mailboxes = organizer
+        .list_collaborative_mailboxes()
+        .await
+        .expect("listar buzones");
+    assert_eq!(mailboxes.len(), 1);
+    assert_eq!(mailboxes[0].pending_count, Some(1));
+
+    let pickup = organizer
+        .pickup_collaborative_mailbox("navidad-familia")
+        .await
+        .expect("A recoge sobres");
+    assert!(pickup.unreadable_items.is_empty());
+    let preview = pickup.preview.expect("vista previa con receta");
+    assert_eq!(preview.recipes.len(), 1);
+    assert_eq!(preview.recipes[0].card.doc.title, sent_recipe.title);
+    // Antes de confirmar, no se ha guardado nada en el recetario local.
+    assert_eq!(
+        organizer.list_recipes().expect("count").len(),
+        initial_count
+    );
+
+    let saved = organizer
+        .confirm_mailbox_pickup(
+            &preview.import_token,
+            &all_with(&preview, ImportChoiceDto::Save),
+        )
+        .await
+        .expect("confirmar recepción");
+    assert_eq!(saved.saved_new, 1);
+    assert_eq!(
+        organizer.list_recipes().expect("count after").len(),
+        initial_count + 1
+    );
+
+    // Tras confirmar, GET .../items en el servidor devuelve una lista vacía.
+    let remaining: ListMailboxItemsResponse = reqwest::Client::new()
+        .get(format!("{base_url}/v1/mailbox/navidad-familia/items"))
+        .send()
+        .await
+        .expect("GET items")
+        .json()
+        .await
+        .expect("parse items");
+    assert!(remaining.items.is_empty());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mailbox_unreadable_envelope_does_not_block_valid_items() {
+    let (base_url, server_handle) = spawn_relay().await;
+    let organizer = TauriCoreState::new_in_memory_seeded().expect("organizer");
+    organizer
+        .set_relay_base_url(&base_url)
+        .expect("relay local");
+    let initial_count = organizer.list_recipes().expect("initial").len();
+
+    let invite = organizer
+        .create_collaborative_mailbox_via_relay("libro-mixto")
+        .await
+        .expect("crear buzón");
+
+    let sender = TauriCoreState::new_in_memory_seeded().expect("sender");
+    let r1 = sender
+        .capture_from_ocr_text(CROQUETAS_V1)
+        .expect("croquetas")
+        .doc;
+    let r2 = sender
+        .capture_from_ocr_text(
+            "Natillas caseras (4 personas)\nIngredientes:\n- 500 ml de leche entera\n- 3 huevos\n- 80 g de azúcar\nPreparación:\n1. Calentar y remover 12 minutos a fuego suave.",
+        )
+        .expect("natillas")
+        .doc;
+
+    sender
+        .submit_to_mailbox_via_relay(&invite, &r1)
+        .await
+        .expect("envío 1");
+    // Depositar un sobre dañado / sellado con otra clave (suficientemente largo para pasar el mínimo HTTP).
+    let garbage_envelope = vec![0xA5_u8; 1_200];
+    let corrupt_resp = reqwest::Client::new()
+        .post(format!("{base_url}/v1/mailbox/libro-mixto/items"))
+        .header("content-type", "application/octet-stream")
+        .body(garbage_envelope)
+        .send()
+        .await
+        .expect("POST sobre corrupto");
+    assert_eq!(corrupt_resp.status(), reqwest::StatusCode::CREATED);
+
+    sender
+        .submit_to_mailbox_via_relay(&invite, &r2)
+        .await
+        .expect("envío 2");
+
+    let pickup = organizer
+        .pickup_collaborative_mailbox("libro-mixto")
+        .await
+        .expect("recoger buzón sin pánico");
+    assert_eq!(pickup.total_fetched, 3);
+    assert_eq!(pickup.unreadable_items.len(), 1);
+    assert!(pickup.unreadable_items[0]
+        .reason
+        .to_lowercase()
+        .contains("no se pudo leer"));
+
+    let preview = pickup
+        .preview
+        .expect("los 2 sobres válidos llegan a vista previa");
+    assert_eq!(preview.recipes.len(), 2);
+
+    let saved = organizer
+        .confirm_mailbox_pickup(
+            &preview.import_token,
+            &all_with(&preview, ImportChoiceDto::Save),
+        )
+        .await
+        .expect("importar los válidos");
+    assert_eq!(saved.saved_new, 2);
+    assert_eq!(
+        organizer.list_recipes().expect("count").len(),
+        initial_count + 2
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn mailbox_list_oversized_response_is_rejected() {
+    let mock_router = Router::new()
+        .route(
+            "/v1/mailbox",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    r#"{"box_id":"buzon-grande","pubkey_bytes":1216}"#,
+                )
+            }),
+        )
+        .route(
+            "/v1/mailbox/{box_id}/items",
+            get(|| async {
+                let big = vec![b' '; MAX_MAILBOX_LIST_BYTES + 2048];
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::from(big))
+                    .expect("oversized response")
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let organizer = TauriCoreState::new_in_memory_seeded().expect("organizer");
+    organizer
+        .set_relay_base_url(&base_url)
+        .expect("relay local");
+    organizer
+        .create_collaborative_mailbox_via_relay("buzon-grande")
+        .await
+        .expect("crear buzón");
+
+    let err = organizer
+        .pickup_collaborative_mailbox("buzon-grande")
+        .await
+        .expect_err("respuesta mayor que el límite debe rechazarse");
+    assert_eq!(sharing_code(&err), "too_large");
+
+    server_handle.abort();
 }

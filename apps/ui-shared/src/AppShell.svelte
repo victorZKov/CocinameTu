@@ -52,6 +52,7 @@
   let savingVariant = $state(false);
   let sending = $state(false);
   let receiving = $state(false);
+  let mailboxRefreshTick = $state(0);
   let pendingSyncPreviews = $state.raw<ImportPreview[]>([]);
   let activeSyncPreview = $derived(pendingSyncPreviews[0] ?? null);
   let importOpen = $derived(receiving || activeSyncPreview !== null);
@@ -402,6 +403,7 @@
   }
 
   function received(result: ImportResult): void {
+    mailboxRefreshTick += 1;
     void attempt('No se ha podido actualizar la lista de recetas.', async () => {
       await refresh();
       if ('id' in view && result.saved.some((item) => 'id' in view && item.doc.id === view.id)) {
@@ -506,6 +508,7 @@
             onNotify={notify}
             onRestored={refresh}
             onSyncConflicts={enqueueSyncConflicts}
+            {mailboxRefreshTick}
             extra={extraSettings}
           />
         {:else if view.name === 'recipe' && current}

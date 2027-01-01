@@ -5,6 +5,7 @@ import type {
   BookChapterView,
   BookPreviewState,
   CocinaFileExport,
+  CollaborativeMailboxView,
   CompiledBookDownload,
   ExtractionEngine,
   HybridSearchResponse,
@@ -13,6 +14,7 @@ import type {
   ImportResult,
   ImportSource,
   LinkedBrowserView,
+  MailboxPickupPreview,
   NutritionPerServingView,
   OfflineQrView,
   ParsedRecipeDraft,
@@ -293,6 +295,18 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {
     return invoke<string>('cmd_create_mailbox', { boxId });
+  }
+
+  async listMailboxes(): Promise<CollaborativeMailboxView[]> {
+    return invoke<CollaborativeMailboxView[]>('cmd_list_mailboxes');
+  }
+
+  async pickupMailbox(boxId: string): Promise<MailboxPickupPreview> {
+    return invoke<MailboxPickupPreview>('cmd_pickup_mailbox', { boxId });
+  }
+
+  async discardMailboxItems(boxId: string, itemIds: string[]): Promise<number> {
+    return invoke<number>('cmd_discard_mailbox_items', { boxId, itemIds });
   }
 
   async submitToCollaborativeMailbox(

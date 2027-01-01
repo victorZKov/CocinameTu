@@ -48,7 +48,7 @@ export type AppView =
   | { name: 'home' }
   | { name: 'recipes' }
   | { name: 'book'; panel?: 'text' | 'cover' | 'chapters' | 'done' }
-  | { name: 'settings'; panel?: 'copy' | 'restore' | 'computer' | 'privacy' }
+  | { name: 'settings'; panel?: 'copy' | 'restore' | 'computer' | 'mailbox' | 'privacy' }
   | { name: 'add'; way?: AddWay; step?: number }
   | { name: 'recipe'; id: string }
   | { name: 'edit'; id: string }
@@ -374,6 +374,26 @@ export interface SyncPullResult {
   updated_recipes: RecipeCardItem[];
 }
 
+export interface CollaborativeMailboxView {
+  box_id: string;
+  invite_url: string;
+  relay_base_url: string;
+  created_at_unix: number;
+  pending_count: number | null;
+}
+
+export interface MailboxUnreadableItem {
+  item_id: string;
+  reason: string;
+}
+
+export interface MailboxPickupPreview {
+  box_id: string;
+  preview: ImportPreview | null;
+  unreadable_items: MailboxUnreadableItem[];
+  total_fetched: number;
+}
+
 export interface RecetarioBackend {
   readonly runtimeKind: 'tauri' | 'wasm-pwa';
   /** Puede leer recetas de otras páginas web. Un navegador no lo permite. */
@@ -468,6 +488,9 @@ export interface RecetarioBackend {
   /** Guarda las recetas elegidas. Las recetas sin decisión no se importan. */
   applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult>;
   createCollaborativeMailbox(boxId: string): Promise<string>;
+  listMailboxes?(): Promise<CollaborativeMailboxView[]>;
+  pickupMailbox?(boxId: string): Promise<MailboxPickupPreview>;
+  discardMailboxItems?(boxId: string, itemIds: string[]): Promise<number>;
   submitToCollaborativeMailbox(
     inviteUrl: string,
     recipe: RecipeDocV1,
