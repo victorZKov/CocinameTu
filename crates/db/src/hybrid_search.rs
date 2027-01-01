@@ -360,6 +360,11 @@ pub fn recipe_matches_filters(
         }
     }
 
+    let ing_words: Vec<&str> = ingredients_text_norm
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+
     for excluded in &filters.excluded_ingredient_terms {
         if excluded == "marisco" {
             for seafood in [
@@ -372,24 +377,17 @@ pub fn recipe_matches_filters(
                 "sepia",
                 "cigala",
             ] {
-                if ingredients_text_norm.contains(seafood) {
+                if ingredient_words_match_term(&ing_words, seafood) {
                     return false;
                 }
             }
         } else if excluded == "frutos secos" {
-            for nut in [
-                "almendra",
-                "nuez",
-                "nueces",
-                "pinon",
-                "avellana",
-                "cacahuete",
-            ] {
-                if ingredients_text_norm.contains(nut) {
+            for nut in ["almendra", "nuez", "pinon", "avellana", "cacahuete"] {
+                if ingredient_words_match_term(&ing_words, nut) {
                     return false;
                 }
             }
-        } else if ingredients_text_norm.contains(excluded.as_str()) {
+        } else if ingredient_words_match_term(&ing_words, excluded.as_str()) {
             return false;
         }
     }
@@ -397,8 +395,143 @@ pub fn recipe_matches_filters(
     true
 }
 
+fn is_spanish_plural_of(plural: &str, singular: &str) -> bool {
+    if let Some(stem) = plural.strip_suffix('s') {
+        if stem == singular {
+            return true;
+        }
+    }
+    if let Some(stem) = plural.strip_suffix("es") {
+        if stem == singular {
+            return true;
+        }
+    }
+    if let (Some(p_stem), Some(s_stem)) = (plural.strip_suffix("ces"), singular.strip_suffix('z')) {
+        if p_stem == s_stem {
+            return true;
+        }
+    }
+    false
+}
+
+fn words_match_singular_plural(a: &str, b: &str) -> bool {
+    a == b || is_spanish_plural_of(a, b) || is_spanish_plural_of(b, a)
+}
+
+fn ingredient_words_match_term(ing_words: &[&str], term: &str) -> bool {
+    let term_words: Vec<&str> = term
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match term_words.as_slice() {
+        [] => false,
+        [single] => ing_words
+            .iter()
+            .any(|word| words_match_singular_plural(word, single)),
+        multi => ing_words.windows(multi.len()).any(|window| {
+            window
+                .iter()
+                .zip(multi.iter())
+                .all(|(w, t)| words_match_singular_plural(w, t))
+        }),
+    }
+}
+
 fn push_unique(vec: &mut Vec<String>, item: &str) {
     if !vec.iter().any(|existing| existing == item) {
         vec.push(item.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_boundary_and_plural_matching_works_for_exclusions_seafood_and_nuts() {
+        let mut filters = SearchFilters::default();
+        filters.excluded_ingredient_terms.push("sal".to_string());
+        // "ensalada", "salmon", "salsa" no deben coincidir con "sal"
+        assert!(recipe_matches_filters(
+            DishCategory::Main,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "ensalada de salmon con salsa verde",
+            &filters,
+        ));
+        // "sal" como palabra completa sí excluye
+        assert!(!recipe_matches_filters(
+            DishCategory::Main,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "300 g de lentejas 1 pizca de sal",
+            &filters,
+        ));
+
+        // Plurales en marisco y frutos secos
+        let mut seafood_filters = SearchFilters::default();
+        seafood_filters
+            .excluded_ingredient_terms
+            .push("marisco".to_string());
+        assert!(!recipe_matches_filters(
+            DishCategory::Main,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "200 g de mejillones y calamares",
+            &seafood_filters,
+        ));
+        assert!(recipe_matches_filters(
+            DishCategory::Main,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "200 g de merluza con patatas",
+            &seafood_filters,
+        ));
+
+        let mut nuts_filters = SearchFilters::default();
+        nuts_filters
+            .excluded_ingredient_terms
+            .push("frutos secos".to_string());
+        assert!(!recipe_matches_filters(
+            DishCategory::Dessert,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "100 g de nueces y almendras",
+            &nuts_filters,
+        ));
+        assert!(!recipe_matches_filters(
+            DishCategory::Dessert,
+            20,
+            &FlavorProfile::default(),
+            &[],
+            "50 g de pinones tostados",
+            &nuts_filters,
+        ));
+        // Singular/plural directo en término excluido
+        let mut ajo_filters = SearchFilters::default();
+        ajo_filters
+            .excluded_ingredient_terms
+            .push("ajo".to_string());
+        assert!(!recipe_matches_filters(
+            DishCategory::Main,
+            15,
+            &FlavorProfile::default(),
+            &[],
+            "2 dientes de ajos tiernos",
+            &ajo_filters,
+        ));
+        assert!(recipe_matches_filters(
+            DishCategory::Main,
+            15,
+            &FlavorProfile::default(),
+            &[],
+            "pan majado a fuego bajo",
+            &ajo_filters,
+        ));
     }
 }

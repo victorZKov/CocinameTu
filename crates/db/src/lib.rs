@@ -889,7 +889,7 @@ impl Database {
                 })?;
             let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
             let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
-            let ing_norm = normalize_search_text(&format!("{title} {ing_text}"));
+            let ing_norm = normalize_search_text(&ing_text);
 
             if !recipe_matches_filters(
                 category,
@@ -1005,7 +1005,7 @@ impl Database {
                     .map(|i| i.display_text.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                let ing_norm = normalize_search_text(&format!("{} {ing_text}", stored.doc.title));
+                let ing_norm = normalize_search_text(&ing_text);
                 if recipe_matches_filters(
                     stored.doc.category,
                     stored.total_minutes,
@@ -1097,7 +1097,7 @@ impl Database {
                 })?;
             let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
             let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
-            let ing_norm = normalize_search_text(&format!("{title} {ing_text}"));
+            let ing_norm = normalize_search_text(&ing_text);
 
             if !recipe_matches_filters(
                 category,
