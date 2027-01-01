@@ -420,38 +420,51 @@ impl FoodCatalogIndex {
             return None;
         }
 
-        // 1. Coincidencia exacta directa o singularizada
+        // 1. Coincidencia exacta directa o singularizada (primero '-s', luego '-es')
         if let Some(&idx) = self.by_alias.get(&norm) {
             return Some(&self.entries[idx]);
         }
-        let singular = spanish_singularize_phrase(&norm);
-        if let Some(&idx) = self.by_alias.get(&singular) {
-            return Some(&self.entries[idx]);
+        let singular_candidates = spanish_singularize_phrase_candidates(&norm);
+        for singular in &singular_candidates {
+            if let Some(&idx) = self.by_alias.get(singular) {
+                return Some(&self.entries[idx]);
+            }
         }
 
         // 2. Coincidencia limpiando adjetivos/descriptores culinarios ("patatas medianas peladas" -> "patata")
         let cleaned = strip_culinary_descriptors(&norm);
-        if !cleaned.is_empty() {
+        let cleaned_singular_candidates = if cleaned.is_empty() {
+            Vec::new()
+        } else {
             if let Some(&idx) = self.by_alias.get(&cleaned) {
                 return Some(&self.entries[idx]);
             }
-            let cleaned_sing = spanish_singularize_phrase(&cleaned);
-            if let Some(&idx) = self.by_alias.get(&cleaned_sing) {
-                return Some(&self.entries[idx]);
+            let cands = spanish_singularize_phrase_candidates(&cleaned);
+            for cleaned_sing in &cands {
+                if let Some(&idx) = self.by_alias.get(cleaned_sing) {
+                    return Some(&self.entries[idx]);
+                }
             }
-        }
+            cands
+        };
 
         // 3. Subfrase más específica contenida en límites de palabra
-        let cleaned_sing = if cleaned.is_empty() {
-            String::new()
-        } else {
-            spanish_singularize_phrase(&cleaned)
-        };
         for (phrase, idx) in &self.sorted_phrases {
             if phrase.len() < 3 && phrase != "te" {
                 continue;
             }
-            for target in [&norm, &singular, &cleaned, &cleaned_sing] {
+            if contains_whole_phrase(&norm, phrase) {
+                return Some(&self.entries[*idx]);
+            }
+            for target in &singular_candidates {
+                if !target.is_empty() && contains_whole_phrase(target, phrase) {
+                    return Some(&self.entries[*idx]);
+                }
+            }
+            if !cleaned.is_empty() && contains_whole_phrase(&cleaned, phrase) {
+                return Some(&self.entries[*idx]);
+            }
+            for target in &cleaned_singular_candidates {
                 if !target.is_empty() && contains_whole_phrase(target, phrase) {
                     return Some(&self.entries[*idx]);
                 }
@@ -474,9 +487,9 @@ impl FoodCatalogIndex {
         if norm_words.is_empty() {
             return Vec::new();
         }
-        let sing_words: Vec<String> = norm_words
+        let sing_word_candidates: Vec<Vec<String>> = norm_words
             .iter()
-            .map(|w| spanish_singularize_word(w))
+            .map(|w| spanish_singularize_word_candidates(w))
             .collect();
 
         let connectors = [
@@ -500,9 +513,9 @@ impl FoodCatalogIndex {
         {
             cleaned_pairs.pop();
         }
-        let cleaned_sing: Vec<String> = cleaned_pairs
+        let cleaned_sing_candidates: Vec<Vec<String>> = cleaned_pairs
             .iter()
-            .map(|(_, tok)| spanish_singularize_word(tok))
+            .map(|(_, tok)| spanish_singularize_word_candidates(tok))
             .collect();
 
         let mut covered = vec![false; norm_words.len()];
@@ -528,10 +541,7 @@ impl FoodCatalogIndex {
                 }
                 let matches_norm = &norm_words[start..end] == needle_words.as_slice();
                 let matches_sing = !matches_norm
-                    && sing_words[start..end]
-                        .iter()
-                        .map(String::as_str)
-                        .eq(needle_words.iter().copied());
+                    && words_match_candidates(&sing_word_candidates[start..end], &needle_words);
                 if matches_norm || matches_sing {
                     covered[start..end].fill(true);
                     matched = true;
@@ -553,10 +563,10 @@ impl FoodCatalogIndex {
                         .map(|(_, w)| *w)
                         .eq(needle_words.iter().copied());
                     let matches_cleaned_sing = !matches_cleaned
-                        && cleaned_sing[start..end]
-                            .iter()
-                            .map(String::as_str)
-                            .eq(needle_words.iter().copied());
+                        && words_match_candidates(
+                            &cleaned_sing_candidates[start..end],
+                            &needle_words,
+                        );
                     if matches_cleaned || matches_cleaned_sing {
                         for (orig_idx, _) in &cleaned_pairs[start..end] {
                             covered[*orig_idx] = true;
@@ -590,9 +600,6 @@ fn spanish_singularize_word(word: &str) -> String {
         // limones -> limon, champinones -> champinon
         return format!("{stem}on");
     }
-    if word.ends_with("es") && !word.ends_with("tes") && !word.ends_with("les") {
-        // Evitar recortar "tomates" a "tomat", pero sí "alubias" abajo
-    }
     if let Some(stem) = word.strip_suffix('s') {
         if stem.ends_with(['a', 'e', 'i', 'o', 'u']) {
             return stem.to_string();
@@ -601,12 +608,81 @@ fn spanish_singularize_word(word: &str) -> String {
     word.to_string()
 }
 
+fn spanish_singularize_word_candidates(word: &str) -> Vec<String> {
+    let primary = spanish_singularize_word(word);
+    let mut candidates = vec![primary.clone()];
+    if word.len() > 3 && !word.ends_with("ces") && !word.ends_with("ones") {
+        if let Some(stem) = word.strip_suffix("es") {
+            if !stem.is_empty() && stem != primary {
+                candidates.push(stem.to_string());
+            }
+        }
+    }
+    candidates
+}
+
 fn spanish_singularize_phrase(phrase: &str) -> String {
     phrase
         .split_whitespace()
         .map(spanish_singularize_word)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn spanish_singularize_phrase_candidates(phrase: &str) -> Vec<String> {
+    let word_candidates: Vec<Vec<String>> = phrase
+        .split_whitespace()
+        .map(spanish_singularize_word_candidates)
+        .collect();
+    if word_candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let ambiguous_count = word_candidates.iter().filter(|c| c.len() > 1).count();
+    let mut phrases = Vec::new();
+    if ambiguous_count <= 4 {
+        fn expand<'a>(
+            idx: usize,
+            word_candidates: &'a [Vec<String>],
+            current: &mut Vec<&'a str>,
+            out: &mut Vec<String>,
+        ) {
+            if idx == word_candidates.len() {
+                out.push(current.join(" "));
+                return;
+            }
+            for cand in &word_candidates[idx] {
+                current.push(cand.as_str());
+                expand(idx + 1, word_candidates, current, out);
+                current.pop();
+            }
+        }
+        let mut current = Vec::with_capacity(word_candidates.len());
+        expand(0, &word_candidates, &mut current, &mut phrases);
+    } else {
+        let primary: Vec<&str> = word_candidates
+            .iter()
+            .filter_map(|c| c.first().map(String::as_str))
+            .collect();
+        phrases.push(primary.join(" "));
+        let secondary: Vec<&str> = word_candidates
+            .iter()
+            .filter_map(|c| c.last().map(String::as_str))
+            .collect();
+        let secondary_joined = secondary.join(" ");
+        if phrases.first().map(String::as_str) != Some(secondary_joined.as_str()) {
+            phrases.push(secondary_joined);
+        }
+    }
+    phrases
+}
+
+fn words_match_candidates(candidates: &[Vec<String>], needle_words: &[&str]) -> bool {
+    candidates.len() == needle_words.len()
+        && candidates
+            .iter()
+            .zip(needle_words.iter())
+            .all(|(word_cands, needle)| word_cands.iter().any(|c| c == needle))
 }
 
 fn strip_culinary_descriptors(norm: &str) -> String {
@@ -1441,5 +1517,44 @@ mod tests {
                 s.nutrient_share_pct
             );
         }
+    }
+
+    #[test]
+    fn resolve_food_and_all_foods_handle_spanish_es_plurals() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+
+        assert_eq!(
+            catalog
+                .resolve_food("coliflores")
+                .map(|e| e.food_id.as_str()),
+            Some("coliflor")
+        );
+        assert_eq!(
+            catalog.resolve_food("panes").map(|e| e.food_id.as_str()),
+            Some("pan")
+        );
+        assert_eq!(
+            catalog.resolve_food("tomates").map(|e| e.food_id.as_str()),
+            Some("tomate")
+        );
+        assert_eq!(
+            catalog
+                .resolve_food("calabacines")
+                .map(|e| e.food_id.as_str()),
+            Some("calabacin")
+        );
+        assert_eq!(
+            catalog.resolve_food("limones").map(|e| e.food_id.as_str()),
+            Some("limon")
+        );
+        assert_eq!(
+            catalog.resolve_food("nueces").map(|e| e.food_id.as_str()),
+            Some("nueces")
+        );
+
+        let all = catalog.resolve_all_foods("2 coliflores y 3 panes");
+        let ids: Vec<&str> = all.iter().map(|e| e.food_id.as_str()).collect();
+        assert!(ids.contains(&"coliflor"), "ids: {:?}", ids);
+        assert!(ids.contains(&"pan"), "ids: {:?}", ids);
     }
 }
