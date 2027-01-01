@@ -6,10 +6,11 @@
 pub mod remote;
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use recetario_crypto::{
     blake3_256, compress_zstd, decompress_zstd_bounded, decrypt_backup_with_passphrase,
@@ -17,6 +18,7 @@ use recetario_crypto::{
 };
 use recetario_db::{Database, DbError};
 use recetario_domain::new_uuid_v7;
+use rusqlite::{backup::Backup, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use thiserror::Error;
@@ -69,6 +71,9 @@ pub enum BackupError {
 
     #[error("la copia de seguridad ({actual} bytes sin comprimir) supera el límite máximo soportado ({max} bytes)")]
     SnapshotTooLarge { actual: usize, max: usize },
+
+    #[error("la base de datos de destino está en uso o tiene archivos WAL/SHM activos ({0}); ciérrala antes de restaurar por ruta o usa la restauración sobre conexión viva")]
+    DestinationInUse(String),
 }
 
 /// Modo de protección criptográfica local de un snapshot `.tar.zst`.
@@ -276,30 +281,18 @@ pub fn export_snapshot_atomic(
     Ok(manifest)
 }
 
-/// Restaura de forma atómica y verificada un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
-/// comprobando todos los hashes `BLAKE3` y `SHA-256` en un directorio de *staging* antes de mover los archivos finales.
-pub fn restore_snapshot_bytes_atomic(
-    raw_archive_bytes: &[u8],
-    target_db_path: impl AsRef<Path>,
-    target_media_dir: impl AsRef<Path>,
-    passphrase: Option<&str>,
-) -> Result<RestoreReport, BackupError> {
-    restore_snapshot_bytes_atomic_with_limit(
-        raw_archive_bytes,
-        target_db_path,
-        target_media_dir,
-        passphrase,
-        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
-    )
+struct VerifiedSnapshotPayload {
+    manifest: SnapshotManifest,
+    sqlite_bytes: Vec<u8>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    is_encrypted: bool,
 }
 
-pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
+fn parse_and_verify_snapshot(
     raw_archive_bytes: &[u8],
-    target_db_path: impl AsRef<Path>,
-    target_media_dir: impl AsRef<Path>,
     passphrase: Option<&str>,
     max_uncompressed_bytes: usize,
-) -> Result<RestoreReport, BackupError> {
+) -> Result<VerifiedSnapshotPayload, BackupError> {
     let is_encrypted = raw_archive_bytes.get(..8) == Some(ENCRYPTED_BACKUP_PREFIX.as_slice());
     let tar_zst_bytes = if is_encrypted {
         let pwd = passphrase.ok_or(BackupError::PassphraseRequired)?;
@@ -385,36 +378,110 @@ pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
         }
     }
 
-    // 3. Escribir primero en staging y validar que SQLite abre y lee correctamente antes de reemplazar destino
-    let dest_db = target_db_path.as_ref();
-    if let Some(parent) = dest_db.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+    Ok(VerifiedSnapshotPayload {
+        manifest,
+        sqlite_bytes,
+        blobs,
+        is_encrypted,
+    })
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_sqlite_with_sidecars(db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-wal"));
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-shm"));
+}
+
+fn ensure_destination_not_in_use(dest_db: &Path) -> Result<(), BackupError> {
+    let wal_path = sqlite_sidecar_path(dest_db, "-wal");
+    let shm_path = sqlite_sidecar_path(dest_db, "-shm");
+    if wal_path.exists() || shm_path.exists() {
+        return Err(BackupError::DestinationInUse(format!(
+            "existen archivos auxiliares activos junto a '{}'",
+            dest_db.display()
+        )));
+    }
+
+    if dest_db.is_file() {
+        let conn_res = Connection::open_with_flags(
+            dest_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        );
+        match conn_res {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(Duration::ZERO);
+                if let Err(err) = conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;") {
+                    if is_sqlite_busy_or_locked(&err) {
+                        return Err(BackupError::DestinationInUse(format!(
+                            "otra conexión mantiene bloqueada '{}'",
+                            dest_db.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) if is_sqlite_busy_or_locked(&err) => {
+                return Err(BackupError::DestinationInUse(format!(
+                    "otra conexión mantiene bloqueada '{}'",
+                    dest_db.display()
+                )));
+            }
+            Err(_) => {
+                // Si el archivo no es una base SQLite válida (p. ej. está corrupto), permitimos
+                // sobrescribirlo al restaurar la copia verificada.
+            }
         }
     }
-    let staged_db = dest_db.with_extension(format!("staging.{}", new_uuid_v7()));
+
+    Ok(())
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    )
+}
+
+fn stage_and_verify_sqlite(sqlite_bytes: &[u8], staged_db: &Path) -> Result<(), BackupError> {
     {
-        let mut f = File::create(&staged_db)?;
-        f.write_all(&sqlite_bytes)?;
+        let mut f = File::create(staged_db)?;
+        f.write_all(sqlite_bytes)?;
         f.sync_all()?;
     }
 
-    // Comprobar apertura limpia de la base restaurada
     let check_res = (|| -> Result<(), BackupError> {
-        let check_db = Database::open(&staged_db)?;
+        let check_db = Database::open(staged_db)?;
         let _ = check_db.list_active_recipes()?;
-        // Limpiar archivos WAL/SHM temporales del staging antes del rename atómico
+        // Limpiar archivos WAL/SHM temporales del staging antes del rename atómico o copia
         let _ = check_db
             .connection()
             .execute_batch("PRAGMA journal_mode = DELETE;");
         Ok(())
     })();
     if let Err(err) = check_res {
-        let _ = fs::remove_file(&staged_db);
+        remove_sqlite_with_sidecars(staged_db);
         return Err(err);
     }
+    Ok(())
+}
 
-    let dest_media = target_media_dir.as_ref();
+fn write_media_files_to_dir(
+    manifest: &SnapshotManifest,
+    blobs: &BTreeMap<String, Vec<u8>>,
+    dest_media: &Path,
+) -> Result<(), BackupError> {
     fs::create_dir_all(dest_media)?;
     for mf in &manifest.media_files {
         if let Some(blob_data) = blobs.get(&mf.blob_blake3) {
@@ -431,14 +498,124 @@ pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
             fs::rename(&tmp_media, &final_media_path)?;
         }
     }
+    Ok(())
+}
 
-    fs::rename(&staged_db, dest_db)?;
+/// Restaura de forma atómica y verificada un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
+/// sobre una ruta de base de datos **cerrada**.
+///
+/// Precondiciones exigidas al destino (`target_db_path`):
+/// - No deben existir archivos auxiliares activos `<destino>-wal` ni `<destino>-shm`.
+/// - Si el archivo de destino ya existe, debe poder adquirirse un bloqueo exclusivo de SQLite sobre él
+///   (ninguna otra conexión puede tenerlo abierto o bloqueado).
+///
+/// Si alguna precondición no se cumple, devuelve `BackupError::DestinationInUse` sin modificar ni la
+/// base ni los archivos multimedia de destino. Para restaurar con la base abierta en modo WAL, usa
+/// [`restore_snapshot_bytes_into_database`].
+pub fn restore_snapshot_bytes_atomic(
+    raw_archive_bytes: &[u8],
+    target_db_path: impl AsRef<Path>,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+) -> Result<RestoreReport, BackupError> {
+    restore_snapshot_bytes_atomic_with_limit(
+        raw_archive_bytes,
+        target_db_path,
+        target_media_dir,
+        passphrase,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
+    raw_archive_bytes: &[u8],
+    target_db_path: impl AsRef<Path>,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+    max_uncompressed_bytes: usize,
+) -> Result<RestoreReport, BackupError> {
+    let payload = parse_and_verify_snapshot(raw_archive_bytes, passphrase, max_uncompressed_bytes)?;
+    let dest_db = target_db_path.as_ref();
+
+    ensure_destination_not_in_use(dest_db)?;
+
+    if let Some(parent) = dest_db.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let staged_db = dest_db.with_extension(format!("staging.{}", new_uuid_v7()));
+    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+
+    if let Err(err) = ensure_destination_not_in_use(dest_db) {
+        remove_sqlite_with_sidecars(&staged_db);
+        return Err(err);
+    }
+
+    write_media_files_to_dir(&payload.manifest, &payload.blobs, target_media_dir.as_ref())?;
+
+    if let Err(err) = fs::rename(&staged_db, dest_db) {
+        remove_sqlite_with_sidecars(&staged_db);
+        return Err(BackupError::Io(err));
+    }
 
     Ok(RestoreReport {
-        restored_media_files: manifest.media_files.len(),
-        manifest,
+        restored_media_files: payload.manifest.media_files.len(),
+        manifest: payload.manifest,
         restored_db_path: dest_db.to_path_buf(),
-        was_encrypted: is_encrypted,
+        was_encrypted: payload.is_encrypted,
+    })
+}
+
+/// Restaura un snapshot `.tar.zst` directamente sobre una instancia viva de [`Database`] usando la API
+/// de copia en línea de SQLite (`rusqlite::backup::Backup`), segura con conexiones abiertas y en modo WAL.
+pub fn restore_snapshot_bytes_into_database(
+    raw_archive_bytes: &[u8],
+    target_db: &mut Database,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+) -> Result<RestoreReport, BackupError> {
+    let payload = parse_and_verify_snapshot(
+        raw_archive_bytes,
+        passphrase,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )?;
+
+    let staged_db =
+        std::env::temp_dir().join(format!("cocinametu_live_staging_{}.sqlite", new_uuid_v7()));
+    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+
+    let backup_res = (|| -> Result<(), BackupError> {
+        let src_db = Database::open_readonly(&staged_db)?;
+        {
+            let backup = Backup::new(src_db.connection(), target_db.connection_mut())
+                .map_err(DbError::from)?;
+            backup
+                .run_to_completion(100, Duration::from_millis(5), None)
+                .map_err(DbError::from)?;
+        }
+        let _ = target_db
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    })();
+    remove_sqlite_with_sidecars(&staged_db);
+    backup_res?;
+
+    write_media_files_to_dir(&payload.manifest, &payload.blobs, target_media_dir.as_ref())?;
+
+    let restored_db_path = target_db
+        .connection()
+        .path()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_default();
+
+    Ok(RestoreReport {
+        restored_media_files: payload.manifest.media_files.len(),
+        manifest: payload.manifest,
+        restored_db_path,
+        was_encrypted: payload.is_encrypted,
     })
 }
 
@@ -850,6 +1027,176 @@ mod tests {
             fs::read(dest_media.join("portada.webp")).expect("read restored media"),
             photo_bytes
         );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_over_open_wal_database_applies_backup_or_fails() {
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        let dir = std::env::temp_dir().join(format!("cry04-wal-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let live_path = dir.join("recetario.sqlite");
+        let mut live = Database::open(&live_path).expect("open live");
+        for i in 0..30 {
+            live.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                "Local {i}"
+            ))))
+            .expect("save local recipe");
+        }
+
+        // Mientras la conexión WAL está abierta, restore_snapshot_bytes_atomic debe fallar sin tocar los datos.
+        let res = restore_snapshot_bytes_atomic(&snap, &live_path, dir.join("media"), None);
+        match res {
+            Ok(_) => {
+                let db2 = Database::open(&live_path).expect("open db2");
+                let titles: Vec<String> = db2
+                    .list_active_recipes()
+                    .expect("list")
+                    .into_iter()
+                    .map(|r| r.doc.title)
+                    .collect();
+                assert_eq!(titles, ["Del backup"]);
+            }
+            Err(err) => {
+                assert!(matches!(err, BackupError::DestinationInUse(_)), "{err:?}");
+                let db2 = Database::open(&live_path).expect("open db2");
+                assert_eq!(
+                    db2.list_active_recipes().expect("list").len(),
+                    30,
+                    "el destino debe conservar sus 30 recetas"
+                );
+                drop(db2);
+                drop(live);
+                let db3 = Database::open(&live_path).expect("open db3");
+                assert_eq!(
+                    db3.list_active_recipes().expect("list").len(),
+                    30,
+                    "tras cerrar la conexión antigua debe conservar sus 30 recetas"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_into_closed_destination_still_works() {
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        let dir = std::env::temp_dir().join(format!("cry04-closed-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let dest_path = dir.join("recetario.sqlite");
+        {
+            let mut old_db = Database::open(&dest_path).expect("open old");
+            for i in 0..5 {
+                old_db
+                    .save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                        "Vieja {i}"
+                    ))))
+                    .expect("save old");
+            }
+        }
+        assert!(!sqlite_sidecar_path(&dest_path, "-wal").exists());
+        assert!(!sqlite_sidecar_path(&dest_path, "-shm").exists());
+
+        let report = restore_snapshot_bytes_atomic(&snap, &dest_path, dir.join("media"), None)
+            .expect("restore into closed destination");
+        assert_eq!(report.manifest.active_recipes_count, 1);
+
+        let reopened = Database::open(&dest_path).expect("reopen");
+        let titles: Vec<String> = reopened
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Del backup"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_with_live_connection_replaces_content() {
+        let dir = std::env::temp_dir().join(format!("cry04-live-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"WEBP-BACKUP").expect("write media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup en vivo",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let live_path = dir.join("recetario.sqlite");
+        let dest_media = dir.join("media");
+        let mut live = Database::open(&live_path).expect("open live");
+        for i in 0..30 {
+            live.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                "Local {i}"
+            ))))
+            .expect("save local");
+        }
+
+        let report = restore_snapshot_bytes_into_database(&snap, &mut live, &dest_media, None)
+            .expect("live restore");
+        assert_eq!(report.manifest.active_recipes_count, 1);
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::canonicalize(&report.restored_db_path).expect("canonical restored path"),
+            fs::canonicalize(&live_path).expect("canonical live path")
+        );
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read media"),
+            b"WEBP-BACKUP"
+        );
+
+        let live_titles: Vec<String> = live
+            .list_active_recipes()
+            .expect("list live")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(live_titles, ["Del backup en vivo"]);
+
+        // Una segunda conexión abierta mientras la viva sigue abierta también ve los datos restaurados.
+        let second = Database::open(&live_path).expect("open second");
+        let second_titles: Vec<String> = second
+            .list_active_recipes()
+            .expect("list second")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(second_titles, ["Del backup en vivo"]);
+        drop(second);
+        drop(live);
+
+        // Y tras cerrar la conexión viva, los datos restaurados permanecen.
+        let reopened = Database::open(&live_path).expect("reopen");
+        let reopened_titles: Vec<String> = reopened
+            .list_active_recipes()
+            .expect("list reopened")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(reopened_titles, ["Del backup en vivo"]);
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
