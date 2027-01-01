@@ -979,3 +979,30 @@ fn prep_plus_cook_does_not_overflow() {
     .expect("receta");
     assert_eq!(doc.cook_minutes, 65_520);
 }
+
+#[test]
+fn durations_without_digits() {
+    assert_eq!(parse_timer_seconds("Cocer hora y media"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer una hora y cuarto"), Some(4500));
+    assert_eq!(parse_timer_seconds("Cocer 3 cuartos de hora"), Some(2700));
+    assert_eq!(parse_timer_seconds("Cocer 1.30 h"), Some(5400));
+    assert_eq!(
+        parse_timer_seconds("Cocer 10 minutos y hornear 20-25 minutos"),
+        Some(2100)
+    );
+
+    // Regresiones preservadas y variantes adicionales
+    assert_eq!(parse_timer_seconds("Cocer 1 hora y media"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer 1 hora y 30 minutos"), Some(5400));
+    assert_eq!(parse_timer_seconds("Hornear 2h 30min"), Some(9000));
+    assert_eq!(
+        parse_timer_seconds("Cocer tres cuartos de hora"),
+        Some(2700)
+    );
+    assert_eq!(
+        parse_timer_seconds("Cocer una hora menos cuarto"),
+        Some(2700)
+    );
+    assert_eq!(parse_timer_seconds("Cocer 1.5 h"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer 1,5 h"), Some(5400));
+}
