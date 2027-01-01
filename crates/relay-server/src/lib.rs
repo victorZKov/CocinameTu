@@ -5,6 +5,7 @@
 
 pub mod print;
 pub mod qr_sync;
+pub mod server;
 pub mod storage;
 pub mod web_static;
 
@@ -43,6 +44,10 @@ pub use qr_sync::{
     DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_CHANNEL_IDLE_TTL, DEFAULT_SYNC_MAX_CHANNELS,
     DEFAULT_SYNC_MAX_CHANNEL_BYTES, DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_SYNC_REVOKED_CHANNEL_TTL,
     SYNC_PURGE_INTERVAL,
+};
+pub use server::{
+    serve_relay, ServerLimits, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
@@ -225,6 +230,11 @@ pub struct RelayAppState {
     pub print_upload_timeout: Duration,
     /// Directivas de `Strict-Transport-Security`. Por defecto solo `max-age`.
     pub hsts_policy: HstsPolicy,
+    /// Tiempo máximo sin recibir datos del cuerpo de una petición (`408 request_body_timeout`).
+    pub body_idle_timeout: Duration,
+    /// Tiempo máximo hasta que el servidor empieza a responder (`408 request_timeout`). No se
+    /// aplica a la subida de PDF de imprenta, que tiene `print_upload_timeout`.
+    pub request_timeout: Duration,
 }
 
 impl RelayAppState {
@@ -253,6 +263,8 @@ impl RelayAppState {
             )),
             print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
             hsts_policy: HstsPolicy::default(),
+            body_idle_timeout: DEFAULT_BODY_IDLE_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
     }
 
@@ -430,6 +442,16 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
             rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(body_limit))
+        // Los dos plazos van por dentro de las capas de cabeceras: sus respuestas `408` salen
+        // con las mismas cabeceras de seguridad y de caché que el resto.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            server::body_idle_timeout_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            server::request_timeout_middleware,
+        ))
         .layer(middleware::from_fn(api_no_store_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),

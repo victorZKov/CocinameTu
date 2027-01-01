@@ -24,6 +24,13 @@ services:
       # Memoria máxima (MiB) para los datos de sincronización con navegadores vinculados, que viven
       # en memoria. Debe caber, con margen, dentro de `mem_limit`.
       RELAY_SYNC_MAX_MEMORY_MB: "256"
+      # Plazos del servidor HTTP, en segundos, y conexiones simultáneas (valores por defecto).
+      # Con un proxy inverso delante, RELAY_HEADER_READ_TIMEOUT_SECS es también el tiempo que el
+      # proxy puede mantener sin uso sus conexiones hacia el servidor antes de que se cierren.
+      # RELAY_HEADER_READ_TIMEOUT_SECS: "10"
+      # RELAY_BODY_IDLE_TIMEOUT_SECS: "30"
+      # RELAY_REQUEST_TIMEOUT_SECS: "120"
+      # RELAY_MAX_CONNECTIONS: "1024"
       # Strict-Transport-Security lleva solo max-age. Estas dos variables añaden includeSubDomains y
       # preload, que obligan a usar HTTPS en todos los subdominios del dominio durante un año;
       # preload necesita la primera.

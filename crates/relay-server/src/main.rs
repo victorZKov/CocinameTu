@@ -4,7 +4,6 @@
 )]
 
 use std::env;
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,13 +12,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, spawn_periodic_purge, spawn_periodic_sync_purge, validate_static_dir,
-    BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, HstsPolicy,
-    InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider,
-    PrintProviderError, QrSyncHub, RelayAppState, SyncLimits, DEFAULT_CONCURRENT_PRINT_UPLOADS,
-    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS,
-    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
-    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
+    build_relay_router, serve_relay, spawn_periodic_purge, spawn_periodic_sync_purge,
+    validate_static_dir, BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider,
+    HstsPolicy, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider,
+    PrintProviderError, QrSyncHub, RelayAppState, ServerLimits, SyncLimits,
+    DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_HEADER_READ_TIMEOUT,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_PRINT_UPLOAD_TIMEOUT,
+    DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SYNC_MAX_TOTAL_BYTES,
+    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -46,6 +47,9 @@ struct RelayConfig {
     trusted_proxy_hops: usize,
     sync_max_total_bytes: usize,
     hsts_policy: HstsPolicy,
+    server_limits: ServerLimits,
+    body_idle_timeout: Duration,
+    request_timeout: Duration,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -81,6 +85,16 @@ fn parse_bool_value(raw: &str) -> Option<bool> {
         "1" | "true" => Some(true),
         "0" | "false" => Some(false),
         _ => None,
+    }
+}
+
+/// Lee una duración en segundos. Sin valor vale `default`; `0` es un error, porque un plazo de
+/// cero cortaría todas las peticiones.
+fn parse_seconds_env(name: &str, default: Duration) -> Result<Duration, String> {
+    match parse_env::<u64>(name)? {
+        None => Ok(default),
+        Some(0) => Err(format!("{name} debe ser mayor que 0")),
+        Some(secs) => Ok(Duration::from_secs(secs)),
     }
 }
 
@@ -146,6 +160,21 @@ fn load_config() -> Result<RelayConfig, String> {
     )
     .map_err(|err| err.to_string())?;
 
+    let server_limits = ServerLimits {
+        header_read_timeout: parse_seconds_env(
+            "RELAY_HEADER_READ_TIMEOUT_SECS",
+            DEFAULT_HEADER_READ_TIMEOUT,
+        )?,
+        max_connections: match parse_env::<usize>("RELAY_MAX_CONNECTIONS")? {
+            None => DEFAULT_MAX_CONNECTIONS,
+            Some(0) => return Err("RELAY_MAX_CONNECTIONS debe ser mayor que 0".to_string()),
+            Some(connections) => connections,
+        },
+    };
+    let body_idle_timeout =
+        parse_seconds_env("RELAY_BODY_IDLE_TIMEOUT_SECS", DEFAULT_BODY_IDLE_TIMEOUT)?;
+    let request_timeout = parse_seconds_env("RELAY_REQUEST_TIMEOUT_SECS", DEFAULT_REQUEST_TIMEOUT)?;
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
@@ -161,6 +190,9 @@ fn load_config() -> Result<RelayConfig, String> {
         trusted_proxy_hops,
         sync_max_total_bytes,
         hsts_policy,
+        server_limits,
+        body_idle_timeout,
+        request_timeout,
     })
 }
 
@@ -298,6 +330,8 @@ async fn main() -> ExitCode {
         )),
         print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
         hsts_policy: config.hsts_policy,
+        body_idle_timeout: config.body_idle_timeout,
+        request_timeout: config.request_timeout,
     };
 
     let app = build_relay_router(state);
@@ -335,14 +369,25 @@ async fn main() -> ExitCode {
             .unwrap_or_default()
     );
 
-    // `ConnectInfo` da a los manejadores la dirección del socket, que es la base de los límites de tasa.
-    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    println!(
+        "Plazos: cabeceras {} s, cuerpo sin datos {} s, petición {} s; hasta {} conexiones a la vez",
+        config.server_limits.header_read_timeout.as_secs(),
+        config.body_idle_timeout.as_secs(),
+        config.request_timeout.as_secs(),
+        config.server_limits.max_connections
+    );
+
+    // `serve_relay` da a los manejadores la dirección del socket (`ConnectInfo`), que es la base
+    // de los límites de tasa, y aplica el plazo de cabeceras y el tope de conexiones.
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut serve_fut = std::pin::pin!(axum::serve(listener, service)
-        .with_graceful_shutdown(async move {
+    let mut serve_fut = std::pin::pin!(serve_relay(
+        listener,
+        app,
+        config.server_limits,
+        async move {
             let _ = shutdown_rx.await;
-        })
-        .into_future());
+        }
+    ));
 
     let exit_code = tokio::select! {
         res = &mut serve_fut => {
