@@ -100,7 +100,12 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
 ## 6. Web `cocinametu.es`
 
-1. **Portada `/`. Tiene un único objetivo: que se instale la aplicación.** Una frase, el botón de instalar y capturas reales con lo que se consigue. El botón depende de quien entra (`InstallApp.svelte`):
+1. **Portada `/`. Tiene un único objetivo: que se instale la aplicación.** La página sigue una sola receta:
+   * *«Cuenta tu receta en voz alta y queda escrita»*, con el botón de instalar y `SpokenRecipe.svelte`: lo que se dice y lo que la aplicación escribe, sobre un mantel de cuadros. Lo propuesto va en amarillo. `web_home_example.rs` comprueba que el motor escribe exactamente eso.
+   * La foto a la libreta, las personas (`PeopleDemo.svelte`, que calcula con el motor en Wasm), cocinar paso a paso, enviarla y el libro. Cierra con preguntas y otra vez el botón de instalar.
+   * No se anuncia nada que la aplicación no haga. Las condiciones del dictado están en las preguntas.
+
+    El botón depende de quien entra (`InstallApp.svelte`):
    * Android: Google Play o, mientras no esté, el APK (`/descargas/cocinametu.apk`) con los pasos de instalación.
    * iPhone: App Store. Mientras no esté, «Usarla sin instalar».
    * Ordenador: un código QR para abrir la web en el móvil.

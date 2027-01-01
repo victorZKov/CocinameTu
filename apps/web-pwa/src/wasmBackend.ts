@@ -948,6 +948,14 @@ export class WasmPwaBackend implements RecetarioBackend {
     return card;
   }
 
+  /** Ingredientes de una receta escrita para otro número de personas. No abre el recetario. */
+  async ingredientsFor(fields: WrittenRecipe, people: number): Promise<string[]> {
+    await this.deps.ensureWasmReady();
+    const docJson = this.deps.buildWrittenRecipe(JSON.stringify(fields), '', CATALOG_JSON);
+    const scaled = JSON.parse(wasm_scale_recipe_json(docJson, people)) as ScaledRecipe;
+    return scaled.ingredients.map((entry) => entry.item.display_text);
+  }
+
   async scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe> {
     await this.ensureOpened();
     const clamped = Math.max(1, Math.min(100, Math.round(targetServings)));

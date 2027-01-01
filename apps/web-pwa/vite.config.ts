@@ -8,6 +8,7 @@ const OFL_FONT_LICENSES = [
   'OFL-Baloo2.txt',
   'OFL-PlusJakartaSans.txt',
   'OFL-JetBrainsMono.txt',
+  'OFL-GochiHand.txt',
 ] as const;
 
 export const SW_HASH_PLACEHOLDER = '__SW_BUILD_HASH__';
