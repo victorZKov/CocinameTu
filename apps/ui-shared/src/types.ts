@@ -13,7 +13,44 @@ export type SubstitutionGoal =
 export type BindingType = 'hardcover' | 'paperback' | 'coil';
 export type TrimSize = 'editorial_170x240' | 'compact_a5' | 'square_210x210';
 export type BookTemplateStyle = 'classic_family' | 'modern_bento' | 'kitchen_coil';
-export type AppTab = 'home' | 'recipes' | 'books' | 'settings';
+export type AppTab = 'home' | 'recipes' | 'book' | 'settings';
+/** Formas de añadir una receta. */
+export type AddWay = 'photo' | 'write' | 'web' | 'paste';
+
+/** Receta tal como la escribe o corrige una persona: ingredientes y pasos, uno por línea. */
+export interface WrittenRecipe {
+  title: string;
+  servings: number;
+  ingredients: string;
+  steps: string;
+  note: string;
+}
+
+/** Con qué se identifica la persona en su móvil. */
+export type UnlockWay = 'face' | 'finger' | 'finger_or_face' | 'code';
+
+export interface SetupState {
+  /** Ha terminado el asistente de inicio. */
+  done: boolean;
+  /** Pide identificarse al abrir. */
+  lock: boolean;
+  /** Ahora mismo está cerrada. */
+  locked: boolean;
+  /** `null` donde no hay con qué identificarse. */
+  way: UnlockWay | null;
+}
+
+/** Pantalla que se está viendo. Va en el historial, para que el botón «atrás» del móvil funcione. */
+export type AppView =
+  | { name: 'welcome'; step: number }
+  | { name: 'home' }
+  | { name: 'recipes' }
+  | { name: 'book'; panel?: 'text' | 'cover' | 'chapters' | 'done' }
+  | { name: 'settings'; panel?: 'copy' | 'computer' | 'privacy' }
+  | { name: 'add'; way?: AddWay; step?: number }
+  | { name: 'recipe'; id: string }
+  | { name: 'edit'; id: string }
+  | { name: 'cook'; id: string };
 
 export interface FlavorProfile {
   sweet: number;
@@ -81,6 +118,8 @@ export interface ScaledRecipe {
   base_servings: number;
   target_servings: number;
   ingredients: ScaledIngredient[];
+  /** Pasos con las cantidades ya cambiadas. */
+  steps: StepItem[];
   notices: string[];
 }
 
@@ -306,9 +345,32 @@ export interface LinkedBrowserView {
 
 export interface RecetarioBackend {
   readonly runtimeKind: 'tauri' | 'wasm-pwa';
+  /** Puede leer recetas de otras páginas web. Un navegador no lo permite. */
+  readonly canImportLinks: boolean;
+  /** Puede crear los archivos del libro para imprimir. */
+  readonly canMakeBook: boolean;
+  setup(): Promise<SetupState>;
+  finishSetup(): Promise<void>;
+  /** Cerrar la aplicación con huella, cara o código. Ausente en la web. */
+  setLock?(enabled: boolean): Promise<void>;
+  unlock?(): Promise<void>;
+  /** Cierra la aplicación si la persona lo tiene activado; dice si ha quedado cerrada. */
+  lockNow?(): Promise<boolean>;
+  writtenFields(recipeId: string): Promise<WrittenRecipe>;
+  /** Guarda una receta escrita a mano; con `recipeId`, corrige esa receta. */
+  saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem>;
+  deleteRecipe(recipeId: string): Promise<void>;
+  /** Menú del móvil para enviar un texto. Ausente donde no existe. */
+  shareText?(text: string): Promise<void>;
+  /** Menú del móvil para guardar o enviar un archivo. Ausente donde se puede descargar. */
+  shareFile?(filename: string, mimeType: string, bytesB64: string): Promise<void>;
+  /** Lee un código QR de una foto, dada en píxeles grises. */
+  readQrPhoto?(width: number, height: number, lumaB64: string): Promise<string>;
   listRecipes(): Promise<RecipeCardItem[]>;
   searchHybrid(query: string, quickFilter?: string | null): Promise<HybridSearchResponse>;
   captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem>;
+  /** Lee el texto de una foto con el OCR del dispositivo. Ausente donde no hay OCR nativo (web). */
+  recognizePhoto?(jpegBase64: string): Promise<string>;
   importFromHtmlOrUrl(urlOrHtml: string): Promise<RecipeCardItem>;
   scaleRecipe(recipe: RecipeDocV1, targetServings: number): Promise<ScaledRecipe>;
   analyzeNutrition(recipe: RecipeDocV1): Promise<NutritionPerServingView>;
@@ -336,7 +398,6 @@ export interface RecetarioBackend {
   ): Promise<CompiledBookDownload>;
   quotePrintOrder(pageCount: number, bindingType: BindingType, copies: number): Promise<PrintQuoteView>;
   getBackupStatus(): Promise<BackupStatusView>;
-  exportEncryptedBackup(passphrase: string | null): Promise<{ filename: string; bytes_b64: string; unique_blobs: number }>;
   /** Cifra las recetas, sube el paquete al servidor y devuelve el enlace para enviar. */
   createShareLink(request: ShareLinkRequest): Promise<ShareLinkView>;
   /** Enlaces activos creados desde este dispositivo; con `recipeId`, solo los que incluyen esa receta. */

@@ -1,6 +1,8 @@
 // Utilidades de archivos del navegador que usan varias pantallas: pasar base64 a bytes, descargar un
 // archivo generado y leer un archivo elegido por el usuario.
 
+import type { RecetarioBackend } from './types.js';
+
 /** Decodifica base64 estándar o base64url, con o sin relleno. */
 export function decodeBase64ToBytes(b64: string): Uint8Array {
   const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
@@ -26,6 +28,20 @@ export function triggerBrowserDownload(filename: string, bytes: Uint8Array, mime
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/** Entrega un archivo: en el móvil abre el menú para guardarlo o enviarlo; si no, lo descarga. */
+export async function deliverFile(
+  backend: Pick<RecetarioBackend, 'shareFile'>,
+  filename: string,
+  bytesB64: string,
+  mimeType: string,
+): Promise<void> {
+  if (backend.shareFile) {
+    await backend.shareFile(filename, mimeType, bytesB64);
+    return;
+  }
+  triggerBrowserDownload(filename, decodeBase64ToBytes(bytesB64), mimeType);
 }
 
 /** Lee un archivo elegido por el usuario y devuelve su contenido en base64 estándar. */

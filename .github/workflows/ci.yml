@@ -32,6 +32,19 @@ jobs:
       - name: Check Dockerfile image pins and shell pipes (check-dockerfile-pins)
         run: ./scripts/check-dockerfile-pins.sh
 
+      # Repone `rustup` si falta en el runner: la acción de caché lo borraba al terminar.
+      - name: Ensure rustup is installed
+        run: |
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          echo "$bin" >> "$GITHUB_PATH"
+          if [ ! -x "$bin/rustup" ]; then
+            init="$RUNNER_TEMP/rustup-init"
+            curl -fsSLo "$init" https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+            echo "20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  $init" | sha256sum -c -
+            chmod +x "$init"
+            "$init" -y --no-modify-path --profile minimal --default-toolchain none
+          fi
+
       - name: Ensure Rust stable toolchain, components and wasm32 target
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
@@ -39,6 +52,9 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Con `true` borra de `~/.cargo/bin` lo que ya estaba instalado, también `rustup`.
+          cache-bin: "false"
 
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check

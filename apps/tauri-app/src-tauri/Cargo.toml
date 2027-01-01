@@ -28,6 +28,7 @@ recetario-nutrition.workspace = true
 recetario-relay-server.workspace = true
 recetario-sync-backup.workspace = true
 reqwest.workspace = true
+rqrr.workspace = true
 seed-builder.workspace = true
 serde.workspace = true
 serde_json.workspace = true

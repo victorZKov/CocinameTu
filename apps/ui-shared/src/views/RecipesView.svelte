@@ -1,0 +1,144 @@
+<script lang="ts">
+  import Icon from '../components/Icon.svelte';
+  import RecipeRow from '../components/RecipeRow.svelte';
+  import type { RecetarioBackend, RecipeCardItem } from '../types.js';
+
+  interface Props {
+    backend: RecetarioBackend;
+    recipes: RecipeCardItem[];
+    onAdd: () => void;
+    onOpen: (id: string) => void;
+  }
+
+  let { backend, recipes, onAdd, onOpen }: Props = $props();
+
+  const kinds = [
+    { label: 'De cuchara', query: 'plato de cuchara sopa guiso' },
+    { label: 'Rápidas', query: 'rapido en menos de 20 minutos' },
+    { label: 'Postres', query: 'postres dulces caseros' },
+    { label: 'Sin gluten', query: 'sin gluten' },
+  ];
+
+  let query = $state('');
+  let kind = $state<string | null>(null);
+  let found = $state<RecipeCardItem[] | null>(null);
+  let lastSearch = 0;
+
+  $effect(() => {
+    void recipes;
+    const text = [query.trim(), kind ?? ''].filter(Boolean).join(' ');
+    const id = ++lastSearch;
+    if (!text) {
+      found = null;
+      return;
+    }
+    void backend.searchHybrid(text, kind).then((result) => {
+      if (id === lastSearch) found = result.items;
+    });
+  });
+
+  let shown = $derived(found ?? recipes);
+</script>
+
+<div class="page">
+  <h1>Tus recetas</h1>
+
+  <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onAdd}>
+    <Icon name="plus" size={24} />
+    Añadir una receta
+  </button>
+
+  {#if recipes.length > 0}
+    <div class="search">
+      <Icon name="search" size={24} />
+      <input
+        type="search"
+        aria-label="Buscar una receta"
+        placeholder="Buscar una receta"
+        bind:value={query}
+      />
+    </div>
+
+    <div class="kinds">
+      {#each kinds as option (option.label)}
+        <button
+          type="button"
+          aria-pressed={kind === option.query}
+          onclick={() => (kind = kind === option.query ? null : option.query)}
+        >
+          {option.label}
+        </button>
+      {/each}
+    </div>
+  {/if}
+
+  {#if shown.length > 0}
+    <ul class="rows">
+      {#each shown as item (item.doc.id)}
+        <li><RecipeRow {item} onOpen={() => onOpen(item.doc.id)} /></li>
+      {/each}
+    </ul>
+  {:else if recipes.length > 0}
+    <p class="lead" role="status">No hemos encontrado ninguna receta así.</p>
+    <button
+      type="button"
+      class="btn-pill btn-neutral wide"
+      onclick={() => {
+        query = '';
+        kind = null;
+      }}
+    >
+      Ver todas
+    </button>
+  {:else}
+    <p class="lead">Todavía no tienes ninguna.</p>
+  {/if}
+</div>
+
+<style>
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding-inline: 1rem;
+    border: 2px solid #8a7f74;
+    border-radius: var(--radius-pill);
+    background: var(--bg-card);
+  }
+
+  .search:focus-within {
+    outline: 3px solid var(--color-tangerine);
+    outline-offset: 2px;
+  }
+
+  .search input {
+    flex: 1;
+    min-inline-size: 0;
+    min-block-size: 3.2rem;
+    border: 0;
+    outline: 0;
+    background: none;
+    color: var(--text-primary);
+  }
+
+  .kinds {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+
+  .kinds button {
+    padding-inline: 1rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .kinds button[aria-pressed='true'] {
+    background: var(--text-primary);
+    color: #fff;
+  }
+</style>

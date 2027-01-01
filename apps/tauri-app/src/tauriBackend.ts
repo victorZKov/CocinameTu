@@ -19,15 +19,74 @@ import type {
   RecipeCardItem,
   RecipeDocV1,
   ScaledRecipe,
+  SetupState,
   ShareLinkRequest,
   ShareLinkView,
   ShareRequest,
   SubstitutionGoal,
   VariantSuggestionItem,
+  WrittenRecipe,
 } from '@recetario/ui-shared';
+
+/** El menú para enviar y la lectura del código con la cámara solo existen en móviles. */
+function isMobile(): boolean {
+  const agent = navigator.userAgent;
+  return (
+    /Android|iPhone|iPad/.test(agent) || (agent.includes('Macintosh') && navigator.maxTouchPoints > 1)
+  );
+}
 
 export class TauriIpcBackend implements RecetarioBackend {
   readonly runtimeKind = 'tauri' as const;
+  readonly canImportLinks = true;
+  readonly canMakeBook = true;
+  readonly shareText?: (text: string) => Promise<void>;
+  readonly shareFile?: (filename: string, mimeType: string, bytesB64: string) => Promise<void>;
+  readonly readQrPhoto?: (width: number, height: number, lumaB64: string) => Promise<string>;
+
+  constructor() {
+    if (!isMobile()) return;
+    this.shareText = async (text) => {
+      await invoke<null>('cmd_share_text', { text });
+    };
+    this.shareFile = async (filename, mimeType, bytesB64) => {
+      await invoke<null>('cmd_share_file', { filename, mimeType, bytesB64 });
+    };
+    this.readQrPhoto = (width, height, lumaB64) =>
+      invoke<string>('cmd_read_qr_photo', { width, height, lumaB64 });
+  }
+
+  setup(): Promise<SetupState> {
+    return invoke<SetupState>('cmd_setup');
+  }
+
+  async finishSetup(): Promise<void> {
+    await invoke<null>('cmd_finish_setup');
+  }
+
+  async setLock(enabled: boolean): Promise<void> {
+    await invoke<null>('cmd_set_lock', { enabled });
+  }
+
+  async unlock(): Promise<void> {
+    await invoke<null>('cmd_unlock');
+  }
+
+  lockNow(): Promise<boolean> {
+    return invoke<boolean>('cmd_lock');
+  }
+
+  writtenFields(recipeId: string): Promise<WrittenRecipe> {
+    return invoke<WrittenRecipe>('cmd_written_fields', { recipeId });
+  }
+
+  saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem> {
+    return invoke<RecipeCardItem>('cmd_save_written_recipe', { fields, recipeId });
+  }
+
+  async deleteRecipe(recipeId: string): Promise<void> {
+    await invoke<null>('cmd_delete_recipe', { recipeId });
+  }
 
   async listRecipes(): Promise<RecipeCardItem[]> {
     return invoke<RecipeCardItem[]>('cmd_list_recipes');
@@ -35,6 +94,10 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async searchHybrid(query: string): Promise<HybridSearchResponse> {
     return invoke<HybridSearchResponse>('cmd_search_hybrid', { query });
+  }
+
+  recognizePhoto(jpegBase64: string): Promise<string> {
+    return invoke<string>('cmd_recognize_photo', { imageBase64: jpegBase64 });
   }
 
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
@@ -135,15 +198,6 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async getBackupStatus(): Promise<BackupStatusView> {
     return invoke<BackupStatusView>('cmd_get_backup_status');
-  }
-
-  async exportEncryptedBackup(
-    passphrase: string | null,
-  ): Promise<{ filename: string; bytes_b64: string; unique_blobs: number }> {
-    return invoke<{ filename: string; bytes_b64: string; unique_blobs: number }>(
-      'cmd_export_encrypted_backup',
-      { passphrase },
-    );
   }
 
   async createShareLink(request: ShareLinkRequest): Promise<ShareLinkView> {

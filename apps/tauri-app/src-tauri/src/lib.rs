@@ -7,9 +7,10 @@ pub mod sharing;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -29,7 +30,7 @@ use recetario_domain::{
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
     SubstitutionGoal,
 };
-use recetario_heuristic_nlp::parse_ocr_recipe;
+use recetario_heuristic_nlp::{build_written_recipe, parse_ocr_recipe, WrittenRecipe};
 use recetario_importer::import_recipe_from_html;
 use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
@@ -231,7 +232,33 @@ struct LinkedBrowserRecord {
 
 /// Estado centralizado en Rust del contenedor Tauri v2.
 pub struct TauriCoreState {
-    inner: Mutex<CoreInner>,
+    inner: CoreCell,
+}
+
+/// Datos de la aplicación. Mientras está cerrada con huella, cara o código, nadie puede leerlos.
+struct CoreCell {
+    data: Mutex<CoreInner>,
+    locked: AtomicBool,
+}
+
+/// La aplicación está cerrada o un fallo anterior dejó los datos inutilizables.
+#[derive(Debug)]
+struct CoreUnavailable;
+
+impl CoreCell {
+    fn new(data: CoreInner) -> Self {
+        Self {
+            data: Mutex::new(data),
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, CoreInner>, CoreUnavailable> {
+        if self.locked.load(Ordering::Acquire) {
+            return Err(CoreUnavailable);
+        }
+        self.data.lock().map_err(|_| CoreUnavailable)
+    }
 }
 
 struct CoreInner {
@@ -258,7 +285,7 @@ impl TauriCoreState {
     /// Inicializa una instancia en memoria precargada con el catálogo semilla y recetas familiares iniciales.
     pub fn new_in_memory_seeded() -> Result<Self, TauriBoundaryError> {
         let db = Database::open_in_memory().map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Self::bootstrap_db(db, None)
+        Self::bootstrap_db(db, None, true)
     }
 
     /// Inicializa o abre un archivo SQLite local en disco y asegura la semilla nutricional.
@@ -273,12 +300,38 @@ impl TauriCoreState {
             let _ = fs::create_dir_all(mdir);
         }
         let db = Database::open(&sqlite_path).map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Self::bootstrap_db(db, media_dir)
+        Self::bootstrap_db(db, media_dir, false)
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.inner.locked.load(Ordering::Acquire)
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.inner.locked.store(locked, Ordering::Release);
+    }
+
+    /// Quita las recetas de ejemplo que ponían las versiones anteriores, si siguen sin tocar.
+    pub fn remove_untouched_examples(&self) -> Result<(), TauriBoundaryError> {
+        let examples = starter_family_recipes();
+        let untouched: Vec<String> = self
+            .list_recipes()?
+            .into_iter()
+            .filter(|card| {
+                card.cover_data_url.is_none()
+                    && examples
+                        .iter()
+                        .any(|example| example.has_same_content_ignoring_ids(&card.doc))
+            })
+            .map(|card| card.doc.id)
+            .collect();
+        untouched.iter().try_for_each(|id| self.delete_recipe(id))
     }
 
     fn bootstrap_db(
         mut db: Database,
         media_dir: Option<PathBuf>,
+        with_examples: bool,
     ) -> Result<Self, TauriBoundaryError> {
         let foods = default_food_catalog();
         let substitutions = default_culinary_substitutions();
@@ -300,7 +353,12 @@ impl TauriCoreState {
         let existing = db
             .list_active_recipes()
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        if existing.is_empty() {
+        let cover_images = load_covers(
+            media_dir.as_deref(),
+            existing.iter().map(|stored| stored.doc.id.as_str()),
+        );
+        // Solo para las pruebas: la aplicación empieza vacía y la llena quien la usa.
+        if with_examples && existing.is_empty() {
             for doc in starter_family_recipes() {
                 save_and_index_recipe(
                     &mut db,
@@ -317,12 +375,12 @@ impl TauriCoreState {
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
 
         Ok(Self {
-            inner: Mutex::new(CoreInner {
+            inner: CoreCell::new(CoreInner {
                 db,
                 catalog_index,
                 substitutions,
                 embedder,
-                cover_images: HashMap::new(),
+                cover_images,
                 media_dir,
                 wake_lock_active: false,
                 biometric_approved: true,
@@ -424,6 +482,84 @@ impl TauriCoreState {
             ExtractionEngine::RustHeuristic,
         )?;
         Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    /// Campos de una receta guardada, para corregirla.
+    pub fn written_fields(&self, recipe_id: &str) -> Result<WrittenRecipe, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard
+            .db
+            .get_recipe(recipe_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            .map(|stored| WrittenRecipe::from_doc(&stored.doc))
+            .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {recipe_id}")))
+    }
+
+    /// Guarda una receta escrita a mano; con `recipe_id`, corrige la que ya existe.
+    pub fn save_written_recipe(
+        &self,
+        fields: &WrittenRecipe,
+        recipe_id: Option<&str>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let previous = match recipe_id {
+            Some(id) => Some(
+                db.get_recipe(id)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+                    .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {id}")))?,
+            ),
+            None => None,
+        };
+        let doc = build_written_recipe(fields, previous.as_ref().map(|p| &p.doc), catalog_index)
+            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?;
+        let mut input = prepare_save_input(
+            catalog_index,
+            doc,
+            SourceType::Manual,
+            ExtractionEngine::RustHeuristic,
+        )?;
+        if let Some(old) = previous {
+            input.source_type = old.source_type;
+            input.source_url = old.source_url;
+            input.extraction_engine = old.extraction_engine;
+            input.family_rating = old.family_rating;
+            input.shared_by = old.shared_by;
+            input.variant_of_recipe_id = old.variant_of_recipe_id;
+        }
+        let stored = db
+            .save_recipe(&input)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        index_recipe_embedding(db, embedder, &stored)?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn delete_recipe(&self, recipe_id: &str) -> Result<(), TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard
+            .db
+            .soft_delete_recipe(recipe_id, None)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        guard.cover_images.remove(recipe_id);
+        if let Some(path) = cover_path(guard.media_dir.as_deref(), recipe_id) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
     }
 
     pub fn import_from_html(&self, raw_html: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
@@ -586,11 +722,15 @@ impl TauriCoreState {
         recipe_id: &str,
         data_url: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        if !is_photo_data_url(&data_url) {
+            return Err(TauriBoundaryError::Capture(
+                "la foto no es una imagen admitida o es demasiado grande".to_string(),
+            ));
+        }
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        guard.cover_images.insert(recipe_id.to_string(), data_url);
         let found = guard
             .db
             .list_active_recipes()
@@ -598,6 +738,8 @@ impl TauriCoreState {
             .into_iter()
             .find(|r| r.doc.id == recipe_id)
             .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {recipe_id}")))?;
+        store_cover(guard.media_dir.as_deref(), recipe_id, &data_url);
+        guard.cover_images.insert(recipe_id.to_string(), data_url);
         Ok(map_stored_to_card(found, &guard.cover_images))
     }
 
@@ -1128,6 +1270,57 @@ impl TauriCoreState {
     }
 }
 
+/// Archivo donde se guarda la foto de una receta. `None` si no hay carpeta o el `id` no sirve de nombre.
+fn cover_path(media_dir: Option<&Path>, recipe_id: &str) -> Option<PathBuf> {
+    let safe = !recipe_id.is_empty()
+        && recipe_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    media_dir
+        .filter(|_| safe)
+        .map(|dir| dir.join(format!("{recipe_id}.portada")))
+}
+
+/// La interfaz envía la foto ya reducida (lado mayor de 1600 px): 8 MiB sobran.
+const MAX_PHOTO_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_photo_data_url(data_url: &str) -> bool {
+    let body = ["jpeg", "png", "webp"].iter().find_map(|kind| {
+        data_url
+            .strip_prefix("data:image/")?
+            .strip_prefix(kind)?
+            .strip_prefix(";base64,")
+    });
+    data_url.len() <= MAX_PHOTO_DATA_URL_BYTES
+        && body.is_some_and(|body| {
+            !body.is_empty()
+                && body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
+}
+
+/// Guarda la foto (data URL) en disco. Si falla, la foto sigue visible hasta cerrar la app.
+fn store_cover(media_dir: Option<&Path>, recipe_id: &str, data_url: &str) {
+    if let Some(path) = cover_path(media_dir, recipe_id) {
+        if let Err(err) = fs::write(&path, data_url) {
+            eprintln!("no se pudo guardar la foto en {}: {err}", path.display());
+        }
+    }
+}
+
+fn load_covers<'a>(
+    media_dir: Option<&Path>,
+    recipe_ids: impl Iterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    recipe_ids
+        .filter_map(|id| {
+            let data_url = fs::read_to_string(cover_path(media_dir, id)?).ok()?;
+            Some((id.to_string(), data_url))
+        })
+        .collect()
+}
+
 fn save_and_index_recipe(
     db: &mut Database,
     catalog_index: &FoodCatalogIndex,
@@ -1425,6 +1618,11 @@ fn starter_family_recipes() -> Vec<RecipeDocV1> {
 // COMANDOS IPC TAURI V2 (#[tauri::command] EN SUBMÓDULO PARA EVITAR COLISIÓN EN RAÍZ)
 // ============================================================================
 
+#[cfg(feature = "desktop-wry")]
+pub mod app;
+#[cfg(feature = "desktop-wry")]
+pub mod setup;
+
 pub mod commands {
     use tauri::{Manager, Runtime, State};
 
@@ -1434,7 +1632,7 @@ pub mod commands {
         ImportDecisionDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
         LinkedBrowserDto, NutritionPerServingDto, OfflineQrDto, PrintQuoteDto, RecipeCardDto,
         RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, TauriBoundaryError,
-        TauriCoreState, VariantSuggestionDto,
+        TauriCoreState, VariantSuggestionDto, WrittenRecipe,
     };
 
     #[tauri::command]
@@ -1461,11 +1659,42 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_import_html(
+    pub fn cmd_written_fields(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+    ) -> Result<WrittenRecipe, TauriBoundaryError> {
+        state.written_fields(&recipe_id)
+    }
+
+    #[tauri::command]
+    pub fn cmd_save_written_recipe(
+        state: State<'_, TauriCoreState>,
+        fields: WrittenRecipe,
+        recipe_id: Option<String>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.save_written_recipe(&fields, recipe_id.as_deref())
+    }
+
+    #[tauri::command]
+    pub fn cmd_delete_recipe(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.delete_recipe(&recipe_id)
+    }
+
+    #[tauri::command]
+    pub async fn cmd_import_html(
         state: State<'_, TauriCoreState>,
         raw_html: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.import_from_html(&raw_html)
+        match super::sharing::web_page_url(&raw_html) {
+            Some(url) => {
+                let html = super::sharing::download_web_page(&url).await?;
+                state.import_from_html(&html)
+            }
+            None => state.import_from_html(&raw_html),
+        }
     }
 
     #[tauri::command]
@@ -1597,7 +1826,12 @@ pub mod commands {
         request: ShareRequestDto,
         passphrase: Option<String>,
     ) -> Result<CocinaFileExportDto, TauriBoundaryError> {
-        let download_dir = app.path().download_dir().ok();
+        // En el móvil esa carpeta no la ve nadie: se devuelven los datos y se abre el menú de enviar.
+        let download_dir = if cfg!(mobile) {
+            None
+        } else {
+            app.path().download_dir().ok()
+        };
         state.export_cocina_file(&request, passphrase.as_deref(), download_dir.as_deref())
     }
 
@@ -1675,8 +1909,52 @@ pub mod commands {
 }
 
 #[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn only_reasonable_images_are_accepted_as_recipe_photo() {
+        assert!(is_photo_data_url("data:image/jpeg;base64,/9j/4AAQ=="));
+        assert!(!is_photo_data_url("javascript:alert(1)"));
+        assert!(!is_photo_data_url("data:text/html;base64,PGI+"));
+        assert!(!is_photo_data_url("data:image/svg+xml;base64,PHN2Zz4="));
+        assert!(!is_photo_data_url("data:image/jpeg;base64,\"><script>"));
+        assert!(!is_photo_data_url("data:image/jpeg;base64,"));
+        let huge = format!(
+            "data:image/jpeg;base64,{}",
+            "A".repeat(MAX_PHOTO_DATA_URL_BYTES)
+        );
+        assert!(!is_photo_data_url(&huge));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_app_gives_no_recipes_until_it_is_opened() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        state.set_locked(true);
+        assert!(state.list_recipes().is_err());
+        state.set_locked(false);
+        assert_eq!(state.list_recipes().expect("list").len(), 3);
+    }
+
+    #[test]
+    fn untouched_examples_are_removed_and_corrected_ones_stay() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let first = state.list_recipes().expect("list").remove(0);
+        let mut fields = state.written_fields(&first.doc.id).expect("fields");
+        fields.title = "Las lentejas de casa".to_string();
+        state
+            .save_written_recipe(&fields, Some(&first.doc.id))
+            .expect("save");
+        state.remove_untouched_examples().expect("remove");
+        let left = state.list_recipes().expect("list");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].doc.title, "Las lentejas de casa");
+    }
 
     #[test]
     fn full_tauri_core_commands_pipeline_runs_end_to_end_offline() {

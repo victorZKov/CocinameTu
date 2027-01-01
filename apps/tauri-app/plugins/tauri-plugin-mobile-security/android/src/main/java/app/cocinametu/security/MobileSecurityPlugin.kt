@@ -2,6 +2,7 @@ package app.cocinametu.security
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -10,6 +11,7 @@ import android.view.WindowManager
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -17,6 +19,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -54,23 +57,37 @@ class SetWakeLockArgs {
     var enabled: Boolean = false
 }
 
+@InvokeArg
+class ShareTextArgs {
+    var text: String = ""
+}
+
+@InvokeArg
+class ShareFileArgs {
+    var path: String = ""
+    var mimeType: String = "application/octet-stream"
+}
+
 @TauriPlugin
 class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
     private val keyAlias = "cocinametu_vault_aes256"
     private val prefsName = "cocinametu_secure_vault"
+
     @Volatile
     private var wakeLockActive = false
 
     @Command
     fun status(invoke: Invoke) {
         val manager = BiometricManager.from(activity)
-        val canAuth = manager.canAuthenticate(
-            allowedAuthenticators(Build.VERSION.SDK_INT)
+        val authenticators = allowedAuthenticators(Build.VERSION.SDK_INT)
+        val canAuth = manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+        val hasBiometric = manager.canAuthenticate(
+            authenticators and BiometricManager.Authenticators.DEVICE_CREDENTIAL.inv()
         ) == BiometricManager.BIOMETRIC_SUCCESS
 
         val ret = JSObject()
         ret.put("biometricsAvailable", canAuth)
-        ret.put("biometricKind", if (canAuth) "android_biometric" else "none")
+        ret.put("biometricKind", if (hasBiometric) "android_biometric" else "none")
         ret.put("secureStorageAvailable", true)
         ret.put("wakeLockActive", wakeLockActive)
         invoke.resolve(ret)
@@ -167,6 +184,41 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
             val ret = JSObject()
             ret.put("enabled", args.enabled)
             invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun shareText(invoke: Invoke) {
+        val args = invoke.parseArgs(ShareTextArgs::class.java)
+        val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, args.text)
+        openShareMenu(invoke, send)
+    }
+
+    @Command
+    fun shareFile(invoke: Invoke) {
+        val args = invoke.parseArgs(ShareFileArgs::class.java)
+        try {
+            val uri = FileProvider.getUriForFile(
+                activity, "${activity.packageName}.fileprovider", File(args.path)
+            )
+            val send = Intent(Intent.ACTION_SEND)
+                .setType(args.mimeType)
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            openShareMenu(invoke, send)
+        } catch (e: IllegalArgumentException) {
+            invoke.reject("share_failed: ${e.localizedMessage}")
+        }
+    }
+
+    private fun openShareMenu(invoke: Invoke, send: Intent) {
+        activity.runOnUiThread {
+            try {
+                activity.startActivity(Intent.createChooser(send, null))
+                invoke.resolve()
+            } catch (e: Exception) {
+                invoke.reject("share_failed: ${e.localizedMessage}")
+            }
         }
     }
 

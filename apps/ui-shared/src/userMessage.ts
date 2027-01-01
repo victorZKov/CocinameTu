@@ -19,7 +19,8 @@ export function userMessage(err: unknown, fallback: string): string {
   if (isSharingBoundaryError(err)) {
     return err.detail.message;
   }
-  if (err instanceof Error) {
+  // Los errores del navegador (`TypeError`, `DOMException`…) vienen en inglés y son técnicos.
+  if (err instanceof Error && err.name === 'Error') {
     const text = err.message.trim();
     // Un mensaje que empieza por "{" es un error técnico serializado, no una frase para el usuario.
     if (text.length > 0 && !text.startsWith('{')) {

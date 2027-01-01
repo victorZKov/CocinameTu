@@ -30,6 +30,8 @@ services:
       # PRINT_MAX_PDF_MB: "64"
     volumes:
       - cocinametu_blind_data:/var/lib/cocinametu
+      # Contiene `cocinametu.apk`, que descarga la portada mientras no esté en Google Play.
+      - ./descargas:/srv/www/descargas:ro
     security_opt:
       - no-new-privileges:true
     read_only: true

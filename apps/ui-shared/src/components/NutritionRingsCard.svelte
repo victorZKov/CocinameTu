@@ -7,6 +7,29 @@
 
   let { nutrition }: Props = $props();
 
+  const allergenLabels: Record<string, string> = {
+    gluten: 'gluten',
+    milk: 'leche',
+    egg: 'huevo',
+    fish: 'pescado',
+    crustaceans: 'marisco',
+    molluscs: 'moluscos',
+    soy: 'soja',
+    nuts: 'frutos secos',
+    peanuts: 'cacahuetes',
+    celery: 'apio',
+    mustard: 'mostaza',
+    sesame: 'sésamo',
+    sulphites: 'sulfitos',
+    lupin: 'altramuces',
+  };
+  const badgeLabels: Record<string, string> = {
+    '100 % Sin gluten': 'Sin gluten',
+    '100 % Sin lactosa': 'Sin lactosa',
+    vegan: 'Vegana',
+    vegetarian: 'Vegetariana',
+  };
+
   const RADIUS = 32;
   const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 
@@ -18,9 +41,9 @@
 
 <section class="bento-card nutrition-bento" aria-labelledby="nutrition-rings-heading">
   <div class="nutri-head">
-    <h3 id="nutrition-rings-heading">Análisis Nutricional Determinista</h3>
+    <h3 id="nutrition-rings-heading">Valor nutricional por persona</h3>
     {#if nutrition}
-      <span class="kcal-pill">{Math.round(nutrition.kcal)} kcal / ración</span>
+      <span class="kcal-pill">{Math.round(nutrition.kcal)} calorías</span>
     {/if}
   </div>
 
@@ -32,7 +55,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Proteína: {nutrition.protein_g.toFixed(1)} gramos por ración"
+          aria-label="Proteína: {nutrition.protein_g.toFixed(1)} gramos por persona"
         >
           <circle cx="42" cy="42" r={RADIUS} stroke="#FFF1F4" stroke-width="8" fill="none" />
           <circle
@@ -60,7 +83,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Carbohidratos: {nutrition.carbs_g.toFixed(1)} gramos por ración"
+          aria-label="Carbohidratos: {nutrition.carbs_g.toFixed(1)} gramos por persona"
         >
           <circle cx="42" cy="42" r={RADIUS} stroke="#EBF9F3" stroke-width="8" fill="none" />
           <circle
@@ -79,7 +102,7 @@
             {Math.round(nutrition.carbs_g)}g
           </text>
         </svg>
-        <span class="ring-label">Carbohidratos</span>
+        <span class="ring-label">Hidratos</span>
       </div>
 
       <div class="ring-cell">
@@ -88,7 +111,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Grasas: {nutrition.fat_g.toFixed(1)} gramos por ración"
+          aria-label="Grasas: {nutrition.fat_g.toFixed(1)} gramos por persona"
         >
           <circle cx="42" cy="42" r={RADIUS} stroke="#FFF2EB" stroke-width="8" fill="none" />
           <circle
@@ -113,24 +136,24 @@
 
     <div class="nutri-footer">
       {#each nutrition.dietary_badges as badge}
-        <span class="badge-pill badge-mint">{badge}</span>
+        <span class="badge-pill badge-mint">{badgeLabels[badge] ?? badge}</span>
       {/each}
       {#each nutrition.allergens as allergen}
-        <span class="badge-pill badge-berry">Alérgeno: {allergen}</span>
+        <span class="badge-pill badge-berry">Contiene {allergenLabels[allergen] ?? allergen}</span>
       {/each}
       <span class="coverage-tag">
-        Cobertura catálogo: {Math.round(
+        Calculado con el {Math.round(
           nutrition.confidence_coverage <= 1
             ? nutrition.confidence_coverage * 100
             : nutrition.confidence_coverage,
-        )} %
+        )} % de los ingredientes
       </span>
     </div>
     <p class="nutri-disclaimer">
       Valores orientativos calculados a partir de tablas de composición (USDA FoodData Central). Ante alergias o intolerancias alimentarias, verifica siempre el etiquetado de cada ingrediente.
     </p>
   {:else}
-    <p class="loading-note">Calculando macros en local...</p>
+    <p class="loading-note">Calculando…</p>
   {/if}
 </section>
 

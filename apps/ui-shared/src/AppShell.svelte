@@ -1,565 +1,460 @@
 <script lang="ts">
-  import { decodeBase64ToBytes, triggerBrowserDownload } from './browserFiles.js';
+  import type { Snippet } from 'svelte';
   import BottomNav from './components/BottomNav.svelte';
-  import CaptureRecipeDialog from './components/CaptureRecipeDialog.svelte';
   import ImportBundleModal from './components/ImportBundleModal.svelte';
   import ShareSheetBento from './components/ShareSheetBento.svelte';
-  import { userMessage } from './userMessage.js';
-  import ActiveCookingView from './views/ActiveCookingView.svelte';
-  import BackupPanel from './views/BackupPanel.svelte';
-  import BookStudioView from './views/BookStudioView.svelte';
-  import HomeBentoView from './views/HomeBentoView.svelte';
-  import RecipeDetailView from './views/RecipeDetailView.svelte';
+  import { photoToJpeg } from './photo.js';
+  import { applyLargeText, readLargeText } from './textSize.js';
   import type {
+    AddWay,
     AppTab,
-    BackupStatusView,
-    BookChapterView,
-    BookPreviewState,
+    AppView,
     ImportResult,
-    LinkedBrowserView,
     NutritionPerServingView,
-    PrintQuoteView,
     RecetarioBackend,
     RecipeCardItem,
     ScaledRecipe,
-    SearchDetectedFilters,
+    SetupState,
     SubstitutionGoal,
     VariantSuggestionItem,
   } from './types.js';
+  import { userMessage } from './userMessage.js';
+  import ActiveCookingView from './views/ActiveCookingView.svelte';
+  import AddRecipeView from './views/AddRecipeView.svelte';
+  import BookView from './views/BookView.svelte';
+  import EditRecipeView from './views/EditRecipeView.svelte';
+  import HomeView from './views/HomeView.svelte';
+  import LockView from './views/LockView.svelte';
+  import RecipeDetailView from './views/RecipeDetailView.svelte';
+  import RecipesView from './views/RecipesView.svelte';
+  import SettingsView from './views/SettingsView.svelte';
+  import WelcomeView from './views/WelcomeView.svelte';
 
   interface Props {
     backend: RecetarioBackend;
-    cookbookName?: string;
-    initialShareBanner?: string | null;
+    /** Ajustes propios de la web. */
+    extraSettings?: Snippet;
   }
 
-  let {
-    backend,
-    cookbookName = 'Recetario de Casa',
-    initialShareBanner = null,
-  }: Props = $props();
+  let { backend, extraSettings }: Props = $props();
 
-  let activeTab = $state<AppTab>('home');
-  let recipes = $state<RecipeCardItem[]>([]);
-  let visibleRecipes = $state<RecipeCardItem[]>([]);
-  let searchQuery = $state('');
-  let activeQuickChip = $state<string | null>(null);
-  let detectedFilters = $state<SearchDetectedFilters | null>(null);
-  let searchElapsedMs = $state<number | null>(null);
+  let view = $state.raw<AppView>({ name: 'home' });
+  let recipes = $state.raw<RecipeCardItem[]>([]);
+  let setup = $state.raw<SetupState | null>(null);
+  let ready = $state(false);
+  let toast = $state<string | null>(null);
 
-  let selectedRecipe = $state<RecipeCardItem | null>(null);
-  let cookingModeActive = $state(false);
-  let scaledRecipe = $state<ScaledRecipe | null>(null);
-  let nutritionView = $state<NutritionPerServingView | null>(null);
-  let selectedVariantGoal = $state<SubstitutionGoal | null>(null);
-  let variantSuggestions = $state<VariantSuggestionItem[]>([]);
-  let shareSheetOpen = $state(false);
-  let importOpen = $state(false);
+  let scaled = $state.raw<ScaledRecipe | null>(null);
+  let nutrition = $state.raw<NutritionPerServingView | null>(null);
+  let goal = $state<SubstitutionGoal | null>(null);
+  let suggestions = $state.raw<VariantSuggestionItem[]>([]);
+  let sending = $state(false);
+  let receiving = $state(false);
 
-  let captureOpen = $state(false);
-  let captureMode = $state<'ocr' | 'url' | 'manual'>('ocr');
-  let captureBusy = $state(false);
+  let ways = $derived<AddWay[]>([
+    ...(backend.recognizePhoto ? (['photo'] as const) : []),
+    'write',
+    ...(backend.canImportLinks ? (['web'] as const) : (['paste'] as const)),
+  ]);
+  let current = $derived(
+    'id' in view ? (recipes.find((item) => item.doc.id === (view as { id: string }).id) ?? null) : null,
+  );
+  let cookingDoc = $derived(
+    current ? { ...current.doc, steps: scaled?.steps ?? current.doc.steps } : null,
+  );
+  let tab = $derived<AppTab | null>(
+    view.name === 'home' || view.name === 'recipes'
+      ? view.name
+      : (view.name === 'book' || view.name === 'settings') && !view.panel
+        ? view.name
+        : null,
+  );
 
-  let bookPreview = $state<BookPreviewState>({
-    title: 'Las Recetas de Nuestra Familia',
-    subtitle: 'Edición impresa hecha en casa',
-    dedication: 'Para que cada plato conserve la memoria de nuestra mesa.',
-    binding_type: 'hardcover',
-    trim_size: 'editorial_170x240',
-    paper_ppi: 400,
-    template_style: 'classic_family',
-    estimated_pages: 24,
-    spine_width_mm: 4.0,
-    gutter_mm: 22.0,
-    chapters: [],
-    audited_photos: 0,
-    minimum_observed_dpi: 300,
-    all_photos_pass_dpi: true,
-    dpi_warnings: [],
-  });
-  let printQuote = $state<PrintQuoteView | null>(null);
-  let compilingPdf = $state(false);
-  let quotingPrint = $state(false);
+  // --- Moverse por la app. Cada pantalla es una entrada del historial. ---
 
-  let backupStatus = $state<BackupStatusView | null>(null);
-  let linkedBrowsers = $state<LinkedBrowserView[]>([]);
-  let exportingBackup = $state(false);
-  let mailboxInviteLink = $state<string | null>(null);
-  let toastMessage = $state<string | null>(null);
+  /** `true` mientras se añade o corrige: al terminar, «atrás» no vuelve a un formulario ya guardado. */
+  let formOpen = false;
+
+  function isForm(target: AppView): boolean {
+    return target.name === 'add' || target.name === 'edit';
+  }
+
+  function show(next: AppView): void {
+    const changed = !('id' in next) || !('id' in view) || next.id !== view.id;
+    view = next;
+    if ('id' in next && changed) void loadRecipe(next.id);
+    if (next.name !== 'cook' && next.name !== 'add') window.scrollTo(0, 0);
+  }
+
+  function go(next: AppView): void {
+    if (isForm(next)) formOpen = true;
+    history.pushState({ view: next }, '');
+    show(next);
+  }
+
+  function back(): void {
+    history.back();
+  }
+
+  function finishForm(id: string): void {
+    formOpen = false;
+    const next: AppView = { name: 'recipe', id };
+    history.replaceState({ view: next }, '');
+    view = next;
+    void loadRecipe(id);
+    window.scrollTo(0, 0);
+  }
 
   $effect(() => {
-    if (initialShareBanner) {
-      toastMessage = initialShareBanner;
-    }
-  });
-
-  function showToast(msg: string): void {
-    toastMessage = msg;
-    setTimeout(() => {
-      if (toastMessage === msg) {
-        toastMessage = null;
+    applyLargeText(readLargeText());
+    history.replaceState({ view }, '');
+    const onPop = (event: PopStateEvent): void => {
+      const target = (event.state as { view?: AppView } | null)?.view ?? { name: 'home' };
+      if (target.name === 'welcome' && setup?.done) {
+        // El asistente ya ha terminado: sus pantallas no vuelven a salir.
+        history.replaceState({ view: { name: 'home' } satisfies AppView }, '');
+        show({ name: 'home' });
+        afterWelcome?.();
+        afterWelcome = null;
+        return;
       }
-    }, 4500);
+      if (isForm(target) && !formOpen) {
+        history.back();
+        return;
+      }
+      if (!isForm(target)) formOpen = false;
+      if ('id' in target && !recipes.some((item) => item.doc.id === target.id)) {
+        history.back();
+        return;
+      }
+      show(target);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  });
+
+  // --- Datos ---
+
+  async function refresh(): Promise<void> {
+    recipes = await backend.listRecipes();
+    ready = true;
   }
 
-  async function refreshAll(): Promise<void> {
-    const list = await backend.listRecipes();
-    recipes = list;
-    visibleRecipes = list;
-    backupStatus = await backend.getBackupStatus();
-    if (backend.listLinkedBrowsers) {
-      linkedBrowsers = await backend.listLinkedBrowsers();
+  function cannotOpen(): void {
+    ready = true;
+    notify('No se han podido abrir tus recetas. Cierra la aplicación y vuelve a abrirla.');
+  }
+
+  async function start(): Promise<void> {
+    const state = await backend.setup();
+    if (!state.done) {
+      view = { name: 'welcome', step: 0 };
+      history.replaceState({ view }, '');
     }
-    if (list.length > 0) {
-      bookPreview = await backend.previewBookStudio({
-        title: bookPreview.title,
-        subtitle: bookPreview.subtitle,
-        dedication: bookPreview.dedication,
-        binding_type: bookPreview.binding_type,
-        trim_size: bookPreview.trim_size,
-        paper_ppi: bookPreview.paper_ppi,
-        template_style: bookPreview.template_style,
-      });
-    }
+    setup = state;
+    if (!state.locked) await refresh();
   }
 
   $effect(() => {
-    void refreshAll();
+    start().catch(cannotOpen);
   });
 
-  async function runSearch(nextQuery: string, nextQuickChip: string | null): Promise<void> {
-    searchQuery = nextQuery;
-    activeQuickChip = nextQuickChip;
-    const effective = [nextQuery.trim(), nextQuickChip ?? ''].filter(Boolean).join(' ').trim();
-    if (!effective) {
-      visibleRecipes = recipes;
-      detectedFilters = null;
-      searchElapsedMs = null;
-      return;
-    }
-    const res = await backend.searchHybrid(effective, nextQuickChip);
-    visibleRecipes = res.items;
-    detectedFilters = res.detected_filters;
-    searchElapsedMs = res.elapsed_ms;
+  async function reloadSetup(): Promise<void> {
+    setup = await backend.setup();
   }
 
-  async function openRecipeDetail(item: RecipeCardItem): Promise<void> {
-    selectedRecipe = item;
-    cookingModeActive = false;
-    selectedVariantGoal = null;
-    variantSuggestions = [];
-    const [scaled, nutri] = await Promise.all([
+  async function unlock(): Promise<void> {
+    await backend.unlock?.();
+    if (setup) setup = { ...setup, locked: false };
+    if (!ready) await refresh().catch(cannotOpen);
+  }
+
+  // Al volver tras un rato fuera se pide otra vez la huella. Hacer una foto o contestar un mensaje no
+  // llega a ese tiempo.
+  const AWAY_MS = 3 * 60_000;
+  $effect(() => {
+    let hiddenAt = 0;
+    const onVisibility = (): void => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt > 0 && Date.now() - hiddenAt > AWAY_MS && setup?.lock) {
+        void backend.lockNow?.().then((locked) => {
+          if (locked && setup) setup = { ...setup, locked: true };
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  });
+
+  let afterWelcome: (() => void) | null = null;
+
+  function finishWelcome(next: 'add' | 'receive' | 'home'): void {
+    void attempt('No se ha podido guardar. Prueba otra vez.', async () => {
+      await backend.finishSetup();
+      await reloadSetup();
+      afterWelcome = () => {
+        if (next === 'add') go({ name: 'add' });
+        if (next === 'receive') receiving = true;
+      };
+      // Vuelve al principio del asistente, y `onPop` lo cambia por Inicio.
+      history.go(view.name === 'welcome' ? -view.step : 0);
+    });
+  }
+
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  function notify(message: string): void {
+    toast = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = null), 6000);
+  }
+
+  async function loadRecipe(id: string): Promise<void> {
+    scaled = null;
+    nutrition = null;
+    goal = null;
+    suggestions = [];
+    const item = recipes.find((entry) => entry.doc.id === id);
+    if (!item) return;
+    const [nextScaled, nextNutrition] = await Promise.all([
       backend.scaleRecipe(item.doc, item.doc.servings_base),
       backend.analyzeNutrition(item.doc),
     ]);
-    scaledRecipe = scaled;
-    nutritionView = nutri;
+    if (!('id' in view) || view.id !== id) return;
+    scaled = nextScaled;
+    nutrition = nextNutrition;
   }
 
-  async function handleServingsChange(nextServings: number): Promise<void> {
-    if (!selectedRecipe) return;
-    scaledRecipe = await backend.scaleRecipe(selectedRecipe.doc, nextServings);
-  }
-
-  async function handleSelectVariantGoal(goal: SubstitutionGoal): Promise<void> {
-    if (!selectedRecipe) return;
-    selectedVariantGoal = goal;
-    variantSuggestions = await backend.suggestVariants(selectedRecipe.doc, goal);
-  }
-
-  async function handleSaveVariant(): Promise<void> {
-    if (!selectedRecipe || !selectedVariantGoal) return;
-    const created = await backend.saveVariantAsNewRecipe(
-      selectedRecipe.doc,
-      selectedVariantGoal,
-      variantSuggestions,
-    );
-    await refreshAll();
-    await openRecipeDetail(created);
-    showToast(`Variante guardada: «${created.doc.title}»`);
-  }
-
-  async function handleAttachPhoto(dataUrl: string): Promise<void> {
-    if (!selectedRecipe) return;
-    const updated = await backend.attachPhotoDataUrl(selectedRecipe.doc.id, dataUrl);
-    await refreshAll();
-    selectedRecipe = updated;
-    showToast('Fotografía familiar añadida en local');
-  }
-
-  /** Tras importar: recarga el recetario y, si la receta abierta se actualizó, la muestra al día. */
-  async function handleImported(result: ImportResult): Promise<void> {
-    await refreshAll();
-    const openId = selectedRecipe?.doc.id;
-    const refreshed = openId ? result.saved.find((card) => card.doc.id === openId) : undefined;
-    if (refreshed) {
-      await openRecipeDetail(refreshed);
-    }
-  }
-
-  async function handleCaptureOcrOrManual(rawText: string): Promise<void> {
-    captureBusy = true;
+  async function attempt(fallback: string, action: () => Promise<void>): Promise<void> {
     try {
-      const created = await backend.captureFromOcrText(rawText);
-      captureOpen = false;
-      await refreshAll();
-      await openRecipeDetail(created);
-      showToast(`Receta estructurada en local: «${created.doc.title}»`);
+      await action();
     } catch (err) {
-      showToast(`No se pudo estructurar la receta: ${String(err)}`);
-    } finally {
-      captureBusy = false;
+      notify(userMessage(err, fallback));
     }
   }
 
-  async function handleCaptureUrl(urlOrHtml: string): Promise<void> {
-    captureBusy = true;
-    try {
-      const created = await backend.importFromHtmlOrUrl(urlOrHtml);
-      captureOpen = false;
-      await refreshAll();
-      await openRecipeDetail(created);
-      showToast(`Receta importada: «${created.doc.title}»`);
-    } catch (err) {
-      showToast(`No se pudo importar desde la URL/HTML: ${String(err)}`);
-    } finally {
-      captureBusy = false;
-    }
+  async function savedFromForm(item: RecipeCardItem, message: string): Promise<void> {
+    await refresh();
+    finishForm(item.doc.id);
+    notify(message);
   }
 
-  async function handleUpdateBookSpec(
-    patch: Partial<
-      Pick<
-        BookPreviewState,
-        'title' | 'subtitle' | 'dedication' | 'binding_type' | 'template_style' | 'paper_ppi'
-      >
-    >,
-  ): Promise<void> {
-    const merged = {
-      title: patch.title ?? bookPreview.title,
-      subtitle: patch.subtitle ?? bookPreview.subtitle,
-      dedication: patch.dedication ?? bookPreview.dedication,
-      binding_type: patch.binding_type ?? bookPreview.binding_type,
-      trim_size: bookPreview.trim_size,
-      paper_ppi: patch.paper_ppi ?? bookPreview.paper_ppi,
-      template_style: patch.template_style ?? bookPreview.template_style,
-    };
-    bookPreview = await backend.previewBookStudio(merged, bookPreview.chapters);
+  function pickGoal(next: SubstitutionGoal): void {
+    const item = current;
+    if (!item) return;
+    void attempt('No se ha podido mirar esa opción.', async () => {
+      goal = next;
+      suggestions = await backend.suggestVariants(item.doc, next);
+    });
   }
 
-  async function handleReorderChapters(nextChapters: BookChapterView[]): Promise<void> {
-    bookPreview = await backend.previewBookStudio(
-      {
-        title: bookPreview.title,
-        subtitle: bookPreview.subtitle,
-        dedication: bookPreview.dedication,
-        binding_type: bookPreview.binding_type,
-        trim_size: bookPreview.trim_size,
-        paper_ppi: bookPreview.paper_ppi,
-        template_style: bookPreview.template_style,
-      },
-      nextChapters,
-    );
+  function saveVariant(): void {
+    const item = current;
+    const chosen = goal;
+    if (!item || !chosen) return;
+    void attempt('No se ha podido guardar.', async () => {
+      const created = await backend.saveVariantAsNewRecipe(item.doc, chosen, suggestions);
+      await refresh();
+      go({ name: 'recipe', id: created.doc.id });
+      notify('Guardada como receta nueva');
+    });
   }
 
-  async function handleCompileAndDownloadPdfs(): Promise<void> {
-    compilingPdf = true;
-    try {
-      const compiled = await backend.compileBookPdfs(
-        {
-          title: bookPreview.title,
-          subtitle: bookPreview.subtitle,
-          dedication: bookPreview.dedication,
-          binding_type: bookPreview.binding_type,
-          trim_size: bookPreview.trim_size,
-          paper_ppi: bookPreview.paper_ppi,
-          template_style: bookPreview.template_style,
-        },
-        bookPreview.chapters,
-      );
-      triggerBrowserDownload(
-        'interior.pdf',
-        decodeBase64ToBytes(compiled.interior_pdf_b64),
-        'application/pdf',
-      );
-      triggerBrowserDownload(
-        'cover.pdf',
-        decodeBase64ToBytes(compiled.cover_pdf_b64),
-        'application/pdf',
-      );
-      showToast(
-        `PDFs listos: interior (${compiled.interior_page_count} págs) + cubierta (lomo ${compiled.spine_width_mm.toFixed(2)} mm)`,
-      );
-    } catch (err) {
-      showToast(`Aviso al generar PDFs: ${String(err)}`);
-    } finally {
-      compilingPdf = false;
-    }
+  function putPhoto(file: File): void {
+    const item = current;
+    if (!item) return;
+    void attempt('No se ha podido poner la foto.', async () => {
+      await backend.attachPhotoDataUrl(item.doc.id, await photoToJpeg(file, 1600));
+      await refresh();
+      notify('Foto guardada');
+    });
   }
 
-  async function handleRequestPrintQuote(): Promise<void> {
-    quotingPrint = true;
-    try {
-      printQuote = await backend.quotePrintOrder(
-        bookPreview.estimated_pages,
-        bookPreview.binding_type,
-        1,
-      );
-    } finally {
-      quotingPrint = false;
-    }
+  function remove(): void {
+    const item = current;
+    if (!item) return;
+    void attempt('No se ha podido borrar.', async () => {
+      await backend.deleteRecipe(item.doc.id);
+      await refresh();
+      back();
+      notify('Receta borrada');
+    });
   }
 
-  async function handleExportBackup(passphrase: string | null): Promise<void> {
-    exportingBackup = true;
-    try {
-      const snap = await backend.exportEncryptedBackup(passphrase);
-      triggerBrowserDownload(
-        snap.filename,
-        decodeBase64ToBytes(snap.bytes_b64),
-        'application/octet-stream',
-      );
-      backupStatus = await backend.getBackupStatus();
-      showToast(`Copia exportada: ${snap.filename} (${snap.unique_blobs} archivos multimedia únicos)`);
-    } catch (err) {
-      showToast(`No se pudo exportar la copia: ${String(err)}`);
-    } finally {
-      exportingBackup = false;
-    }
-  }
-
-  async function handleCreateMailbox(boxId: string): Promise<void> {
-    try {
-      mailboxInviteLink = await backend.createCollaborativeMailbox(boxId);
-      showToast('Buzón creado. Copia la invitación y envíala a tu familia.');
-    } catch (err) {
-      showToast(userMessage(err, 'No se pudo crear el buzón del libro familiar.'));
-    }
-  }
-
-  async function handleSubmitToMailbox(inviteUrl: string, recipeId: string): Promise<void> {
-    const found = recipes.find((r) => r.doc.id === recipeId);
-    if (!found) return;
-    try {
-      await backend.submitToCollaborativeMailbox(inviteUrl, found.doc);
-      showToast(`«${found.doc.title}» enviada al libro familiar`);
-    } catch (err) {
-      showToast(userMessage(err, 'No se pudo enviar la receta al libro familiar.'));
-    }
-  }
-
-  async function handlePairWebQr(
-    relayUrl: string,
-    qrUri: string,
-    deviceLabel: string,
-  ): Promise<void> {
-    if (!backend.pairWebQrSession) return;
-    try {
-      const linked = await backend.pairWebQrSession(relayUrl, qrUri, deviceLabel);
-      if (backend.listLinkedBrowsers) {
-        linkedBrowsers = await backend.listLinkedBrowsers();
+  function received(result: ImportResult): void {
+    void refresh().then(() => {
+      if ('id' in view && result.saved.some((item) => 'id' in view && item.doc.id === view.id)) {
+        void loadRecipe(view.id);
       }
-      showToast(`Navegador vinculado con X-Wing + ML-DSA-65: «${linked.device_label}»`);
-    } catch (err) {
-      showToast(`Error vinculando QR Web: ${String(err)}`);
-    }
-  }
-
-  async function handleRevokeLinkedBrowser(channelId: string): Promise<void> {
-    if (!backend.revokeLinkedBrowser) return;
-    try {
-      await backend.revokeLinkedBrowser(channelId);
-      if (backend.listLinkedBrowsers) {
-        linkedBrowsers = await backend.listLinkedBrowsers();
-      }
-      showToast(`Acceso web revocado inmediatamente (${channelId})`);
-    } catch (err) {
-      showToast(`No se pudo revocar el navegador: ${String(err)}`);
-    }
+    });
   }
 </script>
 
-{#if cookingModeActive && selectedRecipe}
-  <div class="cooking-fullscreen">
-    <main class="app-main">
-      <ActiveCookingView
-        recipe={selectedRecipe.doc}
-        onSetWakeLock={(enabled) => backend.setCookingWakeLock(enabled)}
-        onExit={() => {
-          cookingModeActive = false;
-        }}
-      />
-    </main>
-  </div>
-{:else}
-  <div class="app-shell">
-    <BottomNav
-      {activeTab}
-      {cookbookName}
-      onSelectTab={(tab) => {
-        activeTab = tab;
-        selectedRecipe = null;
-      }}
-      onOpenCapture={() => {
-        captureMode = 'ocr';
-        captureOpen = true;
-      }}
-    />
-
-    <main class="app-main" id="main-content">
-      {#if toastMessage}
-        <div class="toast-banner bento-mint" role="status" aria-live="polite">
-          <span>{toastMessage}</span>
-        </div>
-      {/if}
-
-      {#if selectedRecipe}
-        <RecipeDetailView
-          recipeItem={selectedRecipe}
-          scaled={scaledRecipe}
-          nutrition={nutritionView}
-          selectedGoal={selectedVariantGoal}
-          suggestions={variantSuggestions}
-          onBack={() => {
-            selectedRecipe = null;
-          }}
-          onServingsChange={handleServingsChange}
-          onSelectVariantGoal={handleSelectVariantGoal}
-          onSaveVariant={handleSaveVariant}
-          onAttachPhoto={handleAttachPhoto}
-          onShareRecipe={() => {
-            shareSheetOpen = true;
-          }}
-          onStartCooking={() => {
-            cookingModeActive = true;
-          }}
-        />
-      {:else if activeTab === 'home'}
-        <HomeBentoView
-          {cookbookName}
-          recipes={visibleRecipes}
-          {searchQuery}
-          {activeQuickChip}
-          {detectedFilters}
-          {searchElapsedMs}
-          showHero={true}
-          onSearchChange={(q) => void runSearch(q, activeQuickChip)}
-          onSelectQuickChip={(chip) => void runSearch(searchQuery, chip)}
-          onOpenRecipe={(item) => void openRecipeDetail(item)}
-          onCaptureMode={(m) => {
-            captureMode = m;
-            captureOpen = true;
-          }}
-          onImportRecipes={() => {
-            importOpen = true;
-          }}
-        />
-      {:else if activeTab === 'recipes'}
-        <HomeBentoView
-          {cookbookName}
-          recipes={visibleRecipes}
-          {searchQuery}
-          {activeQuickChip}
-          {detectedFilters}
-          {searchElapsedMs}
-          showHero={false}
-          onSearchChange={(q) => void runSearch(q, activeQuickChip)}
-          onSelectQuickChip={(chip) => void runSearch(searchQuery, chip)}
-          onOpenRecipe={(item) => void openRecipeDetail(item)}
-          onCaptureMode={(m) => {
-            captureMode = m;
-            captureOpen = true;
-          }}
-          onImportRecipes={() => {
-            importOpen = true;
-          }}
-        />
-      {:else if activeTab === 'books'}
-        <BookStudioView
-          preview={bookPreview}
-          quote={printQuote}
-          {backupStatus}
-          {compilingPdf}
-          {quotingPrint}
-          {exportingBackup}
-          onUpdateSpec={(patch) => void handleUpdateBookSpec(patch)}
-          onReorderChapters={(chs) => void handleReorderChapters(chs)}
-          onCompileAndDownloadPdfs={() => void handleCompileAndDownloadPdfs()}
-          onRequestPrintQuote={() => void handleRequestPrintQuote()}
-          onExportBackup={(pw) => void handleExportBackup(pw)}
-          onOpenBackupTab={() => {
-            activeTab = 'settings';
-          }}
-        />
-      {:else}
-        <BackupPanel
-          status={backupStatus}
-          {recipes}
-          {linkedBrowsers}
-          {exportingBackup}
-          {mailboxInviteLink}
-          onExportBackup={(pw) => void handleExportBackup(pw)}
-          onCreateMailbox={(boxId) => void handleCreateMailbox(boxId)}
-          onSubmitToMailbox={(inv, recId) => void handleSubmitToMailbox(inv, recId)}
-          onOpenImport={() => {
-            importOpen = true;
-          }}
-          onPairWebQr={backend.pairWebQrSession
-            ? (relay, qr, label) => void handlePairWebQr(relay, qr, label)
-            : undefined}
-          onRevokeLinkedBrowser={backend.revokeLinkedBrowser
-            ? (chId) => void handleRevokeLinkedBrowser(chId)
-            : undefined}
-        />
-      {/if}
-    </main>
-
-    <CaptureRecipeDialog
-      open={captureOpen}
-      initialMode={captureMode}
-      busy={captureBusy}
-      onClose={() => {
-        captureOpen = false;
-      }}
-      onSubmitOcrOrManual={(raw) => void handleCaptureOcrOrManual(raw)}
-      onSubmitUrlOrHtml={(url) => void handleCaptureUrl(url)}
-    />
-
-    <ShareSheetBento
-      {backend}
-      open={shareSheetOpen}
-      recipe={selectedRecipe}
-      allRecipes={recipes}
-      onClose={() => {
-        shareSheetOpen = false;
-      }}
-      onNotify={showToast}
-    />
-
-    <ImportBundleModal
-      {backend}
-      open={importOpen}
-      onClose={() => {
-        importOpen = false;
-      }}
-      onImported={(result) => void handleImported(result)}
-    />
-  </div>
+{#if setup?.locked}
+  <LockView way={setup.way} onUnlock={unlock} />
 {/if}
 
+<div inert={setup?.locked}>
+  {#if view.name === 'cook' && cookingDoc}
+    <main class="app-main alone">
+      <ActiveCookingView
+        recipe={cookingDoc}
+        ingredients={scaled?.ingredients.map((entry) => entry.item.display_text)}
+        onSetWakeLock={(enabled) => backend.setCookingWakeLock(enabled)}
+        onExit={back}
+      />
+    </main>
+  {:else}
+    <div class={['app-shell', { 'no-nav': tab === null }]}>
+      {#if tab !== null}
+        <BottomNav
+          active={tab}
+          showBook={backend.canMakeBook}
+          onSelect={(next) => {
+            if (next !== tab) go({ name: next });
+          }}
+        />
+      {/if}
+
+      <main class={['app-main', { alone: tab === null }]}>
+        {#if view.name === 'welcome' && setup}
+          <WelcomeView
+            {backend}
+            {setup}
+            step={view.step}
+            onStep={(step) => go({ name: 'welcome', step })}
+            onBack={back}
+            onLockChanged={() => void reloadSetup()}
+            onDone={finishWelcome}
+          />
+        {:else if !ready || !setup}
+          <p class="lead" role="status">Abriendo tus recetas…</p>
+        {:else if view.name === 'home'}
+          <HomeView
+            {recipes}
+            {ways}
+            onAdd={(way) => go({ name: 'add', way, step: 0 })}
+            onReceive={() => (receiving = true)}
+            onOpen={(id) => go({ name: 'recipe', id })}
+            onSeeAll={() => go({ name: 'recipes' })}
+          />
+        {:else if view.name === 'recipes'}
+          <RecipesView
+            {backend}
+            {recipes}
+            onAdd={() => go({ name: 'add' })}
+            onOpen={(id) => go({ name: 'recipe', id })}
+          />
+        {:else if view.name === 'add'}
+          <AddRecipeView
+            {backend}
+            {ways}
+            way={view.way}
+            step={view.step ?? 0}
+            onGo={(way, step) => go({ name: 'add', way, step })}
+            onReceive={() => (receiving = true)}
+            onBack={back}
+            onSaved={(item) => void savedFromForm(item, 'Receta guardada')}
+          />
+        {:else if view.name === 'edit'}
+          <EditRecipeView
+            {backend}
+            recipeId={view.id}
+            onBack={back}
+            onSaved={(item) => void savedFromForm(item, 'Cambios guardados')}
+          />
+        {:else if view.name === 'book'}
+          <BookView
+            {backend}
+            {recipes}
+            panel={view.panel}
+            onGo={(panel) => go({ name: 'book', panel })}
+            onBack={back}
+            onAdd={() => go({ name: 'add' })}
+          />
+        {:else if view.name === 'settings'}
+          <SettingsView
+            {backend}
+            {recipes}
+            panel={view.panel}
+            {setup}
+            onLockChanged={() => void reloadSetup()}
+            onGo={(panel) => go({ name: 'settings', panel })}
+            onBack={back}
+            onNotify={notify}
+            extra={extraSettings}
+          />
+        {:else if view.name === 'recipe' && current}
+          <RecipeDetailView
+            item={current}
+            {scaled}
+            {nutrition}
+            selectedGoal={goal}
+            {suggestions}
+            onBack={back}
+            onServingsChange={(servings) => {
+              const doc = current?.doc;
+              if (doc) void backend.scaleRecipe(doc, servings).then((next) => (scaled = next));
+            }}
+            onSelectGoal={pickGoal}
+            onSaveVariant={saveVariant}
+            onPhoto={putPhoto}
+            onSend={() => (sending = true)}
+            onEdit={() => current && go({ name: 'edit', id: current.doc.id })}
+            onDelete={remove}
+            onCook={() => current && go({ name: 'cook', id: current.doc.id })}
+          />
+        {/if}
+      </main>
+    </div>
+  {/if}
+</div>
+
+<div class="toast-area" role="status" aria-live="polite">
+  {#if toast}<p>{toast}</p>{/if}
+</div>
+
+<ShareSheetBento
+  {backend}
+  open={sending}
+  recipe={current}
+  allRecipes={recipes}
+  onClose={() => (sending = false)}
+  onNotify={notify}
+/>
+
+<ImportBundleModal
+  {backend}
+  open={receiving}
+  onClose={() => (receiving = false)}
+  onImported={received}
+/>
+
 <style>
-  .toast-banner {
-    border-radius: var(--radius-pill);
-    padding: 0.65rem 1.15rem;
-    font-size: 0.88rem;
-    font-weight: 700;
-    color: var(--color-mint-ink);
-    margin-block-end: 1rem;
-    box-shadow: var(--shadow-bento);
+  .no-nav {
+    grid-template-columns: 1fr;
   }
 
-  .cooking-fullscreen {
-    min-block-size: 100dvh;
-    background: var(--bg-canvas);
+  .alone {
+    padding-block-end: 1rem;
+  }
+
+  .toast-area {
+    position: fixed;
+    z-index: 30;
+    inset-inline: 1rem;
+    inset-block-start: calc(0.75rem + env(safe-area-inset-top, 0px));
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+  }
+
+  .toast-area p {
+    padding: 0.9rem 1.3rem;
+    border-radius: var(--radius-md);
+    background: var(--text-primary);
+    color: #fff;
+    font-weight: 700;
+    box-shadow: 0 8px 24px rgba(30, 25, 22, 0.3);
   }
 </style>

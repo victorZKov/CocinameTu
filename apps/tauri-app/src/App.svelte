@@ -5,4 +5,4 @@
   const backend = new TauriIpcBackend();
 </script>
 
-<AppShell {backend} cookbookName="Recetario Familiar" />
+<AppShell {backend} />

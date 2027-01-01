@@ -119,7 +119,7 @@ pub fn audit_photo_for_box(
             minimum_required_dpi: MIN_PRINT_DPI,
             applied_layout: applied,
             message_es: format!(
-                "La foto de «{recipe_title}» rinde {dpi:.0} DPI (< 220 DPI) a {box_width_mm:.0}×{box_height_mm:.0} mm; adaptada automáticamente a plantilla compacta segura sin pixelado."
+                "La foto de «{recipe_title}» es pequeña y saldría borrosa. La hemos puesto a menor tamaño para que se vea bien."
             ),
         };
         (applied, dpi, Some(warning))

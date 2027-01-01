@@ -6,6 +6,7 @@ const IDB_STORE = 'vault_blobs';
 const IDB_BLOB_KEY = 'encrypted_vault_bytes';
 const TOKEN_STORAGE_KEY = 'cocinametu_device_wrap_token_v1';
 const MODE_STORAGE_KEY = 'cocinametu_persistence_mode_v1';
+const SETUP_STORAGE_KEY = 'cocinametu_inicio_v1';
 
 function randomTokenHex(): string {
   const buf = new Uint8Array(32);
@@ -13,11 +14,12 @@ function randomTokenHex(): string {
   return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Las recetas se guardan en este navegador salvo que la persona haya elegido borrarlas al cerrar. */
 export function readSavedPersistenceMode(): WebPersistenceMode {
   try {
-    return localStorage.getItem(MODE_STORAGE_KEY) === 'remember_encrypted'
-      ? 'remember_encrypted'
-      : 'ephemeral_ram';
+    return localStorage.getItem(MODE_STORAGE_KEY) === 'ephemeral_ram'
+      ? 'ephemeral_ram'
+      : 'remember_encrypted';
   } catch {
     return 'ephemeral_ram';
   }
@@ -25,13 +27,25 @@ export function readSavedPersistenceMode(): WebPersistenceMode {
 
 export function savePersistenceMode(mode: WebPersistenceMode): void {
   try {
-    if (mode === 'remember_encrypted') {
-      localStorage.setItem(MODE_STORAGE_KEY, mode);
-    } else {
-      localStorage.removeItem(MODE_STORAGE_KEY);
-    }
+    localStorage.setItem(MODE_STORAGE_KEY, mode);
   } catch {
-    // Ignorar en entornos sin acceso a Web Storage
+    // Sin almacenamiento no se puede recordar la elección.
+  }
+}
+
+export function readSetupDone(): boolean {
+  try {
+    return localStorage.getItem(SETUP_STORAGE_KEY) === 'si';
+  } catch {
+    return false;
+  }
+}
+
+export function saveSetupDone(): void {
+  try {
+    localStorage.setItem(SETUP_STORAGE_KEY, 'si');
+  } catch {
+    // Sin almacenamiento, el asistente volverá a salir la próxima vez.
   }
 }
 
@@ -135,12 +149,11 @@ export async function readEncryptedVaultBytes(): Promise<Uint8Array | null> {
   }
 }
 
-export async function wipeEncryptedDeviceStorage(): Promise<void> {
+/** Borra las recetas guardadas en este navegador. Conserva el tamaño de letra y las demás preferencias. */
+export async function wipeSavedRecipes(): Promise<void> {
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(MODE_STORAGE_KEY);
     localStorage.removeItem('cocinametu_pwa_recipes_v1');
-    sessionStorage.clear();
   } catch {
     // Ignorar
   }
@@ -165,6 +178,24 @@ export async function wipeEncryptedDeviceStorage(): Promise<void> {
     } catch {
       // Ignorar
     }
+  }
+}
+
+/** Borra todo lo que la aplicación ha guardado en este navegador, también sin conexión. */
+export async function wipeDeviceStorage(): Promise<void> {
+  await wipeSavedRecipes();
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith('cocinametu')) localStorage.removeItem(key);
+    }
+    sessionStorage.clear();
+  } catch {
+    // El navegador puede tener bloqueado el almacenamiento.
+  }
+  try {
+    for (const name of await caches.keys()) await caches.delete(name);
+  } catch {
+    // Sin conexión segura no hay `caches`.
   }
 
   try {

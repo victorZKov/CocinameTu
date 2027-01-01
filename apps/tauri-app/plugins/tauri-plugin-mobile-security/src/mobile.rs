@@ -51,6 +51,18 @@ struct SetWakeLockArgs {
     enabled: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct ShareTextArgs<'a> {
+    text: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareFileArgs<'a> {
+    path: &'a str,
+    mime_type: &'a str,
+}
+
 pub struct MobileSecurity<R: Runtime>(PluginHandle<R>);
 
 pub fn init<R: Runtime, C: serde::de::DeserializeOwned>(
@@ -138,6 +150,18 @@ impl<R: Runtime> MobileSecurity<R> {
     pub fn set_wake_lock(&self, enabled: bool) -> Result<WakeLockState, MobileSecurityError> {
         self.0
             .run_mobile_plugin("setWakeLock", SetWakeLockArgs { enabled })
+            .map_err(|e| map_security_bridge_err(&e.to_string()))
+    }
+
+    pub fn share_text(&self, text: &str) -> Result<(), MobileSecurityError> {
+        self.0
+            .run_mobile_plugin::<()>("shareText", ShareTextArgs { text })
+            .map_err(|e| map_security_bridge_err(&e.to_string()))
+    }
+
+    pub fn share_file(&self, path: &str, mime_type: &str) -> Result<(), MobileSecurityError> {
+        self.0
+            .run_mobile_plugin::<()>("shareFile", ShareFileArgs { path, mime_type })
             .map_err(|e| map_security_bridge_err(&e.to_string()))
     }
 

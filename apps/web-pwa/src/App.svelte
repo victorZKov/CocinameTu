@@ -1,118 +1,92 @@
 <script lang="ts">
-  import PrivateDesktopWorkspaceView from './routes/PrivateDesktopWorkspaceView.svelte';
+  import { AppShell } from '@recetario/ui-shared';
+  import WebSettings from './components/WebSettings.svelte';
+  import LegalView from './routes/LegalView.svelte';
   import PublicLandingView from './routes/PublicLandingView.svelte';
   import PublicMailboxSubmitView from './routes/PublicMailboxSubmitView.svelte';
   import PublicShareViewerView from './routes/PublicShareViewerView.svelte';
+  import TechnicalView from './routes/TechnicalView.svelte';
   import { WasmPwaBackend } from './wasmBackend.js';
 
-  type ActiveRoute =
-    | { kind: 'landing' }
-    | { kind: 'app' }
-    | { kind: 'share'; shareId: string; fragmentHash: string }
-    | { kind: 'mailbox'; boxId: string; pkHashFragment: string };
+  type Route =
+    | { kind: 'landing' | 'app' | 'technical' | 'mailbox' | 'privacy' | 'legal' }
+    | { kind: 'share'; shareId: string; fragmentHash: string };
 
   const backend = new WasmPwaBackend();
 
-  function parseWindowLocation(): ActiveRoute {
-    if (typeof window === 'undefined') return { kind: 'landing' };
-    const pathname = window.location.pathname || '/';
-    const hash = window.location.hash || '';
+  const titles: Record<Route['kind'], string> = {
+    landing: 'CocinameTu · Las recetas de tu familia, siempre a mano',
+    app: 'Mis recetas · CocinameTu',
+    technical: 'Información técnica · CocinameTu',
+    mailbox: 'CocinameTu',
+    privacy: 'Privacidad · CocinameTu',
+    legal: 'Aviso legal · CocinameTu',
+    share: 'Te han enviado una receta · CocinameTu',
+  };
 
-    if (pathname === '/app' || pathname.startsWith('/app/')) {
-      return { kind: 'app' };
+  function readRoute(): Route {
+    const { pathname, hash } = window.location;
+    if (pathname === '/app' || pathname.startsWith('/app/')) return { kind: 'app' };
+    const page = pathname.replace(/\/$/, '');
+    if (page === '/tecnico') return { kind: 'technical' };
+    if (page === '/privacidad') return { kind: 'privacy' };
+    if (page === '/aviso-legal') return { kind: 'legal' };
+    const share = /^\/s\/([^/]+)\/?$/.exec(pathname);
+    if (share?.[1]) {
+      return { kind: 'share', shareId: decodeURIComponent(share[1]), fragmentHash: hash };
     }
-
-    const shareMatch = /^\/s\/([^/]+)\/?$/.exec(pathname);
-    if (shareMatch && shareMatch[1]) {
-      return {
-        kind: 'share',
-        shareId: decodeURIComponent(shareMatch[1]),
-        fragmentHash: hash,
-      };
-    }
-
-    const mailboxMatch = /^\/m\/([^/]+)\/?$/.exec(pathname);
-    if (mailboxMatch && mailboxMatch[1]) {
-      return {
-        kind: 'mailbox',
-        boxId: decodeURIComponent(mailboxMatch[1]),
-        pkHashFragment: hash,
-      };
-    }
-
+    if (/^\/m\/[^/]+\/?$/.test(pathname)) return { kind: 'mailbox' };
     return { kind: 'landing' };
   }
 
-  let route = $state<ActiveRoute>(parseWindowLocation());
+  let route = $state.raw<Route>(readRoute());
+  /** Al traer las recetas del móvil se vuelve a montar la aplicación para que las lea. */
+  let loads = $state(0);
 
-  function syncDocumentTitle(current: ActiveRoute): void {
-    if (typeof document === 'undefined') return;
-    if (current.kind === 'landing') {
-      document.title = 'cocinametu.es — Recetario Familiar Local-First & Post-Cuántico';
-    } else if (current.kind === 'app') {
-      document.title = 'Área Familiar · cocinametu.es/app';
-    } else if (current.kind === 'share') {
-      document.title = 'Receta compartida · cocinametu.es';
-    } else if (current.kind === 'mailbox') {
-      document.title = `Buzón Familiar (${current.boxId}) · cocinametu.es`;
-    }
-  }
-
-  function navigateToUrl(targetPathAndHash: string): void {
-    if (typeof window !== 'undefined') {
-      const parsed = new URL(targetPathAndHash, window.location.origin);
-      window.history.pushState({}, '', `${parsed.pathname}${parsed.search}${parsed.hash}`);
-    }
-    route = parseWindowLocation();
-    syncDocumentTitle(route);
+  function go(path: string): void {
+    history.pushState({}, '', path);
+    route = readRoute();
+    window.scrollTo(0, 0);
   }
 
   $effect(() => {
-    syncDocumentTitle(route);
-    if (typeof window === 'undefined') return;
-    const onLocationChange = (): void => {
-      route = parseWindowLocation();
-      syncDocumentTitle(route);
-    };
-    window.addEventListener('popstate', onLocationChange);
-    window.addEventListener('hashchange', onLocationChange);
-    return () => {
-      window.removeEventListener('popstate', onLocationChange);
-      window.removeEventListener('hashchange', onLocationChange);
-    };
+    document.title = titles[route.kind];
   });
 
-  async function openDemoCollaborativeMailbox(): Promise<void> {
-    const inviteUrl = await backend.createCollaborativeMailbox('libro-abuela');
-    navigateToUrl(inviteUrl);
-  }
+  $effect(() => {
+    const sync = (): void => {
+      route = readRoute();
+    };
+    window.addEventListener('popstate', sync);
+    window.addEventListener('hashchange', sync);
+    return () => {
+      window.removeEventListener('popstate', sync);
+      window.removeEventListener('hashchange', sync);
+    };
+  });
 </script>
 
 {#if route.kind === 'app'}
-  <PrivateDesktopWorkspaceView
-    {backend}
-    onNavigateLanding={() => navigateToUrl('/')}
-    onOpenMailboxRoute={(inviteUrl) => navigateToUrl(inviteUrl)}
-  />
+  {#key loads}
+    <AppShell {backend}>
+      {#snippet extraSettings()}
+        <WebSettings {backend} onReload={() => (loads += 1)} onGoHome={() => go('/')} />
+      {/snippet}
+    </AppShell>
+  {/key}
 {:else if route.kind === 'share'}
   <PublicShareViewerView
     {backend}
     shareId={route.shareId}
     fragmentHash={route.fragmentHash}
-    onGoHome={() => navigateToUrl('/')}
-    onSavedToPrivateApp={() => navigateToUrl('/app')}
+    onGo={go}
   />
 {:else if route.kind === 'mailbox'}
-  <PublicMailboxSubmitView
-    {backend}
-    boxId={route.boxId}
-    pkHashFragment={route.pkHashFragment}
-    onGoHome={() => navigateToUrl('/')}
-  />
+  <PublicMailboxSubmitView onGo={go} />
+{:else if route.kind === 'technical'}
+  <TechnicalView onGo={go} />
+{:else if route.kind === 'privacy' || route.kind === 'legal'}
+  <LegalView page={route.kind} onGo={go} />
 {:else}
-  <PublicLandingView
-    {backend}
-    onEnterPrivateApp={() => navigateToUrl('/app')}
-    onOpenSampleMailbox={() => void openDemoCollaborativeMailbox()}
-  />
+  <PublicLandingView {backend} onGo={go} />
 {/if}

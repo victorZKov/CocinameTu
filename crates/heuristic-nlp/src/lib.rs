@@ -3,6 +3,10 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+mod written;
+
+pub use written::{build_written_recipe, WrittenRecipe};
+
 use std::sync::OnceLock;
 
 use recetario_domain::{
@@ -70,7 +74,7 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                     r"(?i)\b(?:para\s+)?(dos|tres|cuatro|cinco|seis|siete|ocho|diez|doce)\s+(?:personas|comensales|raciones)\b",
                 )?,
                 step_numbered: Regex::new(
-                    r"(?i)^\s*(?:paso\s*)?(\d{1,2})\s*[.)\-:]\s+(.+)$",
+                    r"(?i)^\s*(?:paso\s*)?(\d{1,2})\s*(?:[.)\-:]\s+(.+)|[.)](\p{L}.*))$",
                 )?,
                 inline_steps_split: Regex::new(
                     r"(?:^|\s+)\d{1,2}[.)]\s+",
@@ -462,10 +466,56 @@ fn clean_ocr_artifacts(raw: &str) -> String {
                     prev_space = false;
                 }
             }
-            collapsed
+            restore_misread_one(collapsed)
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Un "1" escrito a mano se lee a menudo como `(`, `I`, `l` o `|`: "( litro de leche", "Irama de canela".
+/// Sin corregirlo, ese ingrediente se queda sin cantidad y no cambia con el número de personas.
+fn restore_misread_one(line: String) -> String {
+    const COUNTED: [&str; 27] = [
+        "litro",
+        "kilo",
+        "kg",
+        "rama",
+        "ramita",
+        "vaso",
+        "taza",
+        "cucharada",
+        "cucharadita",
+        "pizca",
+        "diente",
+        "hoja",
+        "cebolla",
+        "zanahoria",
+        "huevo",
+        "limon",
+        "pimiento",
+        "tomate",
+        "puerro",
+        "cabeza",
+        "manojo",
+        "lata",
+        "sobre",
+        "barra",
+        "trozo",
+        "puñado",
+        "chorizo",
+    ];
+    let Some(rest) = line.strip_prefix(['(', 'I', 'l', '|', '!']) else {
+        return line;
+    };
+    let word = normalize_search_text(rest.split_whitespace().next().unwrap_or_default());
+    if COUNTED
+        .iter()
+        .any(|name| normalize_search_text(name) == word)
+    {
+        format!("1 {}", rest.trim_start())
+    } else {
+        line
+    }
 }
 
 fn is_ocr_noise_line(line: &str) -> bool {
@@ -511,6 +561,26 @@ fn extract_author_note_line(line: &str) -> Option<String> {
     }
 }
 
+/// Al leer una foto se pierde o cambia alguna letra ("Preparació:"). Una línea de una sola palabra larga
+/// que se diferencia en una o dos letras de una cabecera es esa cabecera.
+fn is_misread_header(norm_line: &str, header: &str) -> bool {
+    let word = norm_line.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if header.len() < 11 || header.contains(' ') || word.contains(char::is_whitespace) {
+        return false;
+    }
+    let target: Vec<char> = header.chars().collect();
+    let mut row: Vec<usize> = (0..=target.len()).collect();
+    for (i, a) in word.chars().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, b) in target.iter().enumerate() {
+            let change = row[j] + usize::from(a != *b);
+            next.push(change.min(row[j + 1] + 1).min(next[j] + 1));
+        }
+        row = next;
+    }
+    row.last().is_some_and(|distance| *distance <= 2)
+}
+
 fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
     let stripped = strip_leading_bullet(line);
     let norm = normalize_search_text(stripped);
@@ -546,6 +616,14 @@ fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
                 return Some((ParseSection::Ingredients, right.trim().to_string()));
             }
         }
+    }
+
+    let misread = |h: &str| is_misread_header(&norm, h);
+    if step_headers.into_iter().any(misread) {
+        return Some((ParseSection::Steps, String::new()));
+    }
+    if ing_headers.into_iter().any(misread) {
+        return Some((ParseSection::Ingredients, String::new()));
     }
 
     for h in step_headers {
@@ -1336,7 +1414,7 @@ fn split_step_chunks(line: &str, pat: &CompiledPatterns) -> Vec<String> {
     }
 
     if let Some(cap) = pat.step_numbered.captures(stripped) {
-        if let Some(body) = cap.get(2) {
+        if let Some(body) = cap.get(2).or_else(|| cap.get(3)) {
             return vec![body.as_str().trim().to_string()];
         }
     }
@@ -2071,6 +2149,25 @@ mod tests {
     use seed_builder::default_food_catalog;
 
     #[test]
+    fn short_titles_with_servings_are_not_lost() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        for (first_line, title) in [
+            (
+                "Lentejas Estofadas Caseras (4 personas)",
+                "Lentejas Estofadas Caseras",
+            ),
+            ("Natillas (6 personas)", "Natillas"),
+            ("Natillas\nPara 6 personas", "Natillas"),
+        ] {
+            let text = format!(
+                "{first_line}\nIngredientes:\n- 500 ml de leche\nPreparación:\n1. Calentar 5 minutos."
+            );
+            let doc = parse_ocr_recipe(&text, &catalog).expect("parse");
+            assert_eq!(doc.title, title);
+        }
+    }
+
+    #[test]
     fn parses_dirty_handwritten_spanish_ocr_recipe() {
         let catalog = FoodCatalogIndex::new(default_food_catalog());
         let ocr = "
@@ -2307,6 +2404,31 @@ mod tests {
         assert_eq!(
             ingrediente("medio kilo de harina"),
             (Some(0.5), Some("kg".to_string()), Some(500.0))
+        );
+    }
+
+    #[test]
+    fn photo_text_with_misread_header_and_glued_numbers_keeps_ingredients_and_steps_apart() {
+        let text =
+            "Arroz con leche\nPara 6 personas\nIngredientes:\n( litro de leche\n150 g de arroz\nIrama de canela\n\
+                    Preparació:\n1. Hervir la leche.\n2. Añadir el arroz y cocer 40 minutos.\n\
+                    3.Echar el azúcar y remover 5 minutos.";
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let parsed = parse_ocr_recipe(text, &catalog);
+        let Ok(parsed) = parsed else {
+            panic!("la receta debería leerse");
+        };
+        let amounts: Vec<Option<f64>> = parsed
+            .ingredients
+            .iter()
+            .map(|i| i.quantity_value)
+            .collect();
+        assert_eq!(amounts, vec![Some(1.0), Some(150.0), Some(1.0)]);
+        assert_eq!(parsed.ingredients[0].display_text, "1 litro de leche");
+        assert_eq!(parsed.steps.len(), 3);
+        assert_eq!(
+            parsed.steps[2].instruction,
+            "Echar el azúcar y remover 5 minutos."
         );
     }
 }

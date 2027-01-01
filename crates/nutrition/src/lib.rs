@@ -1067,7 +1067,7 @@ fn build_fact_attribution(
                     return (
                         Some(pct),
                         format!(
-                            "El {pct:.0} % de la grasa saturada del plato proviene de {} ({:.1} g en total).",
+                            "El {pct:.0} % de la grasa saturada del plato viene de {} ({:.1} g en total).",
                             food.name_es.to_lowercase(),
                             m.saturated_fat_g
                         ),
@@ -1078,16 +1078,13 @@ fn build_fact_attribution(
                     return (
                         Some(pct),
                         format!(
-                            "Aporta el {pct:.0} % de la grasa total de la receta ({:.0} kcal para {servings} raciones).",
+                            "Aporta el {pct:.0} % de la grasa total de la receta ({:.0} calorías para {servings} personas).",
                             m.kcal
                         ),
                     );
                 }
             }
-            (
-                None,
-                format!("Ingrediente graso principal detectado: {}.", food.name_es),
-            )
+            (None, format!("Lo que más grasa aporta: {}.", food.name_es))
         }
         SubstitutionGoal::ReduceSugar => {
             if let Some(m) = contrib.macros {
@@ -1097,32 +1094,23 @@ fn build_fact_attribution(
                     return (
                         Some(pct),
                         format!(
-                            "El {pct:.0} % de los azúcares proviene de {} ({:.1} g de azúcar total).",
+                            "El {pct:.0} % del azúcar viene de {} ({:.1} g en total).",
                             food.name_es.to_lowercase(),
                             m.sugars_g
                         ),
                     );
                 }
             }
-            (
-                None,
-                format!("Fuente de azúcares detectada: {}.", food.name_es),
-            )
+            (None, format!("Lleva azúcar: {}.", food.name_es))
         }
-        SubstitutionGoal::GlutenFree => (
-            Some(100.0),
-            format!("{} contiene gluten declarado en catálogo.", food.name_es),
-        ),
+        SubstitutionGoal::GlutenFree => (Some(100.0), format!("{} contiene gluten.", food.name_es)),
         SubstitutionGoal::Vegan => (
             Some(100.0),
-            format!("{} es un ingrediente de origen animal.", food.name_es),
+            format!("{} es de origen animal.", food.name_es),
         ),
         SubstitutionGoal::BoostUmami => (
             None,
-            format!(
-                "Oportunidad de profundizar el fondo sápido sobre {}.",
-                food.name_es.to_lowercase()
-            ),
+            format!("Puedes darle más sabor a {}.", food.name_es.to_lowercase()),
         ),
     }
 }

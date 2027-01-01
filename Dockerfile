@@ -12,7 +12,7 @@ COPY --from=node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates pkg-config \
-    && corepack enable \
+    && corepack enable pnpm \
     && rustup target add wasm32-unknown-unknown \
     && rm -rf /var/lib/apt/lists/*
 
@@ -52,6 +52,9 @@ COPY --from=builder /build/apps/web-pwa/dist /srv/www
 
 RUN chmod 0555 /usr/local/bin/recetario-relay-server \
     && chmod -R a+rX,go-w /srv/www
+
+# Aquí se monta la carpeta con la aplicación de Android (`docker-compose.yml`).
+RUN mkdir -p /srv/www/descargas
 
 USER cocinametu
 WORKDIR /var/lib/cocinametu

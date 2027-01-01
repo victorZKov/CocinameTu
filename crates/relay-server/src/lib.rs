@@ -1355,6 +1355,16 @@ pub(crate) fn is_safe_identifier(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// La página de privacidad dice cuántos días se guarda una receta enviada: debe ser el plazo real.
+    #[test]
+    fn privacy_page_states_the_real_share_retention() {
+        let days = DEFAULT_SHARE_TTL_SECONDS / 86_400;
+        let page = include_str!("../../../apps/ui-shared/src/legal.ts");
+        let compose = include_str!("../../../docker-compose.yml");
+        assert!(page.contains(&format!("SHARE_DAYS = {days};")));
+        assert!(compose.contains(&format!("SHARE_TTL_DAYS: \"{days}\"")));
+    }
+
     #[test]
     fn public_hint_title_is_trimmed_and_bounded_to_70_chars() {
         assert_eq!(normalize_public_hint_title(None), Ok(None));

@@ -73,11 +73,22 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - Buzón colaborativo: las apps crean buzones y envían recetas, pero ninguna descarga, descifra ni confirma los sobres recibidos, y la clave privada del buzón no se guarda al cerrar la app.
 - Lectura del código QR con cámara: solo donde el motor web ofrece `BarcodeDetector` (Android y navegadores Chromium). En iOS y macOS falta un lector nativo.
 - Imprenta con checkout alojado: el servidor tiene el adaptador y los endpoints de PDF, pero la app sigue usando el estimador local y el contrato con un proveedor real está sin verificar.
-- Las fotos de portada de la app de escritorio viven en memoria y se pierden al cerrarla (anterior a esta fase; afecta también a las portadas importadas).
 - Los archivos `.cocina` no se abren con doble clic: hay que usar «Importar recetas».
 - En la web, la lista de enlaces activos se pierde al recargar la página.
 - `docker build` no se ha ejecutado tras los cambios del `Dockerfile`.
-- Decisión pendiente sobre OCR en Android (`APP-27`): el SDK `com.google.mlkit:text-recognition` ejecuta el OCR en el dispositivo pero envía datos de diagnóstico y uso a Google; queda por decidir si se mantiene con su declaración en «Seguridad de los datos» de Google Play o si se sustituye en Android por un motor sin telemetría como `ocrs` en Rust.
+- OCR en Android (`APP-27`): se mantiene ML Kit con su envío de diagnóstico a Google desactivado en el manifiesto de `tauri-plugin-local-ocr`. Hay que volver a comprobarlo al actualizar ML Kit.
+
+### Rediseño de la interfaz para gente sin experiencia (`UI_SPEC.md` §1, §3, §4 y §6)
+- [x] Aplicación y web rehechas: un botón principal por pantalla, vocabulario llano, «atrás» del móvil, letra grande
+- [x] Escribir una receta por preguntas, corregirla y borrarla; fotos guardadas en disco; reloj con sonido y vibración
+- [x] Asistente de inicio, sin recetas de ejemplo, y cierre con huella, cara o código del móvil
+- [x] Cantidades recalculadas en la frase del ingrediente y en los pasos al cambiar de personas
+- [x] Portada orientada a instalar la aplicación e información técnica en `/tecnico`
+- [x] Aviso legal (`/aviso-legal`) y privacidad (`/privacidad` y «Ajustes»), con el plazo de los envíos comprobado por un test
+- [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
+
+Ocultado porque no funcionaba: enviar recetas al libro de otra persona, precio de imprenta y copia en un NAS.
+Pendiente: los cambios hechos en el ordenador no llegan al móvil, y el ordenador no recibe las recetas añadidas después de conectarlo.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
 - [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`

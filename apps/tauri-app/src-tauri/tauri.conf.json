@@ -7,12 +7,15 @@
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:5173",
     "beforeBuildCommand": "pnpm build",
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "features": [
+      "desktop-wry"
+    ]
   },
   "app": {
     "windows": [
       {
-        "title": "CocinameTu — Recetario Familiar Local-First",
+        "title": "CocinameTu",
         "width": 1180,
         "height": 820,
         "minWidth": 360,
@@ -32,6 +35,13 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "iOS": {
+      "developmentTeam": "M67Z86T2VX",
+      "minimumSystemVersion": "15.0"
+    },
+    "android": {
+      "minSdkVersion": 26
+    }
   }
 }

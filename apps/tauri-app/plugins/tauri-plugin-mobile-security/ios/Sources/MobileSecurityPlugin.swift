@@ -30,18 +30,29 @@ struct SetWakeLockArgs: Decodable {
     let enabled: Bool
 }
 
+struct ShareTextArgs: Decodable {
+    let text: String
+}
+
+struct ShareFileArgs: Decodable {
+    let path: String
+    let mimeType: String
+}
+
 final class MobileSecurityPlugin: Plugin {
     private let keychainService = "app.cocinametu.vault"
 
     @objc public func status(_ invoke: Invoke) {
         let context = LAContext()
         var error: NSError?
-        let canBio = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        let hasBiometric = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        // Incluye el código del móvil, que es lo que usa `authenticateUser` si falla la cara.
+        let canAuth = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
         let kind: String
         switch context.biometryType {
-        case .faceID:
+        case .faceID where hasBiometric:
             kind = "face_id"
-        case .touchID:
+        case .touchID where hasBiometric:
             kind = "touch_id"
         default:
             kind = "none"
@@ -50,7 +61,7 @@ final class MobileSecurityPlugin: Plugin {
         DispatchQueue.main.async {
             let wakeLock = UIApplication.shared.isIdleTimerDisabled
             invoke.resolve([
-                "biometricsAvailable": canBio,
+                "biometricsAvailable": canAuth,
                 "biometricKind": kind,
                 "secureStorageAvailable": true,
                 "wakeLockActive": wakeLock
@@ -149,6 +160,31 @@ final class MobileSecurityPlugin: Plugin {
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = args.enabled
             invoke.resolve(["enabled": args.enabled])
+        }
+    }
+
+    @objc public func shareText(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(ShareTextArgs.self)
+        openShareMenu(invoke, item: args.text)
+    }
+
+    @objc public func shareFile(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(ShareFileArgs.self)
+        openShareMenu(invoke, item: URL(fileURLWithPath: args.path))
+    }
+
+    private func openShareMenu(_ invoke: Invoke, item: Any) {
+        DispatchQueue.main.async {
+            guard let presenter = self.manager.viewController else {
+                invoke.reject("share_failed")
+                return
+            }
+            let menu = UIActivityViewController(activityItems: [item], applicationActivities: nil)
+            // En iPad el menú necesita un punto de la pantalla del que salir.
+            menu.popoverPresentationController?.sourceView = presenter.view
+            menu.popoverPresentationController?.sourceRect = CGRect(
+                x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 80, width: 1, height: 1)
+            presenter.present(menu, animated: true) { invoke.resolve() }
         }
     }
 

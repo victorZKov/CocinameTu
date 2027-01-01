@@ -347,10 +347,7 @@ async fn phase7_opengraph_preview_is_generic_unless_sender_opted_in() {
         html.contains(&generic_tag),
         "falta el título genérico: {html}"
     );
-    assert_eq!(
-        GENERIC_SHARE_OG_TITLE,
-        "Te han compartido una receta familiar privada en CocinameTu.es"
-    );
+    assert_eq!(GENERIC_SHARE_OG_TITLE, "Te han enviado una receta");
     assert!(html.contains("<meta property=\"og:type\" content=\"website\">"));
     assert!(html.contains("<meta property=\"og:site_name\" content=\"CocinameTu\">"));
     assert!(html.contains("<meta property=\"og:description\""));
