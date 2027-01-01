@@ -224,6 +224,8 @@ impl Database {
             }
         }
 
+        ensure_food_catalog_provenance_columns(&mut self.conn)?;
+
         Ok(())
     }
 
@@ -248,11 +250,13 @@ impl Database {
                 "INSERT INTO food_catalog (
                     food_id, name_es, aliases_es, density_g_per_ml, avg_unit_weight_g,
                     culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
-                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json,
+                    source, source_ref
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10,
-                    ?11, ?12, ?13, ?14, ?15, ?16
+                    ?11, ?12, ?13, ?14, ?15, ?16,
+                    ?17, ?18
                  )
                  ON CONFLICT(food_id) DO UPDATE SET
                     name_es = excluded.name_es,
@@ -269,7 +273,9 @@ impl Database {
                     saturated_fat_g = excluded.saturated_fat_g,
                     fiber_g = excluded.fiber_g,
                     sodium_mg = excluded.sodium_mg,
-                    allergens_json = excluded.allergens_json",
+                    allergens_json = excluded.allergens_json,
+                    source = excluded.source,
+                    source_ref = excluded.source_ref",
             )?;
 
             for entry in entries {
@@ -293,6 +299,8 @@ impl Database {
                     entry.fiber_g,
                     entry.sodium_mg,
                     allergens_json,
+                    entry.source,
+                    entry.source_ref,
                 ])?;
             }
         }
@@ -305,7 +313,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT food_id, name_es, aliases_es, COALESCE(density_g_per_ml, 1.0), avg_unit_weight_g,
                     culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
-                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json,
+                    source, source_ref
              FROM food_catalog
              ORDER BY food_id ASC",
         )?;
@@ -323,7 +332,8 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT food_id, name_es, aliases_es, COALESCE(density_g_per_ml, 1.0), avg_unit_weight_g,
                     culinary_role, flavor_contribution_json, kcal_100g, protein_g, carbs_g,
-                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json
+                    sugars_g, fat_g, saturated_fat_g, fiber_g, sodium_mg, allergens_json,
+                    source, source_ref
              FROM food_catalog
              WHERE food_id = ?1",
         )?;
@@ -1249,7 +1259,43 @@ fn decode_food_row(row: &rusqlite::Row<'_>) -> Result<FoodCatalogEntry, DbError>
         fiber_g: row.get(13)?,
         sodium_mg: row.get(14)?,
         allergens,
+        source: row.get::<_, Option<String>>(16)?.unwrap_or_default(),
+        source_ref: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
     })
+}
+
+fn ensure_food_catalog_provenance_columns(conn: &mut Connection) -> Result<(), DbError> {
+    let (has_source, has_source_ref) = {
+        let mut stmt = conn.prepare("PRAGMA table_info(food_catalog)")?;
+        let mut rows = stmt.query([])?;
+        let mut src = false;
+        let mut src_ref = false;
+        while let Some(row) = rows.next()? {
+            let col_name: String = row.get(1)?;
+            if col_name == "source" {
+                src = true;
+            } else if col_name == "source_ref" {
+                src_ref = true;
+            }
+        }
+        (src, src_ref)
+    };
+
+    if !has_source || !has_source_ref {
+        let tx = conn.transaction()?;
+        if !has_source {
+            tx.execute_batch(
+                "ALTER TABLE food_catalog ADD COLUMN source TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        if !has_source_ref {
+            tx.execute_batch(
+                "ALTER TABLE food_catalog ADD COLUMN source_ref TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 fn decode_substitution_row(row: &rusqlite::Row<'_>) -> Result<CulinarySubstitution, DbError> {
@@ -1478,5 +1524,56 @@ mod tests {
             .search_recipes_fts("patatas", 10)
             .expect("fts")
             .is_empty());
+    }
+
+    #[test]
+    fn legacy_food_catalog_migration_adds_provenance_columns_preserving_rows() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("legacy_food_cat_{}.sqlite", new_uuid_v7()));
+        {
+            // Crear una tabla legacy sin las columnas `source` ni `source_ref`
+            let raw_conn = Connection::open(&tmp_path).expect("open legacy");
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                     INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1700000000), (2, 1700000001), (3, 1700000002);
+                     CREATE TABLE food_catalog (
+                         food_id TEXT PRIMARY KEY,
+                         name_es TEXT NOT NULL,
+                         aliases_es TEXT NOT NULL,
+                         density_g_per_ml REAL DEFAULT 1.0,
+                         avg_unit_weight_g REAL,
+                         culinary_role TEXT NOT NULL,
+                         flavor_contribution_json TEXT NOT NULL,
+                         kcal_100g REAL NOT NULL,
+                         protein_g REAL NOT NULL,
+                         carbs_g REAL NOT NULL,
+                         sugars_g REAL NOT NULL,
+                         fat_g REAL NOT NULL,
+                         saturated_fat_g REAL NOT NULL,
+                         fiber_g REAL NOT NULL,
+                         sodium_mg REAL NOT NULL,
+                         allergens_json TEXT NOT NULL
+                     );
+                     INSERT INTO food_catalog VALUES (
+                         'aove', 'Aceite de oliva virgen extra', 'AOVE', 0.91, NULL, 'fat',
+                         '{\"sweet\":0,\"salty\":0,\"sour\":0,\"bitter\":1.5,\"umami\":0.5,\"spicy\":0.5}',
+                         884.0, 0.0, 0.0, 0.0, 100.0, 14.0, 0.0, 2.0, '[]'
+                     );",
+                )
+                .expect("seed legacy row");
+        }
+
+        let db = Database::open(&tmp_path).expect("migrate legacy db");
+        let existing = db
+            .get_food_by_id("aove")
+            .expect("query migrated row")
+            .expect("row preserved");
+        assert_eq!(existing.name_es, "Aceite de oliva virgen extra");
+        assert_eq!(existing.kcal_100g, 884.0);
+        assert_eq!(existing.source, "");
+        assert_eq!(existing.source_ref, "");
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

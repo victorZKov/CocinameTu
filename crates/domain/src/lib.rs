@@ -768,6 +768,10 @@ pub struct FoodCatalogEntry {
     pub fiber_g: f64,
     pub sodium_mg: f64,
     pub allergens: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_ref: String,
 }
 
 /// Regla verificada de sustitución culinaria (`culinary_substitutions`).

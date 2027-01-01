@@ -87,7 +87,9 @@ CREATE TABLE IF NOT EXISTS food_catalog (
     saturated_fat_g REAL NOT NULL,
     fiber_g REAL NOT NULL,
     sodium_mg REAL NOT NULL,
-    allergens_json TEXT NOT NULL              -- ["gluten", "milk", "egg", "nuts", ...]
+    allergens_json TEXT NOT NULL,             -- ["gluten", "milk", "egg", "nuts", ...]
+    source TEXT NOT NULL DEFAULT '',          -- Ej: 'USDA_FDC'
+    source_ref TEXT NOT NULL DEFAULT ''       -- Ej: 'NDB:04053' o 'FDC:2257044'
 );
 
 CREATE INDEX IF NOT EXISTS idx_food_catalog_role ON food_catalog(culinary_role);
