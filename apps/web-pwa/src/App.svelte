@@ -225,6 +225,33 @@
       onConfirmReset={() => void resetVaultFromBanner()}
     />
   {/if}
+  {#if vaultState.lastPersistError}
+    <aside class="persist-error-banner" role="alert" aria-label="Error al guardar recetas">
+      <div class="persist-error-copy">
+        <strong>Error al guardar en este navegador</strong>
+        <p>{vaultState.lastPersistError}</p>
+      </div>
+      <div class="persist-error-actions">
+        {#if vaultState.recipeCount > 0}
+          <button
+            type="button"
+            class="btn-pill btn-neutral"
+            disabled={ephemeralActionBusy}
+            onclick={() => void exportRecipesFromBanner()}
+          >
+            Exportar copia (.cocina)
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="btn-pill btn-neutral"
+          onclick={() => backend.clearPersistError()}
+        >
+          Cerrar aviso
+        </button>
+      </div>
+    </aside>
+  {/if}
   {#if vaultState.persistenceMode === 'ephemeral_ram'}
     <EphemeralBanner
       recipeCount={vaultState.recipeCount}
@@ -282,5 +309,30 @@
     max-inline-size: 640px;
     margin-inline: auto;
     padding-inline: 1.1rem;
+  }
+
+  .persist-error-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding: 0.85rem 1.1rem;
+    background: #fff1f0;
+    border-block-end: 2px solid var(--color-danger, #b42318);
+    color: var(--text-primary);
+  }
+
+  .persist-error-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    max-inline-size: 64ch;
+  }
+
+  .persist-error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
   }
 </style>

@@ -1,4 +1,5 @@
 export type WebPersistenceMode = 'ephemeral_ram' | 'remember_encrypted';
+export type VaultStoreBackend = 'opfs' | 'indexeddb';
 
 const OPFS_VAULT_FILENAME = 'cocinametu_vault_v1.enc';
 const IDB_NAME = 'cocinametu_encrypted_vault_db';
@@ -7,6 +8,35 @@ const IDB_BLOB_KEY = 'encrypted_vault_bytes';
 const TOKEN_STORAGE_KEY = 'cocinametu_device_wrap_token_v1';
 const MODE_STORAGE_KEY = 'cocinametu_persistence_mode_v1';
 const SETUP_STORAGE_KEY = 'cocinametu_inicio_v1';
+const ACTIVE_STORE_KEY = 'cocinametu_vault_active_store_v1';
+
+export interface DeviceVaultEnv {
+  getStorageDirectory?: () => Promise<FileSystemDirectoryHandle>;
+  indexedDB?: IDBFactory;
+  localStorage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+}
+
+function defaultEnv(override?: DeviceVaultEnv): DeviceVaultEnv {
+  return {
+    getStorageDirectory:
+      override?.getStorageDirectory ??
+      (typeof navigator !== 'undefined' && navigator.storage?.getDirectory
+        ? () => navigator.storage.getDirectory()
+        : undefined),
+    indexedDB:
+      override && 'indexedDB' in override
+        ? override.indexedDB
+        : typeof indexedDB !== 'undefined'
+          ? indexedDB
+          : undefined,
+    localStorage:
+      override && 'localStorage' in override
+        ? override.localStorage
+        : typeof localStorage !== 'undefined'
+          ? localStorage
+          : undefined,
+  };
+}
 
 function randomTokenHex(): string {
   const buf = new Uint8Array(32);
@@ -63,9 +93,27 @@ export function getOrCreateDeviceWrapToken(): string {
   }
 }
 
-function openIdb(): Promise<IDBDatabase> {
+function readActiveStore(env: DeviceVaultEnv): VaultStoreBackend | null {
+  try {
+    const raw = env.localStorage?.getItem(ACTIVE_STORE_KEY);
+    if (raw === 'opfs' || raw === 'indexeddb') return raw;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveActiveStore(env: DeviceVaultEnv, store: VaultStoreBackend): void {
+  try {
+    env.localStorage?.setItem(ACTIVE_STORE_KEY, store);
+  } catch {
+    // Si localStorage no está disponible, se mantiene la limpieza cruzada de almacenes.
+  }
+}
+
+function openIdb(idbFactory: IDBFactory): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
+    const req = idbFactory.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(IDB_STORE)) {
@@ -77,66 +125,66 @@ function openIdb(): Promise<IDBDatabase> {
   });
 }
 
-export async function writeEncryptedVaultBytes(encryptedBytes: Uint8Array): Promise<void> {
-  const copy = new Uint8Array(encryptedBytes.byteLength);
-  copy.set(encryptedBytes);
-
-  // 1. Preferir Origin Private File System (OPFS)
-  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-    try {
-      const root = await navigator.storage.getDirectory();
-      const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: true });
-      const writable = await handle.createWritable();
-      await writable.write(copy.buffer);
-      await writable.close();
-      return;
-    } catch {
-      // Caer a IndexedDB cifrado si OPFS está restringido (ej. modo incógnito de ciertos navegadores)
-    }
+async function removeOpfsVaultFile(env: DeviceVaultEnv): Promise<void> {
+  if (!env.getStorageDirectory) return;
+  try {
+    const root = await env.getStorageDirectory();
+    await root.removeEntry(OPFS_VAULT_FILENAME);
+  } catch {
+    // Puede no existir o estar restringido; `ACTIVE_STORE_KEY` evita leer copias obsoletas.
   }
-
-  // 2. Fallback cifrado en IndexedDB
-  const db = await openIdb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite');
-    tx.objectStore(IDB_STORE).put(copy, IDB_BLOB_KEY);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('Error guardando bóveda cifrada en IndexedDB'));
-    };
-  });
 }
 
-export async function readEncryptedVaultBytes(): Promise<Uint8Array | null> {
-  if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-    try {
-      const root = await navigator.storage.getDirectory();
-      const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: false });
-      const file = await handle.getFile();
-      const buf = await file.arrayBuffer();
-      if (buf.byteLength > 0) {
-        return new Uint8Array(buf);
-      }
-    } catch {
-      // Continuar con IndexedDB
-    }
-  }
-
-  if (typeof indexedDB === 'undefined') return null;
+async function removeIdbVaultBlob(env: DeviceVaultEnv): Promise<void> {
+  if (!env.indexedDB) return;
   try {
-    const db = await openIdb();
+    const db = await openIdb(env.indexedDB);
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(IDB_BLOB_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve();
+      };
+    });
+  } catch {
+    // Ignorar errores al limpiar copias obsoletas en IndexedDB.
+  }
+}
+
+async function readFromOpfs(env: DeviceVaultEnv): Promise<Uint8Array | null> {
+  if (!env.getStorageDirectory) return null;
+  try {
+    const root = await env.getStorageDirectory();
+    const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: false });
+    const file = await handle.getFile();
+    const buf = await file.arrayBuffer();
+    return buf.byteLength > 0 ? new Uint8Array(buf) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readFromIdb(env: DeviceVaultEnv): Promise<Uint8Array | null> {
+  if (!env.indexedDB) return null;
+  try {
+    const db = await openIdb(env.indexedDB);
     return await new Promise<Uint8Array | null>((resolve) => {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const getReq = tx.objectStore(IDB_STORE).get(IDB_BLOB_KEY);
       getReq.onsuccess = () => {
         db.close();
         const res = getReq.result as Uint8Array | ArrayBuffer | undefined;
-        if (res instanceof Uint8Array) resolve(res);
-        else if (res instanceof ArrayBuffer) resolve(new Uint8Array(res));
+        if (res instanceof Uint8Array && res.byteLength > 0) resolve(res);
+        else if (res instanceof ArrayBuffer && res.byteLength > 0) resolve(new Uint8Array(res));
         else resolve(null);
       };
       getReq.onerror = () => {
@@ -149,10 +197,77 @@ export async function readEncryptedVaultBytes(): Promise<Uint8Array | null> {
   }
 }
 
+export async function writeEncryptedVaultBytes(
+  encryptedBytes: Uint8Array,
+  overrideEnv?: DeviceVaultEnv,
+): Promise<void> {
+  const env = defaultEnv(overrideEnv);
+  const copy = new Uint8Array(encryptedBytes.byteLength);
+  copy.set(encryptedBytes);
+
+  // 1. Preferir Origin Private File System (OPFS)
+  if (env.getStorageDirectory) {
+    try {
+      const root = await env.getStorageDirectory();
+      const handle = await root.getFileHandle(OPFS_VAULT_FILENAME, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(copy.buffer);
+      await writable.close();
+      saveActiveStore(env, 'opfs');
+      await removeIdbVaultBlob(env);
+      return;
+    } catch {
+      // Caer a IndexedDB cifrado si OPFS está restringido o falla al escribir.
+    }
+  }
+
+  // 2. Fallback cifrado en IndexedDB
+  if (!env.indexedDB) {
+    throw new Error('No se ha podido guardar la bóveda cifrada: almacenamiento no disponible.');
+  }
+  const db = await openIdb(env.indexedDB);
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(copy, IDB_BLOB_KEY);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error('Error guardando bóveda cifrada en IndexedDB'));
+    };
+    tx.onabort = () => {
+      db.close();
+      reject(tx.error ?? new Error('Operación cancelada al guardar la bóveda en IndexedDB'));
+    };
+  });
+  saveActiveStore(env, 'indexeddb');
+  await removeOpfsVaultFile(env);
+}
+
+export async function readEncryptedVaultBytes(
+  overrideEnv?: DeviceVaultEnv,
+): Promise<Uint8Array | null> {
+  const env = defaultEnv(overrideEnv);
+  const activeStore = readActiveStore(env);
+
+  if (activeStore === 'indexeddb') {
+    const idbBytes = await readFromIdb(env);
+    if (idbBytes) return idbBytes;
+    return readFromOpfs(env);
+  }
+
+  const opfsBytes = await readFromOpfs(env);
+  if (opfsBytes) return opfsBytes;
+  return readFromIdb(env);
+}
+
 /** Borra las recetas guardadas en este navegador. Conserva el tamaño de letra y las demás preferencias. */
 export async function wipeSavedRecipes(): Promise<void> {
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(ACTIVE_STORE_KEY);
     localStorage.removeItem('cocinametu_pwa_recipes_v1');
   } catch {
     // Ignorar
