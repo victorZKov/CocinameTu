@@ -23,6 +23,14 @@
   </button>
 {/snippet}
 
+{#snippet androidLink()}
+  {#if GOOGLE_PLAY_URL}
+    <a class="android" href={GOOGLE_PLAY_URL}>Descargar para Android</a>
+  {:else}
+    <a class="android" href={ANDROID_FILE_URL} download="CocinameTu.apk">Descargar para Android</a>
+  {/if}
+{/snippet}
+
 <div class="install">
   {#if device === 'android'}
     {#if GOOGLE_PLAY_URL}
@@ -63,6 +71,7 @@
       <p class="soon">La aplicación para iPhone llegará a la App Store. Mientras, úsala desde aquí.</p>
       {@render tryButton(true)}
     {/if}
+    {@render androidLink()}
   {:else}
     <div class="scan">
       <svg
@@ -87,6 +96,7 @@
       </div>
     </div>
     {@render tryButton(false)}
+    {@render androidLink()}
   {/if}
 </div>
 
@@ -96,6 +106,15 @@
     flex-direction: column;
     gap: 0.8rem;
     inline-size: min(100%, 30rem);
+  }
+
+  .android {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 3rem;
+    color: var(--text-primary);
+    font-weight: 700;
   }
 
   .soon {
