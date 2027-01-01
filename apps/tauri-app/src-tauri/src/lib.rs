@@ -49,8 +49,8 @@ use recetario_nutrition::{
     FoodCatalogIndex,
 };
 use recetario_sync_backup::{
-    create_snapshot_bytes, restore_snapshot_bytes_atomic, restore_snapshot_bytes_into_database,
-    BackupError, BackupProtection,
+    create_snapshot_bytes_in, remove_stale_scratch_files, restore_snapshot_bytes_atomic,
+    restore_snapshot_bytes_into_database, BackupError, BackupProtection, ScratchFile,
 };
 use seed_builder::{default_culinary_substitutions, default_food_catalog};
 use serde::{Deserialize, Serialize};
@@ -521,6 +521,13 @@ impl TauriCoreState {
             let _ = fs::create_dir_all(mdir);
         }
         let db = Database::open(&sqlite_path).map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        // Copias intermedias sin cifrar que una ejecución anterior no llegó a borrar (cierre forzado
+        // durante una exportación o una restauración). Una hora de margen deja intactas las de otra
+        // instancia de la app que esté exportando ahora.
+        let _ = remove_stale_scratch_files(
+            Some(&sqlite_path),
+            std::time::Duration::from_secs(STALE_SCRATCH_FILE_AGE_SECS),
+        );
         Self::bootstrap_db(db, Some(sqlite_path), media_dir, false)
     }
 
@@ -1381,27 +1388,28 @@ impl TauriCoreState {
             BackupProtection::PlainTarZst => "cocinametu_backup.tar.zst".to_string(),
         };
 
-        let temp_snap = TempFileGuard(
-            std::env::temp_dir().join(format!("cocinametu_export_db_{}.sqlite", new_uuid_v7())),
-        );
-        let escaped_path = temp_snap.0.to_string_lossy().replace('\'', "''");
-        let media_dir = {
+        // La copia intermedia de la base va sin cifrar: se escribe en un directorio privado junto a la
+        // base de datos, no en el temporal del sistema, y se borra al salir de esta función.
+        let (temp_snap, media_dir) = {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let temp_snap = ScratchFile::for_database(&guard.db, "export_db")
+                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+            let escaped_path = temp_snap.path().to_string_lossy().replace('\'', "''");
             guard
                 .db
                 .connection()
                 .execute_batch(&format!("VACUUM INTO '{escaped_path}';"))
                 .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-            guard.media_dir.clone()
+            (temp_snap, guard.media_dir.clone())
         };
 
-        let snap_db = Database::open_readonly(&temp_snap.0)
+        let snap_db = Database::open_readonly(temp_snap.path())
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         let (raw_bytes, manifest) =
-            create_snapshot_bytes(&snap_db, media_dir.as_deref(), &protection)
+            create_snapshot_bytes_in(&snap_db, media_dir.as_deref(), &protection, temp_snap.dir())
                 .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         drop(snap_db);
         drop(temp_snap);
@@ -2004,13 +2012,8 @@ impl TauriCoreState {
     }
 }
 
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+/// Antigüedad mínima de un archivo intermedio para borrarlo al abrir la app.
+const STALE_SCRATCH_FILE_AGE_SECS: u64 = 3600;
 
 struct TempDirGuard(PathBuf);
 
@@ -3666,6 +3669,39 @@ mod tests {
                 .any(|w| w == b"/Subtype /Image"),
             "el PDF interior de classic_family debe incluir el objeto de imagen"
         );
+    }
+
+    #[test]
+    fn export_leaves_no_plaintext_copy_of_the_database() {
+        let dir = std::env::temp_dir().join(format!("cry13-export-{}", new_uuid_v7()));
+        let state =
+            TauriCoreState::open_at_path(dir.join("recetario.sqlite"), None).expect("open state");
+        state
+            .capture_from_ocr_text(
+                "Sopa de ajo (2 personas)\nIngredientes:\n- 4 dientes de ajo\n- 100 g de pan\nPasos:\n1. Dorar el ajo y añadir el pan.",
+            )
+            .expect("capture recipe");
+
+        let exported = state
+            .export_encrypted_backup(Some("clave-de-la-copia".to_string()))
+            .expect("export");
+        assert_eq!(exported.filename, "cocinametu_backup.tar.zst.enc");
+
+        // Las copias intermedias se escriben en `.cocinametu-tmp`, junto a la base, y se borran.
+        let scratch = dir.join(recetario_sync_backup::SCRATCH_DIR_NAME);
+        assert!(
+            scratch.is_dir(),
+            "the scratch directory is next to the database"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&scratch)
+            .expect("read scratch dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        drop(state);
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

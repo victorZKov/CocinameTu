@@ -147,8 +147,214 @@ pub struct RestoreReport {
     pub was_encrypted: bool,
 }
 
+/// Nombre del directorio de archivos intermedios que se crea junto a la base de datos.
+pub const SCRATCH_DIR_NAME: &str = ".cocinametu-tmp";
+
+/// Prefijos de los archivos SQLite sin cifrar que las versiones anteriores dejaban en el directorio
+/// temporal del sistema.
+const LEGACY_TEMP_FILE_PREFIXES: [&str; 3] = [
+    "cocinametu_snap_",
+    "cocinametu_export_db_",
+    "cocinametu_live_staging_",
+];
+
+/// Prefijo del directorio propio que se crea en el temporal del sistema cuando la base no tiene archivo.
+const PRIVATE_TEMP_DIR_PREFIX: &str = "cocinametu-tmp-";
+
+/// Archivo intermedio con datos sin cifrar (una copia de la base SQLite).
+///
+/// Se crea vacío, con permisos `0600` en Unix, dentro de un directorio con permisos `0700`, y se borra
+/// al destruirse junto con los archivos auxiliares que SQLite haya creado a su lado. No se crea
+/// directamente en el directorio temporal del sistema, que en Linux comparten todos los usuarios.
+pub struct ScratchFile {
+    path: PathBuf,
+    /// Directorio creado solo para este archivo; se borra con él.
+    owned_dir: Option<PathBuf>,
+}
+
+impl ScratchFile {
+    /// Crea el archivo dentro de `dir`. Si `dir` no existe se crea; sus permisos quedan en `0700`.
+    pub fn create_in(dir: &Path, prefix: &str) -> Result<Self, BackupError> {
+        ensure_private_dir(dir)?;
+        let path = dir.join(format!("{prefix}_{}.sqlite", new_uuid_v7()));
+        create_private_empty_file(&path)?;
+        Ok(Self {
+            path,
+            owned_dir: None,
+        })
+    }
+
+    /// Crea el archivo en `<carpeta de la base>/.cocinametu-tmp`. Si la base está en memoria, o esa
+    /// carpeta no admite escritura, usa un directorio propio con permisos `0700` dentro del temporal
+    /// del sistema, que se borra con el archivo.
+    pub fn for_database(db: &Database, prefix: &str) -> Result<Self, BackupError> {
+        if let Some(dir) = scratch_dir_for_database(db) {
+            if let Ok(file) = Self::create_in(&dir, prefix) {
+                return Ok(file);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("{PRIVATE_TEMP_DIR_PREFIX}{}", new_uuid_v7()));
+        create_new_private_dir(&dir)?;
+        match Self::create_in(&dir, prefix) {
+            Ok(mut file) => {
+                file.owned_dir = Some(dir);
+                Ok(file)
+            }
+            Err(err) => {
+                let _ = fs::remove_dir(&dir);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Directorio que contiene el archivo.
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or_else(|| Path::new("."))
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        remove_sqlite_with_sidecars(&self.path);
+        if let Some(dir) = &self.owned_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// `<carpeta de la base>/.cocinametu-tmp`, o `None` si la base no tiene archivo.
+fn scratch_dir_for_database(db: &Database) -> Option<PathBuf> {
+    let db_path = db.connection().path().filter(|p| !p.is_empty())?;
+    scratch_dir_for_database_path(Path::new(db_path))
+}
+
+fn scratch_dir_for_database_path(db_path: &Path) -> Option<PathBuf> {
+    let parent = db_path.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(PathBuf::from(SCRATCH_DIR_NAME))
+    } else {
+        Some(parent.join(SCRATCH_DIR_NAME))
+    }
+}
+
+/// Crea `dir` si no existe y deja sus permisos en `0700` (solo Unix).
+fn ensure_private_dir(dir: &Path) -> Result<(), BackupError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.is_dir() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        // Un directorio que ya existía puede tener permisos más abiertos.
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// Crea `dir` con permisos `0700`. Falla si ya existe: así no se reutiliza uno preparado por otro usuario.
+fn create_new_private_dir(dir: &Path) -> Result<(), BackupError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Crea un archivo vacío con permisos `0600` (solo Unix). Falla si ya existe.
+fn create_private_empty_file(path: &Path) -> Result<(), BackupError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?;
+    Ok(())
+}
+
+/// Borra los archivos intermedios que una ejecución anterior dejó sin borrar (cierre forzado, fallo,
+/// apagado) y que llevan al menos `min_age` sin modificarse. Devuelve cuántas entradas ha borrado.
+///
+/// Revisa `<carpeta de la base>/.cocinametu-tmp` (si se indica `db_path`) y, en el directorio temporal
+/// del sistema, los archivos que creaban las versiones anteriores y los directorios propios de
+/// [`ScratchFile::for_database`]. `min_age` evita borrar el archivo de una exportación en curso.
+pub fn remove_stale_scratch_files(db_path: Option<&Path>, min_age: Duration) -> usize {
+    let mut removed = 0_usize;
+    if let Some(dir) = db_path.and_then(scratch_dir_for_database_path) {
+        removed += remove_stale_entries(&dir, min_age, |_| true);
+    }
+    removed += remove_stale_entries(&std::env::temp_dir(), min_age, is_scratch_entry_in_temp_dir);
+    removed
+}
+
+/// Indica si un nombre del directorio temporal del sistema es un archivo intermedio de esta app.
+fn is_scratch_entry_in_temp_dir(name: &str) -> bool {
+    name.starts_with(PRIVATE_TEMP_DIR_PREFIX)
+        || LEGACY_TEMP_FILE_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+fn remove_stale_entries(dir: &Path, min_age: Duration, matches: impl Fn(&str) -> bool) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !matches(name) {
+            continue;
+        }
+        // `symlink_metadata`: un enlace se borra como enlace, sin seguirlo.
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= min_age);
+        if !old_enough {
+            continue;
+        }
+        let result = if meta.is_dir() {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        };
+        if result.is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Genera en memoria un snapshot consistente `.tar.zst` (opcionalmente cifrado con `Argon2id` + `XChaCha20-Poly1305`)
 /// conteniendo `manifest.json`, una copia limpia de `Database` (`VACUUM INTO`) y los blobs deduplicados de `media_dir`.
+///
+/// La copia intermedia de la base, sin cifrar, se escribe con [`ScratchFile::for_database`] y se borra
+/// antes de volver, también si la creación falla.
 pub fn create_snapshot_bytes(
     db: &Database,
     media_dir: Option<&Path>,
@@ -162,34 +368,53 @@ pub fn create_snapshot_bytes(
     )
 }
 
+/// Igual que [`create_snapshot_bytes`], con el directorio de la copia intermedia como parámetro.
+/// `scratch_dir` se crea si no existe y sus permisos quedan en `0700`.
+pub fn create_snapshot_bytes_in(
+    db: &Database,
+    media_dir: Option<&Path>,
+    protection: &BackupProtection,
+    scratch_dir: &Path,
+) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
+    create_snapshot_bytes_from_scratch(
+        db,
+        media_dir,
+        protection,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+        ScratchFile::create_in(scratch_dir, "snap")?,
+    )
+}
+
 pub(crate) fn create_snapshot_bytes_with_limit(
     db: &Database,
     media_dir: Option<&Path>,
     protection: &BackupProtection,
     max_uncompressed_bytes: usize,
 ) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
-    let temp_sql_path =
-        std::env::temp_dir().join(format!("cocinametu_snap_{}.sqlite", new_uuid_v7()));
-    let escaped_path = temp_sql_path.to_string_lossy().replace('\'', "''");
-    let vacuum_res = db
-        .connection()
-        .execute_batch(&format!("VACUUM INTO '{escaped_path}';"));
+    create_snapshot_bytes_from_scratch(
+        db,
+        media_dir,
+        protection,
+        max_uncompressed_bytes,
+        ScratchFile::for_database(db, "snap")?,
+    )
+}
 
-    if let Err(err) = vacuum_res {
-        let _ = fs::remove_file(&temp_sql_path);
-        return Err(BackupError::Db(DbError::from(err)));
-    }
-
-    let sqlite_bytes = match fs::read(&temp_sql_path) {
-        Ok(b) => {
-            let _ = fs::remove_file(&temp_sql_path);
-            b
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&temp_sql_path);
-            return Err(BackupError::Io(e));
-        }
-    };
+fn create_snapshot_bytes_from_scratch(
+    db: &Database,
+    media_dir: Option<&Path>,
+    protection: &BackupProtection,
+    max_uncompressed_bytes: usize,
+    scratch: ScratchFile,
+) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
+    // `VACUUM INTO` admite como destino un archivo vacío: conserva los permisos con los que se creó.
+    let escaped_path = scratch.path().to_string_lossy().replace('\'', "''");
+    db.connection()
+        .execute_batch(&format!("VACUUM INTO '{escaped_path}';"))
+        .map_err(|err| BackupError::Db(DbError::from(err)))?;
+    let sqlite_bytes = fs::read(scratch.path())?;
+    // La copia sin cifrar ya está en memoria: el archivo se borra aquí y no al final de la función.
+    drop(scratch);
 
     let sqlite_blake3 = hex_lower(&blake3_256(&sqlite_bytes));
     let active_recipes_count = db.list_active_recipes()?.len();
@@ -850,7 +1075,10 @@ pub fn restore_snapshot_bytes_into_database(
     }
 
     let uuid = new_uuid_v7();
-    let staged_db = std::env::temp_dir().join(format!("cocinametu_live_staging_{uuid}.sqlite"));
+    // Copia sin cifrar de la base restaurada: en un directorio privado junto a la base de destino,
+    // no en el temporal del sistema. Se declara antes que `guard` para destruirse después.
+    let staged_scratch = ScratchFile::for_database(target_db, "live_staging")?;
+    let staged_db = staged_scratch.path().to_path_buf();
     let staged_media_dir = append_sibling_suffix(dest_media, &format!(".staging.{uuid}"))?;
     let backup_media_dir = append_sibling_suffix(dest_media, &format!(".backup.{uuid}"))?;
 
@@ -1817,6 +2045,254 @@ mod tests {
         .map(|_| ());
         fs::remove_dir_all(&dir).expect("cleanup");
         res
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Archivos del temporal del sistema con los prefijos que usaban las versiones anteriores.
+    fn legacy_temp_entries() -> HashSet<String> {
+        fs::read_dir(std::env::temp_dir())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|name| {
+                        LEGACY_TEMP_FILE_PREFIXES
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn file_database_with_recipe(dir: &Path, title: &str) -> Database {
+        fs::create_dir_all(dir).expect("mkdir");
+        let mut db = Database::open(dir.join("recetario.sqlite")).expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(title)))
+            .expect("save recipe");
+        db
+    }
+
+    #[test]
+    fn snapshot_does_not_write_to_system_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("cry13-snap-{}", new_uuid_v7()));
+        let db = file_database_with_recipe(&dir, "Fabada");
+        let legacy_before = legacy_temp_entries();
+
+        // Con directorio propio: se crea, el archivo intermedio vive dentro y no queda nada al volver.
+        let scratch = dir.join("intermedios");
+        assert!(!scratch.exists());
+        let probe = ScratchFile::create_in(&scratch, "snap").expect("scratch file");
+        assert!(probe.path().starts_with(&scratch));
+        assert!(probe.path().is_file());
+        assert_eq!(probe.dir(), scratch.as_path());
+        drop(probe);
+        assert!(dir_entries(&scratch).is_empty());
+
+        let (snap, manifest) =
+            create_snapshot_bytes_in(&db, None, &BackupProtection::PlainTarZst, &scratch)
+                .expect("snapshot");
+        assert!(!snap.is_empty());
+        assert_eq!(manifest.active_recipes_count, 1);
+        assert!(dir_entries(&scratch).is_empty());
+
+        // Sin directorio explícito: junto a la base de datos.
+        create_snapshot_bytes(&db, None, &BackupProtection::PlainTarZst).expect("snapshot");
+        let default_scratch = dir.join(SCRATCH_DIR_NAME);
+        assert!(default_scratch.is_dir());
+        assert!(dir_entries(&default_scratch).is_empty());
+
+        // Ningún archivo nuevo con los nombres antiguos en el temporal del sistema.
+        let new_legacy: Vec<String> = legacy_temp_entries()
+            .difference(&legacy_before)
+            .cloned()
+            .collect();
+        assert!(new_legacy.is_empty(), "{new_legacy:?}");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_scratch_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+
+        let dir = std::env::temp_dir().join(format!("cry13-private-{}", new_uuid_v7()));
+        // Un directorio que ya existía con permisos abiertos queda en 0700.
+        let scratch = dir.join("intermedios");
+        fs::create_dir_all(&scratch).expect("mkdir");
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let file = ScratchFile::create_in(&scratch, "snap").expect("scratch file");
+        assert_eq!(mode(&scratch), 0o700);
+        assert_eq!(mode(file.path()), 0o600);
+
+        // `VACUUM INTO` escribe en ese archivo y no cambia sus permisos.
+        let mut db = Database::open_in_memory().expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe("Pisto")))
+            .expect("save recipe");
+        let escaped = file.path().to_string_lossy().replace('\'', "''");
+        db.connection()
+            .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+            .expect("vacuum into");
+        assert!(fs::metadata(file.path()).expect("metadata").len() > 0);
+        assert_eq!(mode(file.path()), 0o600);
+        let path = file.path().to_path_buf();
+        drop(file);
+        assert!(!path.exists());
+
+        // Base en memoria: directorio propio 0700 dentro del temporal, que se borra con el archivo.
+        let file = ScratchFile::for_database(&db, "snap").expect("scratch file");
+        let own_dir = file.dir().to_path_buf();
+        assert!(own_dir.starts_with(std::env::temp_dir()));
+        assert_ne!(own_dir, std::env::temp_dir());
+        assert_eq!(mode(&own_dir), 0o700);
+        assert_eq!(mode(file.path()), 0o600);
+        drop(file);
+        assert!(!own_dir.exists());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn snapshot_scratch_file_is_removed_on_error() {
+        let dir = std::env::temp_dir().join(format!("cry13-error-{}", new_uuid_v7()));
+        let db = file_database_with_recipe(&dir, "Migas");
+        let scratch = dir.join("intermedios");
+
+        // Fallo después de `VACUUM INTO`: el límite de tamaño se comprueba con la base ya copiada.
+        let err = create_snapshot_bytes_from_scratch(
+            &db,
+            None,
+            &BackupProtection::PlainTarZst,
+            1024,
+            ScratchFile::create_in(&scratch, "snap").expect("scratch file"),
+        )
+        .expect_err("a 1 KiB limit must reject the snapshot");
+        assert!(
+            matches!(err, BackupError::SnapshotTooLarge { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(dir_entries(&scratch).is_empty());
+
+        // Fallo en el propio `VACUUM INTO`: el destino ya tiene contenido.
+        let occupied = ScratchFile::create_in(&scratch, "snap").expect("scratch file");
+        fs::write(occupied.path(), b"contenido previo").expect("write");
+        let err = create_snapshot_bytes_from_scratch(
+            &db,
+            None,
+            &BackupProtection::PlainTarZst,
+            MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+            occupied,
+        )
+        .expect_err("VACUUM INTO must refuse a non-empty target");
+        assert!(
+            matches!(err, BackupError::Db(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(dir_entries(&scratch).is_empty());
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_into_database_stages_next_to_the_database() {
+        let dir = std::env::temp_dir().join(format!("cry13-live-{}", new_uuid_v7()));
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Receta restaurada",
+        )))
+        .expect("save recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        let live_dir = dir.join("live");
+        let mut live_db = file_database_with_recipe(&live_dir, "Receta anterior");
+        let legacy_before = legacy_temp_entries();
+
+        restore_snapshot_bytes_into_database(&snap, &mut live_db, live_dir.join("media"), None)
+            .expect("restore into live db");
+
+        let titles: Vec<String> = live_db
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta restaurada"]);
+        let scratch = live_dir.join(SCRATCH_DIR_NAME);
+        assert!(
+            scratch.is_dir(),
+            "the staging copy goes next to the database"
+        );
+        assert!(dir_entries(&scratch).is_empty());
+        let new_legacy: Vec<String> = legacy_temp_entries()
+            .difference(&legacy_before)
+            .cloned()
+            .collect();
+        assert!(new_legacy.is_empty(), "{new_legacy:?}");
+
+        drop(live_db);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn stale_scratch_files_are_removed() {
+        let dir = std::env::temp_dir().join(format!("cry13-stale-{}", new_uuid_v7()));
+        let db_path = dir.join("recetario.sqlite");
+        let scratch = dir.join(SCRATCH_DIR_NAME);
+        fs::create_dir_all(&scratch).expect("mkdir");
+        fs::write(scratch.join("snap_resto.sqlite"), b"copia sin cifrar").expect("write");
+        fs::write(scratch.join("snap_resto.sqlite-wal"), b"wal").expect("write");
+        assert_eq!(
+            scratch_dir_for_database_path(&db_path).as_deref(),
+            Some(scratch.as_path())
+        );
+
+        // Recién creados y con una hora de margen: no se tocan.
+        assert_eq!(
+            remove_stale_entries(&scratch, Duration::from_secs(3600), |_| true),
+            0
+        );
+        assert_eq!(dir_entries(&scratch).len(), 2);
+
+        // Sin margen: se borran.
+        assert_eq!(remove_stale_entries(&scratch, Duration::ZERO, |_| true), 2);
+        assert!(dir_entries(&scratch).is_empty());
+
+        // En el temporal del sistema solo se reconocen los nombres de esta app.
+        let fake_temp = dir.join("temporal");
+        fs::create_dir_all(fake_temp.join("cocinametu-tmp-0191")).expect("mkdir");
+        fs::write(
+            fake_temp.join("cocinametu-tmp-0191").join("snap_x.sqlite"),
+            b"x",
+        )
+        .expect("write");
+        for name in [
+            "cocinametu_snap_0191.sqlite",
+            "cocinametu_export_db_0191.sqlite",
+            "cocinametu_live_staging_0191.sqlite",
+            "otra-aplicacion.sqlite",
+        ] {
+            fs::write(fake_temp.join(name), b"x").expect("write");
+        }
+        assert_eq!(
+            remove_stale_entries(&fake_temp, Duration::ZERO, is_scratch_entry_in_temp_dir),
+            4
+        );
+        assert_eq!(dir_entries(&fake_temp), ["otra-aplicacion.sqlite"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
