@@ -1422,3 +1422,58 @@ fn phase7_legacy_json_files_are_reported_not_deleted() {
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn phase7_print_checkout_rejects_invalid_specs_and_non_hex_hashes() {
+    let relay = disk_relay("checkout-validation", GIB);
+
+    let (status, _, body) = send(
+        &relay.app,
+        json_request(
+            "POST",
+            "/v1/print/checkout",
+            &PrintCheckoutRequest {
+                quote_id: "q-1".to_string(),
+                page_count: 1,
+                trim_size: "170x240mm".to_string(),
+                binding_type: "hardcover".to_string(),
+                copies: 1,
+                country_code: "ES".to_string(),
+                postal_code: "28001".to_string(),
+                interior_pdf_sha256: "a".repeat(64),
+                cover_pdf_sha256: "b".repeat(64),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "invalid_checkout_spec");
+
+    let (status, _, body) = send(
+        &relay.app,
+        json_request(
+            "POST",
+            "/v1/print/checkout",
+            &PrintCheckoutRequest {
+                quote_id: "q-1".to_string(),
+                page_count: 40,
+                trim_size: "170x240mm".to_string(),
+                binding_type: "hardcover".to_string(),
+                copies: 1,
+                country_code: "ES".to_string(),
+                postal_code: "28001".to_string(),
+                interior_pdf_sha256: "z".repeat(64),
+                cover_pdf_sha256: "b".repeat(64),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "invalid_checkout_spec");
+
+    let conn = open_index(&relay.data_dir);
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM print_orders", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(count, 0);
+}
