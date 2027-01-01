@@ -106,6 +106,9 @@ interface RawNutritionReport {
     fiber_g: number;
     sodium_mg: number;
   };
+  protein_ring_fraction: number;
+  carbs_ring_fraction: number;
+  fat_ring_fraction: number;
   allergens: string[];
   dietary_flags: string[];
   confidence_coverage: number;
@@ -679,6 +682,9 @@ export class WasmPwaBackend implements RecetarioBackend {
       saturated_fat_g: raw.per_serving.saturated_fat_g,
       fiber_g: raw.per_serving.fiber_g,
       sodium_mg: raw.per_serving.sodium_mg,
+      protein_ring_fraction: raw.protein_ring_fraction,
+      carbs_ring_fraction: raw.carbs_ring_fraction,
+      fat_ring_fraction: raw.fat_ring_fraction,
       allergens: raw.allergens,
       dietary_badges: badges,
       confidence_coverage: raw.confidence_coverage,

@@ -132,6 +132,9 @@ export interface NutritionPerServingView {
   saturated_fat_g: number;
   fiber_g: number;
   sodium_mg: number;
+  protein_ring_fraction: number;
+  carbs_ring_fraction: number;
+  fat_ring_fraction: number;
   allergens: string[];
   dietary_badges: string[];
   confidence_coverage: number;
