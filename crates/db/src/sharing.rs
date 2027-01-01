@@ -1,7 +1,7 @@
 //! Importación de recetas compartidas con resolución de duplicados y variantes (`SHARING_SPEC.md` §5),
 //! historial de versiones sustituidas y registro local de enlaces web activos (Canal A).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use recetario_domain::{
     detect_import_conflict, new_uuid_v7, plan_import, ExistingRecipeRef, ImportPlan, RecipeDocV1,
@@ -95,80 +95,189 @@ impl Database {
         input: &SaveRecipeInput,
         resolution: Option<ImportResolution>,
     ) -> Result<ImportOutcome, DbError> {
-        let mut normalized_input = input.clone();
-        deduplicate_ingredient_ids_within_doc(&mut normalized_input.doc);
-        normalized_input.doc.validate()?;
-        let conflict = self.detect_import_conflict(&normalized_input.doc)?;
+        let outcomes = self.import_shared_recipes_batch(&[(input.clone(), resolution)])?;
+        outcomes
+            .into_iter()
+            .next()
+            .ok_or_else(|| DbError::Sqlite("importación individual sin resultado".to_string()))
+    }
 
-        match plan_import(&normalized_input.doc, &conflict, resolution) {
-            ImportPlan::SaveNew { doc } => {
-                let mut to_save = normalized_input;
-                to_save.doc = doc;
-                let tx = self.conn.transaction()?;
-                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
-                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
-                tx.commit()?;
-                Ok(ImportOutcome::SavedNew(stored))
+    /// Importa un lote completo de recetas compartidas de forma atómica en una única transacción.
+    ///
+    /// Primero valida y resuelve los conflictos de todas las recetas del lote sin escribir en la base
+    /// de datos; después ejecuta todas las inserciones/actualizaciones dentro de una sola transacción
+    /// SQLite. Si cualquiera falla (por conflicto sin resolver, validación o error de escritura), se
+    /// deshace todo el lote y no se guarda ninguna receta.
+    pub fn import_shared_recipes_batch(
+        &mut self,
+        items: &[(SaveRecipeInput, Option<ImportResolution>)],
+    ) -> Result<Vec<ImportOutcome>, DbError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        enum WriteKind {
+            New,
+            Variant,
+        }
+
+        enum PlannedItem {
+            Immediate(ImportOutcome),
+            WriteNew {
+                input: SaveRecipeInput,
+                kind: WriteKind,
+            },
+            WriteUpdate {
+                input: SaveRecipeInput,
+                existing: Box<StoredRecipe>,
+            },
+        }
+
+        let mut candidates_by_id: HashMap<String, StoredRecipe> = HashMap::new();
+        let mut plans = Vec::with_capacity(items.len());
+
+        for (raw_input, resolution) in items {
+            let mut normalized_input = raw_input.clone();
+            deduplicate_ingredient_ids_within_doc(&mut normalized_input.doc);
+            normalized_input.doc.validate()?;
+            if let Some(rating) = normalized_input.family_rating {
+                if !(1..=5).contains(&rating) {
+                    return Err(DbError::InvalidRating(rating));
+                }
             }
-            ImportPlan::SkipIdentical { existing_recipe_id } => {
-                Ok(ImportOutcome::SkippedIdentical { existing_recipe_id })
+
+            for candidate in self.load_conflict_candidates(&normalized_input.doc)? {
+                candidates_by_id
+                    .entry(candidate.doc.id.clone())
+                    .or_insert(candidate);
             }
-            ImportPlan::NeedsResolution {
-                existing_recipe_id,
-                existing_title,
-            } => Err(DbError::ImportConflictUnresolved {
-                existing_recipe_id,
-                existing_title,
-            }),
-            ImportPlan::Cancel => Ok(ImportOutcome::Cancelled),
-            ImportPlan::SaveAsVariant {
-                doc,
-                variant_of_recipe_id,
-            } => {
-                let mut to_save = normalized_input;
-                to_save.doc = doc;
-                to_save.variant_of_recipe_id = Some(variant_of_recipe_id);
-                let tx = self.conn.transaction()?;
-                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
-                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
-                tx.commit()?;
-                Ok(ImportOutcome::SavedAsVariant(stored))
-            }
-            ImportPlan::UpdateExisting {
-                doc,
-                existing_recipe_id,
-            } => {
-                let Some(existing) = self.get_recipe(&existing_recipe_id)? else {
-                    return Err(DbError::ImportConflictUnresolved {
-                        existing_title: normalized_input.doc.title.clone(),
-                        existing_recipe_id,
+
+            let refs: Vec<ExistingRecipeRef<'_>> = candidates_by_id
+                .values()
+                .map(|stored| ExistingRecipeRef {
+                    doc: &stored.doc,
+                    variant_of_recipe_id: stored.variant_of_recipe_id.as_deref(),
+                })
+                .collect();
+            let conflict = detect_import_conflict(&normalized_input.doc, &refs);
+
+            match plan_import(&normalized_input.doc, &conflict, *resolution) {
+                ImportPlan::SaveNew { doc } => {
+                    normalized_input.doc = doc;
+                    candidates_by_id.insert(
+                        normalized_input.doc.id.clone(),
+                        preview_stored_recipe(&normalized_input),
+                    );
+                    plans.push(PlannedItem::WriteNew {
+                        input: normalized_input,
+                        kind: WriteKind::New,
                     });
-                };
-                let mut to_save = normalized_input;
-                to_save.doc = doc;
-                // La valoración y el vínculo de variante son datos locales del usuario: se conservan.
-                to_save.family_rating = input.family_rating.or(existing.family_rating);
-                to_save.variant_of_recipe_id = existing.variant_of_recipe_id.clone();
-
-                let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
-                let tx = self.conn.transaction()?;
-                tx.execute(
-                    "INSERT INTO recipe_history (id, recipe_id, raw_json, shared_by, reason, replaced_at)
-                     VALUES (?1, ?2, ?3, ?4, 'import_update', ?5)",
-                    params![
-                        new_uuid_v7(),
+                }
+                ImportPlan::SkipIdentical { existing_recipe_id } => {
+                    plans.push(PlannedItem::Immediate(ImportOutcome::SkippedIdentical {
                         existing_recipe_id,
-                        serde_json::to_string(&existing.doc)?,
-                        existing.shared_by,
-                        now,
-                    ],
-                )?;
-                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
-                let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
-                tx.commit()?;
-                Ok(ImportOutcome::UpdatedExisting(stored))
+                    }));
+                }
+                ImportPlan::NeedsResolution {
+                    existing_recipe_id,
+                    existing_title,
+                } => {
+                    return Err(DbError::ImportConflictUnresolved {
+                        existing_recipe_id,
+                        existing_title,
+                    });
+                }
+                ImportPlan::Cancel => {
+                    plans.push(PlannedItem::Immediate(ImportOutcome::Cancelled));
+                }
+                ImportPlan::SaveAsVariant {
+                    doc,
+                    variant_of_recipe_id,
+                } => {
+                    normalized_input.doc = doc;
+                    normalized_input.variant_of_recipe_id = Some(variant_of_recipe_id);
+                    candidates_by_id.insert(
+                        normalized_input.doc.id.clone(),
+                        preview_stored_recipe(&normalized_input),
+                    );
+                    plans.push(PlannedItem::WriteNew {
+                        input: normalized_input,
+                        kind: WriteKind::Variant,
+                    });
+                }
+                ImportPlan::UpdateExisting {
+                    doc,
+                    existing_recipe_id,
+                } => {
+                    let existing = match candidates_by_id.get(&existing_recipe_id).cloned() {
+                        Some(found) => found,
+                        None => match self.get_recipe(&existing_recipe_id)? {
+                            Some(found) => found,
+                            None => {
+                                return Err(DbError::ImportConflictUnresolved {
+                                    existing_title: normalized_input.doc.title.clone(),
+                                    existing_recipe_id,
+                                });
+                            }
+                        },
+                    };
+                    normalized_input.doc = doc;
+                    // La valoración y el vínculo de variante son datos locales del usuario: se conservan.
+                    normalized_input.family_rating =
+                        raw_input.family_rating.or(existing.family_rating);
+                    normalized_input.variant_of_recipe_id = existing.variant_of_recipe_id.clone();
+
+                    candidates_by_id.insert(
+                        normalized_input.doc.id.clone(),
+                        preview_stored_recipe(&normalized_input),
+                    );
+                    plans.push(PlannedItem::WriteUpdate {
+                        input: normalized_input,
+                        existing: Box::new(existing),
+                    });
+                }
             }
         }
+
+        let tx = self.conn.transaction()?;
+        let mut outcomes = Vec::with_capacity(plans.len());
+
+        for plan in plans {
+            match plan {
+                PlannedItem::Immediate(outcome) => outcomes.push(outcome),
+                PlannedItem::WriteNew { mut input, kind } => {
+                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)?;
+                    let stored = Self::save_recipe_in_tx(&tx, &input)?;
+                    outcomes.push(match kind {
+                        WriteKind::New => ImportOutcome::SavedNew(stored),
+                        WriteKind::Variant => ImportOutcome::SavedAsVariant(stored),
+                    });
+                }
+                PlannedItem::WriteUpdate {
+                    mut input,
+                    existing,
+                } => {
+                    let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
+                    tx.execute(
+                        "INSERT INTO recipe_history (id, recipe_id, raw_json, shared_by, reason, replaced_at)
+                         VALUES (?1, ?2, ?3, ?4, 'import_update', ?5)",
+                        params![
+                            new_uuid_v7(),
+                            existing.doc.id,
+                            serde_json::to_string(&existing.doc)?,
+                            existing.shared_by,
+                            now,
+                        ],
+                    )?;
+                    regenerate_colliding_ingredient_ids(&tx, &mut input.doc)?;
+                    let stored = Self::save_recipe_in_tx(&tx, &input)?;
+                    outcomes.push(ImportOutcome::UpdatedExisting(stored));
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(outcomes)
     }
 
     /// Versiones anteriores de una receta, de la más reciente a la más antigua.
@@ -382,6 +491,29 @@ impl Database {
             }
         }
         Ok(candidates)
+    }
+}
+
+fn preview_stored_recipe(input: &SaveRecipeInput) -> StoredRecipe {
+    let now = input.timestamp_unix.unwrap_or(0);
+    StoredRecipe {
+        doc: input.doc.clone(),
+        slug: input.doc.slug(),
+        source_type: input.source_type,
+        source_url: input.source_url.clone(),
+        extraction_engine: input.extraction_engine,
+        total_minutes: input
+            .doc
+            .prep_minutes
+            .saturating_add(input.doc.cook_minutes),
+        dietary_flags: input.dietary_flags.clone(),
+        nutrition_per_serving_json: input.nutrition_per_serving_json.clone(),
+        times_cooked: 0,
+        family_rating: input.family_rating,
+        created_at: now,
+        updated_at: now,
+        shared_by: input.shared_by.clone(),
+        variant_of_recipe_id: input.variant_of_recipe_id.clone(),
     }
 }
 
@@ -941,5 +1073,83 @@ mod tests {
             .expect("recipe exists");
         assert_eq!(loaded.doc.ingredients.len(), 2);
         assert_ne!(loaded.doc.ingredients[0].id, loaded.doc.ingredients[1].id);
+    }
+
+    #[test]
+    fn batch_import_rolls_back_all_recipes_on_conflict_or_mid_write_failure() {
+        let mut db = Database::open_in_memory().expect("db");
+
+        let mut existing = croquetas();
+        existing.id = new_uuid_v7();
+        db.save_recipe(&SaveRecipeInput::from_doc(existing.clone()))
+            .expect("save existing");
+
+        let mut r1 = croquetas();
+        r1.id = new_uuid_v7();
+        r1.title = "Sopa castellana".to_string();
+
+        let mut r2_conflict = existing.clone();
+        r2_conflict.author_note = Some("Versión modificada".to_string());
+
+        let mut r3 = croquetas();
+        r3.id = new_uuid_v7();
+        r3.title = "Natillas de la abuela".to_string();
+
+        // 1. Conflicto sin resolver en la 2ª receta -> error y 0 recetas añadidas.
+        let err = db
+            .import_shared_recipes_batch(&[
+                (shared_input(r1.clone(), "Ana"), None),
+                (shared_input(r2_conflict.clone(), "Ana"), None),
+                (shared_input(r3.clone(), "Ana"), None),
+            ])
+            .expect_err("unresolved conflict must abort whole batch");
+        assert!(matches!(err, DbError::ImportConflictUnresolved { .. }));
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+        assert!(db.get_recipe(&r1.id).expect("get r1").is_none());
+        assert!(db.get_recipe(&r3.id).expect("get r3").is_none());
+
+        // 2. Fallo de escritura SQLite en mitad de lote (en la 2ª receta nueva) -> rollback completo.
+        let mut r2_new = croquetas();
+        r2_new.id = new_uuid_v7();
+        r2_new.title = "Fallo simulado".to_string();
+        db.connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_second_recipe
+                 BEFORE INSERT ON recipes
+                 WHEN NEW.title = 'Fallo simulado'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated write failure');
+                 END;",
+            )
+            .expect("create trigger");
+
+        let write_err = db
+            .import_shared_recipes_batch(&[
+                (shared_input(r1.clone(), "Ana"), None),
+                (shared_input(r2_new.clone(), "Ana"), None),
+                (shared_input(r3.clone(), "Ana"), None),
+            ])
+            .expect_err("mid-batch write failure must roll back transaction");
+        assert!(matches!(write_err, DbError::Sqlite(_)));
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+        assert!(db.get_recipe(&r1.id).expect("r1 rolled back").is_none());
+
+        db.connection()
+            .execute_batch("DROP TRIGGER temp.fail_second_recipe;")
+            .expect("drop trigger");
+
+        // 3. Reintento con resolución completa importa las 3 recetas una sola vez.
+        let outcomes = db
+            .import_shared_recipes_batch(&[
+                (shared_input(r1.clone(), "Ana"), None),
+                (
+                    shared_input(r2_conflict, "Ana"),
+                    Some(ImportResolution::SaveAsFamilyVariant),
+                ),
+                (shared_input(r3.clone(), "Ana"), None),
+            ])
+            .expect("retry succeeds atomically");
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(db.list_active_recipes().expect("list").len(), 4);
     }
 }
