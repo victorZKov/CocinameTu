@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 const OFL_FONT_LICENSES = [
-  'OFL-Fraunces.txt',
+  'OFL-Baloo2.txt',
   'OFL-PlusJakartaSans.txt',
   'OFL-JetBrainsMono.txt',
 ] as const;

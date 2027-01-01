@@ -12,11 +12,11 @@
 }
 
 @font-face {
-  font-family: 'Fraunces';
+  font-family: 'Baloo 2';
   font-style: normal;
-  font-weight: 500 800;
+  font-weight: 400 800;
   font-display: swap;
-  src: url('../../assets/fonts/fraunces-latin.woff2') format('woff2');
+  src: url('../../assets/fonts/baloo-2-latin.woff2') format('woff2');
 }
 
 @font-face {
@@ -62,7 +62,7 @@
   --color-saffron-ink: #7A5200;
 
   /* Tipografía local offline */
-  --font-display: 'Fraunces', 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-display: 'Baloo 2', 'Plus Jakarta Sans', system-ui, sans-serif;
   --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
 

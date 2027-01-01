@@ -46,7 +46,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
   --color-saffron-soft: #FFF9E6;
 
   /* Tipografía (Fuentes locales empaquetadas en assets, CERO llamadas a Google Fonts CDN por privacidad/offline) */
-  --font-display: 'Fraunces', 'Plus Jakarta Sans', system-ui, sans-serif;
+  --font-display: 'Baloo 2', 'Plus Jakarta Sans', system-ui, sans-serif;
   --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace; /* Para cronómetros y gramos */
 
@@ -63,7 +63,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 }
 ```
 
-> **Regla Offline-First para Fuentes:** Empaquetar los archivos `.woff2` (`Plus Jakarta Sans` y opcionalmente `Fraunces` para títulos editoriales) dentro de `apps/ui-shared/assets/fonts/`. Prohibido cargar fuentes desde servidores externos en tiempo de ejecución.
+> **Regla Offline-First para Fuentes:** Empaquetar los archivos `.woff2` (`Plus Jakarta Sans` y `Baloo 2` para títulos) dentro de `apps/ui-shared/assets/fonts/`. Prohibido cargar fuentes desde servidores externos en tiempo de ejecución.
 
 ---
 
