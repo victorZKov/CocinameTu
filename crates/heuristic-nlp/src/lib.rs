@@ -93,7 +93,7 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                     r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s]{2,35})\s*[:\-–]\s*(\d.*)$",
                 )?,
                 attached_qty_unit: Regex::new(
-                    r"(?i)^(\d+(?:[.,']\d+)?|\d+\s*/\s*\d+)([a-zA-Z]+\.?)(?:\s+(.*))?$",
+                    r"(?i)^(\d+(?:[.,']\d+)*|\d+\s*/\s*\d+)([a-zA-Z]+\.?)(?:\s+(.*))?$",
                 )?,
             })
         };
@@ -1039,14 +1039,45 @@ fn parse_spanish_number_token(raw: &str) -> Option<f64> {
         return None;
     }
 
-    // Decimal con coma o apóstrofo español ("1,5", "1'5")
-    let normalized = clean.replace([',', '\''], ".");
+    // Separador de miles español ("1.500", "1.250,5") o decimal con coma/apóstrofo ("1,5", "1'5")
+    let normalized = if is_thousands_separated_spanish(clean) {
+        clean.replace('.', "").replace([',', '\''], ".")
+    } else {
+        clean.replace([',', '\''], ".")
+    };
     let val: f64 = normalized.parse().ok()?;
     if val.is_finite() && val > 0.0 {
         Some(val)
     } else {
         None
     }
+}
+
+fn is_thousands_separated_spanish(s: &str) -> bool {
+    let int_part = match s.split_once([',', '\'']) {
+        Some((i, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            i
+        }
+        None => s,
+    };
+    let mut groups = int_part.split('.');
+    let Some(first) = groups.next() else {
+        return false;
+    };
+    if !(1..=3).contains(&first.len())
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || first.starts_with('0')
+    {
+        return false;
+    }
+    let rest: Vec<&str> = groups.collect();
+    !rest.is_empty()
+        && rest
+            .iter()
+            .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_leading_unit(tokens: &[&str]) -> (Option<MeasureUnit>, usize) {
@@ -1778,5 +1809,24 @@ mod tests {
         let cebolla = parse_ingredient_line("1/2 cebolla", &catalog).expect("parse cebolla");
         assert_eq!(cebolla.len(), 1);
         assert_eq!(cebolla[0].quantity_value, Some(0.5));
+    }
+
+    #[test]
+    fn dot_is_thousands_separator() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let qty = |linea: &str| -> Option<f64> {
+            parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0)
+                .quantity_value
+        };
+
+        assert_eq!(qty("1.500 g de patatas"), Some(1500.0));
+        assert_eq!(qty("1.000 g de harina"), Some(1000.0));
+        assert_eq!(qty("2.500 ml de caldo"), Some(2500.0));
+        assert_eq!(qty("1.250,5 g de harina"), Some(1250.5));
+        assert_eq!(qty("1.5 kg de patatas"), Some(1.5));
+        assert_eq!(qty("1,5 kg de patatas"), Some(1.5));
+        assert_eq!(qty("1'5 kg de patatas"), Some(1.5));
     }
 }
