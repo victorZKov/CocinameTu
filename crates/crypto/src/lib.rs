@@ -34,8 +34,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use qr_pairing::{
     approve_qr_session_from_mobile, build_qr_pairing_uri, encode_qr_svg_geometry, open_sync_delta,
     parse_qr_pairing_uri, render_qr_code_svg, seal_sync_delta, verify_revoke_secret,
-    MobileQrApprovalBundle, ParsedQrPairingUri, QrSvgGeometry, QrWebEphemeralSession,
-    SyncChannelKey, SyncDeltaPayloadV1, VerifiedWebSyncChannel, QR_PAIRING_URI_PREFIX,
+    MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret, QrSvgGeometry,
+    QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1, VerifiedWebSyncChannel,
+    QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
 };
 pub use recetario_domain::{ShareBundleV1, SharedRecipeEntry, SHARE_BUNDLE_VERSION_V1};
 pub use sharing::{
@@ -101,6 +102,12 @@ pub enum CryptoError {
 
     #[error("URI de emparejamiento QR inválida: {0}")]
     InvalidQrPairingUri(String),
+
+    #[error("la aprobación recibida no se ha creado a partir de este código QR")]
+    QrPairingSecretMismatch,
+
+    #[error("aprobación de código QR de una versión anterior del protocolo; hay que actualizar la aplicación")]
+    UnsupportedQrPairingVersion,
 
     #[error("clave pública o ciphertext post-cuántico X-Wing inválido")]
     InvalidXWingMaterial,

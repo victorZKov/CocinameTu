@@ -517,7 +517,9 @@ pub fn begin_qr_web_session_core(session_id: &str) -> Result<String, WasmWebErro
     Ok(serde_json::to_string(&out)?)
 }
 
-/// Completa el emparejamiento QR decapsulando `X-Wing` y verificando la firma híbrida `Ed25519 + ML-DSA-65`.
+/// Completa el emparejamiento QR: decapsula `X-Wing`, descifra la aprobación con la clave derivada
+/// del secreto del QR (una aprobación creada sin haber leído el QR se rechaza) y verifica la firma
+/// híbrida `Ed25519 + ML-DSA-65`.
 pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, WasmWebError> {
     let pending = PENDING_QR_SESSION
         .lock()

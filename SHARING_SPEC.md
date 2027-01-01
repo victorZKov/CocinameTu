@@ -56,7 +56,7 @@ pub struct SharedRecipeEntry {
   | Petición | Respuesta |
   |---|---|
   | `POST /v1/share?delete_hash=&public_hint_title=&ttl_seconds=` (cuerpo: paquete cifrado) | `201 { id, size_bytes, expires_at_unix, revocable, public_hint_title }`. Errores: `400`, `413` (más de 5 MB), `429` (más de 30 subidas por minuto desde una IP) y `507` (cuota de disco agotada) |
-  | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: public, max-age=86400, immutable`; `404` si no existe o caducó |
+  | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: no-store`; `404` si no existe, caducó o se anuló |
   | `DELETE /v1/share/{id}` con `X-Delete-Secret` | `204`; `403` si el secreto no coincide o el enlace se creó sin `delete_hash`; `404` |
   | `GET /s/{id}` | HTML de la web con las etiquetas OpenGraph. Nunca responde `404`, para no revelar si un identificador existe |
 
@@ -115,9 +115,10 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
 * **Protección del servidor propio (Anti-abuso):**
   * Límite estricto de cuerpo HTTP (`DefaultBodyLimit::max(5 * 1024 * 1024)` en `Axum`).
   * Cuota máxima total de disco configurable por variable de entorno (`MAX_STORAGE_GB=20`); si se alcanza, el servidor rechaza las subidas nuevas con `507` y no borra nada que no haya caducado.
-  * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP sale de `X-Forwarded-For`, por lo que el servidor debe estar detrás de un proxy inverso que fije esa cabecera.
+  * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP es la de la conexión cuando `RELAY_TRUSTED_PROXY_HOPS=0`, y en ese caso `X-Forwarded-For` se ignora porque la escribe quien hace la petición. Con `RELAY_TRUSTED_PROXY_HOPS=n` es el n-ésimo valor de `X-Forwarded-For` contando desde la derecha: cada proxy propio añade al final la dirección desde la que recibió la petición, así que solo esos `n` valores son fiables. Si la cabecera tiene menos de `n` valores o el valor no es una dirección IP, cuenta la dirección de la conexión.
+  * Los canales de sincronización con navegadores vinculados (`/v1/qr/session/{id}/approve` y `/v1/sync/{channel_id}`) viven solo en memoria y tienen límites propios: 256 MiB entre todos (`RELAY_SYNC_MAX_MEMORY_MB`; lo que no cabe recibe `507 sync_storage_full`), 16 MiB y 64 bloques por canal (se descartan los más antiguos), 10.000 canales (`507 sync_channel_limit_reached`), eliminación tras 30 días sin lecturas ni escrituras y 24 horas después de una revocación. Las dos rutas de escritura cuentan para el límite de 30 subidas por minuto. Una aprobación (`POST /v1/qr/session/{id}/approve`) solo crea el canal si la sesión QR existe, no ha caducado y no está ya aprobada; si el `channel_id` ya existe, activo o revocado, responde `409 channel_already_exists` y no modifica el canal.
   * Tarea periódica (`tokio::time::interval` cada 6 horas) que elimina de disco y de `index.sqlite` todo registro con `expires_at < now`.
-  * Cabeceras HTTP `Cache-Control: public, max-age=86400, immutable` en `GET /v1/share/{id}` para que el propio Nginx/Caddy sirva descargas repetidas de un grupo familiar grande sin carga.
+  * Todas las respuestas de `/v1/*` llevan `Cache-Control: no-store` (la de los PDF de imprenta, `private, no-store`): ni el navegador ni el proxy inverso las conservan. Así un enlace anulado o caducado deja de descargarse en cuanto el servidor lo sabe, y un navegador vinculado recibe siempre la lista de cambios actual. El coste es que cada apertura de un enlace vuelve a descargar el paquete cifrado.
 * **Variables de entorno del servidor:**
 
   | Variable | Por defecto | Efecto |
@@ -131,6 +132,8 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   | `PRINT_CHECKOUT_BASE_URL` | — | Si está definida, activa el checkout alojado de imprenta (§7) |
   | `PRINT_CHECKOUT_MERCHANT_ID` | — | Identificador de comercio que se añade a la URL de checkout |
   | `PRINT_MAX_PDF_MB` | `64` | Tamaño máximo de cada PDF de imprenta |
+  | `RELAY_SYNC_MAX_MEMORY_MB` | `256` | Memoria máxima para los blobs de los canales de sincronización |
+  | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Proxies inversos propios delante del servidor, de 0 a 8; decide de dónde sale la IP de los límites de peticiones |
 
   Un valor presente pero no válido detiene el arranque con un mensaje de error.
 * **Sin migración del formato anterior.** Un `DATA_DIR` creado antes de la Fase 7 (`shares/{id}.json`) no se lee.
@@ -187,4 +190,7 @@ Al abrir un enlace `/s/{id}#key`, escanear un QR `COCINA1:` o abrir un archivo `
 
 * `HostedCheckoutPrintProvider` (`crates/relay-server/src/print.rs`) se activa con `PRINT_CHECKOUT_BASE_URL`. `POST /v1/print/checkout` registra el pedido con los SHA-256 declarados de los dos PDF y devuelve la URL de checkout del proveedor, que recibe las URL temporales de los PDF y los datos físicos del libro (páginas, encuadernación, formato, copias y país). El servidor no guarda direcciones ni datos de pago.
 * `PUT /v1/print/files/{order_id}/{interior|cover}.pdf` acepta cada PDF solo si empieza por `%PDF-` y su SHA-256 coincide con el declarado; `GET` de la misma ruta lo sirve durante 72 horas.
+  * Antes de leer el cuerpo, el servidor comprueba, por este orden: el límite de subidas por dirección (`429`), que la petición declara su tamaño con `Content-Length` (`411 content_length_required`; no se admite `Transfer-Encoding: chunked`), que ese tamaño no supera el máximo del PDF (`413 pdf_too_large`) y que el pedido existe (`404 print_order_not_found`). Una petición que falla cualquiera de estas comprobaciones se rechaza sin que el servidor reserve memoria para el PDF.
+  * Se leen como mucho 2 PDF a la vez. La tercera subida simultánea recibe `503 print_upload_busy` con `Retry-After: 30`.
+  * Cada subida tiene 10 minutos para completarse; pasado ese tiempo el servidor responde `408 upload_timeout` y libera el hueco. Un cuerpo más corto o más largo que el tamaño declarado recibe `400 body_length_mismatch`.
 * **Pendiente.** Los nombres de los parámetros de la URL de checkout son genéricos y no están contrastados con la API de ningún proveedor real. La app todavía muestra el presupuesto del estimador local; conectar el botón «Enviar a imprimir» con este flujo requiere elegir proveedor y verificar su contrato. La descarga gratuita de los PDF de imprenta sigue siendo el primer botón del Estudio del Libro.

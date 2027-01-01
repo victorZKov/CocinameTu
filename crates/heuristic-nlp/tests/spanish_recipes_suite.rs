@@ -977,7 +977,11 @@ fn prep_plus_cook_does_not_overflow() {
         &catalog,
     )
     .expect("receta");
-    assert_eq!(doc.cook_minutes, 65_520);
+    // 1092 horas son 65.520 minutos y la preparación estimada son 16: la suma (65.536) no cabe en
+    // el total de la receta, así que la cocción se reduce en un minuto.
+    assert_eq!(doc.prep_minutes, 16);
+    assert_eq!(doc.cook_minutes, 65_519);
+    assert_eq!(doc.validate(), Ok(()));
 }
 
 #[test]

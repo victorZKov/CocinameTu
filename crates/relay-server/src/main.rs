@@ -13,11 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, spawn_periodic_purge, validate_static_dir, BlindStorage,
-    FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter,
-    LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub, RelayAppState,
-    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
-    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    build_relay_router, spawn_periodic_purge, spawn_periodic_sync_purge, validate_static_dir,
+    BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage,
+    IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub,
+    RelayAppState, SyncLimits, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_PRINT_FILE_MAX_BYTES,
+    DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_MAX_TOTAL_BYTES,
+    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -26,6 +28,8 @@ const DEFAULT_PUBLIC_BASE_URL: &str = "https://cocinametu.es";
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 20;
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Tope de `RELAY_TRUSTED_PROXY_HOPS`: una cadena más larga indica un error de configuración.
+const MAX_TRUSTED_PROXY_HOPS: usize = 8;
 
 /// Configuración del relay leída de variables de entorno.
 struct RelayConfig {
@@ -39,6 +43,8 @@ struct RelayConfig {
     print_checkout_merchant_id: Option<String>,
     public_base_url: String,
     shutdown_timeout: Duration,
+    trusted_proxy_hops: usize,
+    sync_max_total_bytes: usize,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -103,6 +109,19 @@ fn load_config() -> Result<RelayConfig, String> {
         validate_static_dir(dir)?;
     }
 
+    let trusted_proxy_hops = parse_env::<usize>("RELAY_TRUSTED_PROXY_HOPS")?.unwrap_or(0);
+    if trusted_proxy_hops > MAX_TRUSTED_PROXY_HOPS {
+        return Err(format!(
+            "RELAY_TRUSTED_PROXY_HOPS debe estar entre 0 y {MAX_TRUSTED_PROXY_HOPS} (recibido {trusted_proxy_hops})"
+        ));
+    }
+
+    let sync_max_total_bytes = match parse_env::<usize>("RELAY_SYNC_MAX_MEMORY_MB")? {
+        None => DEFAULT_SYNC_MAX_TOTAL_BYTES,
+        Some(0) => return Err("RELAY_SYNC_MAX_MEMORY_MB debe ser mayor que 0".to_string()),
+        Some(megabytes) => megabytes.saturating_mul(BYTES_PER_MIB),
+    };
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
@@ -115,6 +134,8 @@ fn load_config() -> Result<RelayConfig, String> {
         public_base_url: non_empty_env("RELAY_PUBLIC_BASE_URL")
             .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
         shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
+        trusted_proxy_hops,
+        sync_max_total_bytes,
     })
 }
 
@@ -216,12 +237,22 @@ async fn main() -> ExitCode {
     // Purga de caducados: una pasada al arrancar y después cada 6 horas.
     let purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
 
+    // Los canales de sincronización viven en memoria: tienen su propio presupuesto y su propia purga.
+    let qr_hub = Arc::new(QrSyncHub::with_limits(
+        Duration::from_secs(DEFAULT_QR_SESSION_TTL_SECONDS),
+        SyncLimits {
+            max_total_bytes: config.sync_max_total_bytes,
+            ..SyncLimits::default()
+        },
+    ));
+    let sync_purge_task = spawn_periodic_sync_purge(Arc::clone(&qr_hub), SYNC_PURGE_INTERVAL);
+
     let state = RelayAppState {
         storage,
         print_provider,
         rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
-        qr_hub: Arc::new(QrSyncHub::default()),
+        qr_hub: Arc::clone(&qr_hub),
         static_dir: config.static_dir,
         share_ttl_seconds: config.share_ttl_seconds,
         upload_rate_limiter: Arc::new(IpRateLimiter::new(
@@ -229,6 +260,11 @@ async fn main() -> ExitCode {
             Duration::from_secs(60),
         )),
         print_file_max_bytes: config.print_file_max_bytes,
+        trusted_proxy_hops: config.trusted_proxy_hops,
+        print_upload_slots: Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_CONCURRENT_PRINT_UPLOADS,
+        )),
+        print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
     };
 
     let app = build_relay_router(state);
@@ -246,9 +282,21 @@ async fn main() -> ExitCode {
         bound_addr,
         config.share_ttl_seconds / 86_400
     );
+    if config.trusted_proxy_hops == 0 {
+        println!(
+            "Límites de tasa por dirección del socket (RELAY_TRUSTED_PROXY_HOPS=0): X-Forwarded-For se ignora"
+        );
+    } else {
+        println!(
+            "Límites de tasa por X-Forwarded-For: se confía en {} proxy(s) inverso(s) delante del servidor",
+            config.trusted_proxy_hops
+        );
+    }
 
+    // `ConnectInfo` da a los manejadores la dirección del socket, que es la base de los límites de tasa.
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut serve_fut = std::pin::pin!(axum::serve(listener, app)
+    let mut serve_fut = std::pin::pin!(axum::serve(listener, service)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
         })
@@ -291,5 +339,6 @@ async fn main() -> ExitCode {
     };
 
     purge_task.abort();
+    sync_purge_task.abort();
     exit_code
 }

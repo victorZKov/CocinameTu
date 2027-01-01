@@ -87,11 +87,15 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     assert!(started
         .qr_uri
         .starts_with("cocinametu://pair?s=qrs-cocinametu-e2e01&h="));
+    // Con el secreto de emparejamiento (`&c=`, 25 caracteres más) el QR sigue siendo de baja
+    // densidad: versión 7, 45 módulos por lado más el borde de 2.
+    assert!(started.qr_uri.contains("&c="));
     assert!(
-        started.qr_uri.len() < 110,
+        started.qr_uri.len() < 125,
         "el QR debe ser de muy baja densidad visual"
     );
     assert!(started.qr_view_box_size > 20);
+    assert!(started.qr_view_box_size <= 49);
     assert!(started.qr_path_d.starts_with('M'));
 
     let create_req = CreateQrSessionRequest {
@@ -457,6 +461,80 @@ async fn phase6_qr_mitm_blake3_mismatch_aborts_immediately() {
     destroy_web_session_core();
 }
 
+/// El secreto `c` del QR solo se muestra en pantalla: ni el alta de la sesión ni la aprobación lo
+/// llevan, así que el relay no puede fabricar una aprobación que el navegador acepte.
+#[tokio::test]
+async fn relay_never_receives_qr_secret() {
+    let _guard = wasm_session_test_lock().lock().await;
+    destroy_web_session_core();
+
+    let started_json =
+        begin_qr_web_session_core("qrs-secreto-fuera-relay").expect("iniciar sesión QR");
+    let started: WasmQrSessionStarted =
+        serde_json::from_str(&started_json).expect("JSON de sesión QR");
+    let parsed_qr = parse_qr_pairing_uri(&started.qr_uri).expect("URI QR válida");
+    let secret_b64 = parsed_qr.pairing_secret.to_base64url();
+    let secret_raw = decode_base64url(&secret_b64).expect("secreto en Base64URL");
+    assert!(started.qr_uri.ends_with(&format!("&c={secret_b64}")));
+
+    // Los campos que el navegador envía al relay no contienen el secreto.
+    for sent_to_relay in [
+        &started.session_id,
+        &started.xwing_pubkey_b64,
+        &started.pk_hash_b64,
+    ] {
+        assert!(!sent_to_relay.contains(&secret_b64));
+    }
+    let create_body = serde_json::to_string(&CreateQrSessionRequest {
+        session_id: Some(started.session_id.clone()),
+        xwing_pubkey_b64: started.xwing_pubkey_b64.clone(),
+    })
+    .expect("cuerpo de POST /v1/qr/session");
+    assert!(!create_body.contains(&secret_b64));
+
+    // El cuerpo de la aprobación que envía el móvil tampoco.
+    let fetched_pk = decode_base64url(&started.xwing_pubkey_b64).expect("pk_web");
+    let mobile_identity = HybridSigningKeypair::generate().expect("identidad móvil");
+    let approval = approve_qr_session_from_mobile(
+        &parsed_qr,
+        &fetched_pk,
+        &mobile_identity,
+        "ch-secreto-fuera-relay",
+        "Móvil Familiar",
+    )
+    .expect("aprobación");
+    let approve_body = serde_json::to_string(&ApproveQrSessionRequest {
+        channel_id: approval.channel_id.clone(),
+        revoke_token_hash_b64: approval.revoke_token_hash_b64.clone(),
+        sealed_handshake_b64: encode_base64url(&approval.sealed_handshake),
+        initial_sync_blob_b64: None,
+    })
+    .expect("cuerpo de POST /v1/qr/session/{id}/approve");
+    assert!(!approve_body.contains(&secret_b64));
+    assert!(!approval
+        .sealed_handshake
+        .windows(secret_raw.len())
+        .any(|window| window == secret_raw.as_slice()));
+
+    // Con lo que sí recibe (`session_id` y `pk_web`), el relay no consigue una aprobación válida:
+    // tiene que inventarse el secreto.
+    let forged_uri = started.qr_uri.replace(
+        &format!("&c={secret_b64}"),
+        &format!("&c={}", encode_base64url(&[0x5a_u8; 16])),
+    );
+    let forged_qr = parse_qr_pairing_uri(&forged_uri).expect("URI fabricada por el relay");
+    let forged = approve_qr_session_from_mobile(
+        &forged_qr,
+        &fetched_pk,
+        &HybridSigningKeypair::generate().expect("identidad del relay"),
+        "ch-del-relay",
+        "Móvil Familiar",
+    )
+    .expect("sobre fabricado");
+    assert!(complete_qr_web_session_core(&forged.sealed_handshake).is_err());
+    destroy_web_session_core();
+}
+
 #[tokio::test]
 async fn phase6_static_spa_routes_and_strict_security_headers() {
     let tmp_dir = std::env::temp_dir().join(format!("cocinametu_static_test_{}", new_uuid_v7()));
@@ -573,6 +651,9 @@ async fn rate_limited_response_carries_security_headers() {
     let state = RelayAppState {
         rate_limiter: Arc::new(IpRateLimiter::new(1, Duration::from_secs(60))),
         max_blob_bytes: 128,
+        // Las peticiones de esta prueba se distinguen por `X-Forwarded-For`, que solo cuenta
+        // cuando el servidor declara un proxy de confianza delante.
+        trusted_proxy_hops: 1,
         ..RelayAppState::new_in_memory()
     };
     let app = build_relay_router(state);

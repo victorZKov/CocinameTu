@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,6 +22,68 @@ use crate::{current_unix_seconds, is_safe_identifier, json_error, RelayAppState}
 
 /// TTL estricto por defecto para sesiones QR efímeras en memoria (`120` segundos, `SPEC.md` §10).
 pub const DEFAULT_QR_SESSION_TTL_SECONDS: u64 = 120;
+/// Memoria que pueden ocupar los blobs cifrados de todos los canales de sincronización (256 MiB).
+pub const DEFAULT_SYNC_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Bytes de blobs cifrados que conserva un canal (16 MiB).
+pub const DEFAULT_SYNC_MAX_CHANNEL_BYTES: usize = 16 * 1024 * 1024;
+/// Canales de sincronización registrados a la vez.
+pub const DEFAULT_SYNC_MAX_CHANNELS: usize = 10_000;
+/// Un canal sin lecturas ni escrituras durante 30 días se elimina.
+pub const DEFAULT_SYNC_CHANNEL_IDLE_TTL: Duration = Duration::from_secs(30 * 86_400);
+/// Un canal revocado responde `410` durante 24 horas y después se elimina.
+pub const DEFAULT_SYNC_REVOKED_CHANNEL_TTL: Duration = Duration::from_secs(86_400);
+/// Intervalo de la purga periódica de canales de sincronización caducados.
+pub const SYNC_PURGE_INTERVAL: Duration = Duration::from_secs(3600);
+/// Bloques cifrados que conserva un canal, además del tope en bytes.
+const SYNC_MAX_DELTAS_PER_CHANNEL: usize = 64;
+
+/// Límites de memoria y de vida de los canales de sincronización, que solo existen en memoria.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncLimits {
+    /// Bytes de blobs cifrados que pueden sumar todos los canales. Lo que no cabe se rechaza con `507`.
+    pub max_total_bytes: usize,
+    /// Bytes de blobs cifrados que conserva un canal; al superarlos se descartan los más antiguos.
+    pub max_channel_bytes: usize,
+    /// Número máximo de canales registrados a la vez.
+    pub max_channels: usize,
+    /// Un canal sin lecturas ni escrituras durante este tiempo se elimina.
+    pub idle_ttl: Duration,
+    /// Tiempo que un canal revocado sigue respondiendo `410` antes de eliminarse.
+    pub revoked_ttl: Duration,
+}
+
+impl Default for SyncLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: DEFAULT_SYNC_MAX_TOTAL_BYTES,
+            max_channel_bytes: DEFAULT_SYNC_MAX_CHANNEL_BYTES,
+            max_channels: DEFAULT_SYNC_MAX_CHANNELS,
+            idle_ttl: DEFAULT_SYNC_CHANNEL_IDLE_TTL,
+            revoked_ttl: DEFAULT_SYNC_REVOKED_CHANNEL_TTL,
+        }
+    }
+}
+
+/// Motivo por el que el almacén de canales rechaza una operación.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SyncStoreError {
+    #[error("canal de sincronización no registrado")]
+    ChannelNotFound,
+    #[error("canal de sincronización revocado")]
+    ChannelRevoked,
+    #[error("el blob supera los bytes que conserva un canal")]
+    BlobTooLargeForChannel,
+    #[error("presupuesto de memoria de sincronización agotado")]
+    StorageFull,
+    #[error("número máximo de canales de sincronización alcanzado")]
+    ChannelLimitReached,
+    #[error("ya existe un canal de sincronización con ese identificador")]
+    ChannelAlreadyExists,
+    #[error("secreto de revocación inválido")]
+    InvalidRevokeSecret,
+    #[error("almacén de canales bloqueado por un fallo anterior")]
+    Poisoned,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QrPairedNotification {
@@ -45,22 +107,219 @@ struct EphemeralQrEntry {
 #[derive(Debug, Clone)]
 struct StoredSyncDelta {
     seq: u64,
-    opaque_blob: Vec<u8>,
+    opaque_blob: Bytes,
     created_at_unix: i64,
 }
 
 struct SyncChannelEntry {
     revoke_token_hash_b64: String,
-    revoked: bool,
+    /// Instante de la revocación; `None` mientras el canal está activo.
+    revoked_at: Option<Instant>,
     next_seq: u64,
-    deltas: Vec<StoredSyncDelta>,
+    deltas: VecDeque<StoredSyncDelta>,
+    /// Suma de los bytes de `deltas`.
+    stored_bytes: usize,
+    /// Última lectura o escritura; decide la caducidad por inactividad.
+    last_activity: Instant,
+}
+
+/// Canales de sincronización y la suma de los bytes que guardan. Todas las operaciones mantienen
+/// `total_bytes` igual a la suma de `stored_bytes` de los canales.
+#[derive(Default)]
+struct SyncChannelStore {
+    channels: HashMap<String, SyncChannelEntry>,
+    total_bytes: usize,
+}
+
+impl SyncChannelStore {
+    /// Elimina los canales inactivos y los revocados cuyo plazo ha vencido. Devuelve cuántos.
+    fn purge(&mut self, limits: &SyncLimits, now: Instant) -> usize {
+        let before = self.channels.len();
+        let mut freed = 0_usize;
+        self.channels.retain(|_, ch| {
+            let expired = match ch.revoked_at {
+                Some(at) => now.saturating_duration_since(at) >= limits.revoked_ttl,
+                None => now.saturating_duration_since(ch.last_activity) >= limits.idle_ttl,
+            };
+            if expired {
+                freed = freed.saturating_add(ch.stored_bytes);
+            }
+            !expired
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        before.saturating_sub(self.channels.len())
+    }
+
+    /// Registra un canal nuevo con su snapshot inicial opcional. Un identificador que ya existe,
+    /// esté el canal activo o revocado, se rechaza sin modificar la entrada: así nadie puede
+    /// sustituir el hash de revocación, vaciar la cola ni reactivar un canal revocado.
+    fn register(
+        &mut self,
+        limits: &SyncLimits,
+        channel_id: String,
+        revoke_token_hash_b64: String,
+        initial_blob: Option<Bytes>,
+        now: Instant,
+    ) -> Result<Option<u64>, SyncStoreError> {
+        let incoming = initial_blob.as_ref().map_or(0, Bytes::len);
+        if incoming > limits.max_channel_bytes {
+            return Err(SyncStoreError::BlobTooLargeForChannel);
+        }
+        if self.channels.contains_key(&channel_id) {
+            return Err(SyncStoreError::ChannelAlreadyExists);
+        }
+        if self.channels.len() >= limits.max_channels {
+            self.purge(limits, now);
+        }
+        if self.channels.len() >= limits.max_channels {
+            return Err(SyncStoreError::ChannelLimitReached);
+        }
+        let total_after = self.total_bytes.saturating_add(incoming);
+        if total_after > limits.max_total_bytes {
+            return Err(SyncStoreError::StorageFull);
+        }
+
+        let mut deltas = VecDeque::new();
+        let mut next_seq = 1_u64;
+        let mut initial_seq = None;
+        if let Some(blob) = initial_blob {
+            deltas.push_back(StoredSyncDelta {
+                seq: 1,
+                opaque_blob: blob,
+                created_at_unix: current_unix_seconds(),
+            });
+            next_seq = 2;
+            initial_seq = Some(1);
+        }
+        self.channels.insert(
+            channel_id,
+            SyncChannelEntry {
+                revoke_token_hash_b64,
+                revoked_at: None,
+                next_seq,
+                deltas,
+                stored_bytes: incoming,
+                last_activity: now,
+            },
+        );
+        self.total_bytes = total_after;
+        Ok(initial_seq)
+    }
+
+    /// Añade un blob a un canal. Antes descarta los bloques más antiguos del propio canal que hagan
+    /// falta para respetar sus topes; si aun así no cabe en el presupuesto global, no cambia nada.
+    fn push(
+        &mut self,
+        limits: &SyncLimits,
+        channel_id: &str,
+        blob: Bytes,
+        now: Instant,
+    ) -> Result<u64, SyncStoreError> {
+        let ch = self
+            .channels
+            .get_mut(channel_id)
+            .ok_or(SyncStoreError::ChannelNotFound)?;
+        if ch.revoked_at.is_some() {
+            return Err(SyncStoreError::ChannelRevoked);
+        }
+        let incoming = blob.len();
+        if incoming > limits.max_channel_bytes {
+            return Err(SyncStoreError::BlobTooLargeForChannel);
+        }
+
+        let mut evict = 0_usize;
+        let mut freed = 0_usize;
+        for delta in &ch.deltas {
+            let remaining = ch.deltas.len().saturating_sub(evict);
+            let bytes_after = ch
+                .stored_bytes
+                .saturating_sub(freed)
+                .saturating_add(incoming);
+            if remaining < SYNC_MAX_DELTAS_PER_CHANNEL && bytes_after <= limits.max_channel_bytes {
+                break;
+            }
+            freed = freed.saturating_add(delta.opaque_blob.len());
+            evict = evict.saturating_add(1);
+        }
+        let total_after = self
+            .total_bytes
+            .saturating_sub(freed)
+            .saturating_add(incoming);
+        if total_after > limits.max_total_bytes {
+            return Err(SyncStoreError::StorageFull);
+        }
+
+        ch.deltas.drain(..evict);
+        let seq = ch.next_seq;
+        ch.next_seq = ch.next_seq.saturating_add(1);
+        ch.deltas.push_back(StoredSyncDelta {
+            seq,
+            opaque_blob: blob,
+            created_at_unix: current_unix_seconds(),
+        });
+        ch.stored_bytes = ch
+            .stored_bytes
+            .saturating_sub(freed)
+            .saturating_add(incoming);
+        ch.last_activity = now;
+        self.total_bytes = total_after;
+        Ok(seq)
+    }
+
+    /// Devuelve el último número de secuencia y los bloques posteriores a `after_seq`.
+    fn fetch(
+        &mut self,
+        channel_id: &str,
+        after_seq: u64,
+        now: Instant,
+    ) -> Result<(u64, Vec<StoredSyncDelta>), SyncStoreError> {
+        let ch = self
+            .channels
+            .get_mut(channel_id)
+            .ok_or(SyncStoreError::ChannelNotFound)?;
+        if ch.revoked_at.is_some() {
+            return Err(SyncStoreError::ChannelRevoked);
+        }
+        ch.last_activity = now;
+        let pending = ch
+            .deltas
+            .iter()
+            .filter(|delta| delta.seq > after_seq)
+            .cloned()
+            .collect();
+        Ok((ch.next_seq.saturating_sub(1), pending))
+    }
+
+    /// Marca el canal como revocado si el secreto coincide y libera sus bloques.
+    fn revoke(
+        &mut self,
+        channel_id: &str,
+        secret_b64: &str,
+        now: Instant,
+    ) -> Result<(), SyncStoreError> {
+        let ch = self
+            .channels
+            .get_mut(channel_id)
+            .ok_or(SyncStoreError::ChannelNotFound)?;
+        if !verify_revoke_secret(secret_b64, &ch.revoke_token_hash_b64) {
+            return Err(SyncStoreError::InvalidRevokeSecret);
+        }
+        if ch.revoked_at.is_none() {
+            ch.revoked_at = Some(now);
+        }
+        ch.deltas.clear();
+        self.total_bytes = self.total_bytes.saturating_sub(ch.stored_bytes);
+        ch.stored_bytes = 0;
+        Ok(())
+    }
 }
 
 /// Coordinador en memoria de sesiones QR efímeras (`TTL = 120s`) y canales de sincronización diferencial opacos.
 pub struct QrSyncHub {
     qr_ttl: Duration,
+    sync_limits: SyncLimits,
     sessions: Mutex<HashMap<String, EphemeralQrEntry>>,
-    channels: Mutex<HashMap<String, SyncChannelEntry>>,
+    channels: Mutex<SyncChannelStore>,
 }
 
 impl Default for QrSyncHub {
@@ -71,15 +330,98 @@ impl Default for QrSyncHub {
 
 impl QrSyncHub {
     pub fn new(qr_ttl: Duration) -> Self {
+        Self::with_limits(qr_ttl, SyncLimits::default())
+    }
+
+    /// Coordinador con límites propios para los canales de sincronización.
+    pub fn with_limits(qr_ttl: Duration, sync_limits: SyncLimits) -> Self {
         Self {
             qr_ttl,
+            sync_limits,
             sessions: Mutex::new(HashMap::new()),
-            channels: Mutex::new(HashMap::new()),
+            channels: Mutex::new(SyncChannelStore::default()),
         }
     }
 
     pub const fn ttl_seconds(&self) -> u64 {
         self.qr_ttl.as_secs()
+    }
+
+    pub const fn sync_limits(&self) -> SyncLimits {
+        self.sync_limits
+    }
+
+    /// Bytes de blobs cifrados que guardan ahora todos los canales.
+    pub fn stored_sync_bytes(&self) -> usize {
+        self.channels.lock().map_or(0, |store| store.total_bytes)
+    }
+
+    /// Canales registrados ahora, incluidos los revocados que aún no se han eliminado.
+    pub fn sync_channel_count(&self) -> usize {
+        self.channels.lock().map_or(0, |store| store.channels.len())
+    }
+
+    /// Elimina los canales inactivos y los revocados cuyo plazo ha vencido en el instante `now`.
+    /// Devuelve cuántos se han eliminado.
+    pub fn purge_sync_channels(&self, now: Instant) -> usize {
+        self.channels
+            .lock()
+            .map_or(0, |mut store| store.purge(&self.sync_limits, now))
+    }
+
+    fn register_channel(
+        &self,
+        channel_id: String,
+        revoke_token_hash_b64: String,
+        initial_blob: Option<Bytes>,
+        now: Instant,
+    ) -> Result<Option<u64>, SyncStoreError> {
+        self.channels
+            .lock()
+            .map_err(|_| SyncStoreError::Poisoned)?
+            .register(
+                &self.sync_limits,
+                channel_id,
+                revoke_token_hash_b64,
+                initial_blob,
+                now,
+            )
+    }
+
+    fn push_delta(
+        &self,
+        channel_id: &str,
+        blob: Bytes,
+        now: Instant,
+    ) -> Result<u64, SyncStoreError> {
+        self.channels
+            .lock()
+            .map_err(|_| SyncStoreError::Poisoned)?
+            .push(&self.sync_limits, channel_id, blob, now)
+    }
+
+    fn fetch_deltas(
+        &self,
+        channel_id: &str,
+        after_seq: u64,
+        now: Instant,
+    ) -> Result<(u64, Vec<StoredSyncDelta>), SyncStoreError> {
+        self.channels
+            .lock()
+            .map_err(|_| SyncStoreError::Poisoned)?
+            .fetch(channel_id, after_seq, now)
+    }
+
+    fn revoke_channel(
+        &self,
+        channel_id: &str,
+        secret_b64: &str,
+        now: Instant,
+    ) -> Result<(), SyncStoreError> {
+        self.channels
+            .lock()
+            .map_err(|_| SyncStoreError::Poisoned)?
+            .revoke(channel_id, secret_b64, now)
     }
 
     fn purge_expired(map: &mut HashMap<String, EphemeralQrEntry>) {
@@ -164,6 +506,52 @@ pub struct RevokeSyncChannelResponse {
     pub revoked: bool,
 }
 
+/// Traduce un error del almacén de canales a respuesta HTTP.
+fn sync_store_error_response(err: SyncStoreError) -> Response {
+    match err {
+        SyncStoreError::ChannelNotFound => json_error(
+            StatusCode::NOT_FOUND,
+            "channel_not_found",
+            "canal de sincronización no registrado",
+        ),
+        SyncStoreError::ChannelRevoked => json_error(
+            StatusCode::GONE,
+            "channel_revoked",
+            "este navegador fue desvinculado desde la app móvil",
+        ),
+        SyncStoreError::BlobTooLargeForChannel => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "delta_too_large",
+            "el blob cifrado supera el tamaño que conserva un canal de sincronización",
+        ),
+        SyncStoreError::StorageFull => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "sync_storage_full",
+            "el servidor no tiene memoria libre para más datos de sincronización; inténtalo más tarde",
+        ),
+        SyncStoreError::ChannelAlreadyExists => json_error(
+            StatusCode::CONFLICT,
+            "channel_already_exists",
+            "ya existe un canal de sincronización con ese identificador",
+        ),
+        SyncStoreError::ChannelLimitReached => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "sync_channel_limit_reached",
+            "el servidor ha alcanzado el número máximo de navegadores vinculados; inténtalo más tarde",
+        ),
+        SyncStoreError::InvalidRevokeSecret => json_error(
+            StatusCode::FORBIDDEN,
+            "invalid_revoke_secret",
+            "secreto de revocación inválido",
+        ),
+        SyncStoreError::Poisoned => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lock_error",
+            "error interno",
+        ),
+    }
+}
+
 /// `POST /v1/qr/session` — Registra `pk_web` (`1.216` B) en memoria con `TTL` estricto de 120s.
 pub async fn handle_create_qr_session(
     State(state): State<RelayAppState>,
@@ -209,6 +597,16 @@ pub async fn handle_create_qr_session(
         );
     };
     QrSyncHub::purge_expired(&mut guard);
+
+    // Un identificador en uso no se vuelve a registrar: sustituir la sesión cambiaría la clave
+    // pública que descarga el móvil y dejaría sin aviso al navegador que espera en `/stream`.
+    if guard.contains_key(&session_id) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "qr_session_already_exists",
+            "ya hay una sesión QR activa con ese identificador",
+        );
+    }
 
     let (tx, _rx) = watch::channel(QrSessionLifecycle::Pending);
     let expires_at = Instant::now() + state.qr_hub.qr_ttl;
@@ -319,7 +717,7 @@ pub async fn handle_approve_qr_session(
         );
     }
 
-    let mut initial_blob_opt: Option<Vec<u8>> = None;
+    let mut initial_blob_opt: Option<Bytes> = None;
     if let Some(ref blob_b64) = req.initial_sync_blob_b64 {
         let Ok(raw_blob) = decode_base64url(blob_b64) else {
             return json_error(
@@ -335,43 +733,13 @@ pub async fn handle_approve_qr_session(
                 "tamaño de snapshot cifrado fuera de límites",
             );
         }
-        initial_blob_opt = Some(raw_blob);
+        initial_blob_opt = Some(Bytes::from(raw_blob));
     }
 
-    // 1. Registrar canal de sincronización y snapshot inicial opaco
-    let initial_seq = {
-        let Ok(mut ch_guard) = state.qr_hub.channels.lock() else {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "lock_error",
-                "error interno",
-            );
-        };
-        let mut deltas = Vec::new();
-        let mut next_seq = 1_u64;
-        let mut out_seq = None;
-        if let Some(blob) = initial_blob_opt {
-            deltas.push(StoredSyncDelta {
-                seq: 1,
-                opaque_blob: blob,
-                created_at_unix: current_unix_seconds(),
-            });
-            next_seq = 2;
-            out_seq = Some(1);
-        }
-        ch_guard.insert(
-            req.channel_id.clone(),
-            SyncChannelEntry {
-                revoke_token_hash_b64: req.revoke_token_hash_b64,
-                revoked: false,
-                next_seq,
-                deltas,
-            },
-        );
-        out_seq
-    };
-
-    // 2. Notificar en tiempo real al navegador suscrito en /stream y limpiar pk_web de un solo uso
+    // La sesión se comprueba antes de tocar los canales, y el canal se registra con el cerrojo de
+    // sesiones tomado (orden fijo: sesiones y después canales). Una aprobación para una sesión que
+    // no existe, ha caducado o ya está aprobada no deja ningún canal creado.
+    let initial_seq;
     {
         let Ok(mut s_guard) = state.qr_hub.sessions.lock() else {
             return json_error(
@@ -395,6 +763,19 @@ pub async fn handle_approve_qr_session(
                 "sesión QR ya aprobada previamente",
             );
         }
+
+        // 1. Registrar el canal de sincronización y el snapshot inicial opaco
+        initial_seq = match state.qr_hub.register_channel(
+            req.channel_id.clone(),
+            req.revoke_token_hash_b64,
+            initial_blob_opt,
+            Instant::now(),
+        ) {
+            Ok(seq) => seq,
+            Err(err) => return sync_store_error_response(err),
+        };
+
+        // 2. Notificar en tiempo real al navegador suscrito en /stream y limpiar pk_web de un solo uso
         entry.xwing_pubkey = None;
         let _ = entry
             .tx
@@ -565,41 +946,11 @@ pub async fn handle_post_sync_delta(
         );
     }
 
-    let Ok(mut guard) = state.qr_hub.channels.lock() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "lock_error",
-            "error interno",
-        );
-    };
-    let Some(ch) = guard.get_mut(&channel_id) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "canal de sincronización no registrado",
-        );
-    };
-    if ch.revoked {
-        return json_error(
-            StatusCode::GONE,
-            "channel_revoked",
-            "este navegador fue desvinculado desde la app móvil",
-        );
-    }
-
-    let seq = ch.next_seq;
-    ch.next_seq = ch.next_seq.saturating_add(1);
     let size_bytes = body.len();
-    ch.deltas.push(StoredSyncDelta {
-        seq,
-        opaque_blob: body.to_vec(),
-        created_at_unix: current_unix_seconds(),
-    });
-    // Mantener cola acotada en memoria (últimos 64 deltas efímeros)
-    if ch.deltas.len() > 64 {
-        let excess = ch.deltas.len() - 64;
-        ch.deltas.drain(0..excess);
-    }
+    let seq = match state.qr_hub.push_delta(&channel_id, body, Instant::now()) {
+        Ok(seq) => seq,
+        Err(err) => return sync_store_error_response(err),
+    };
 
     (
         StatusCode::CREATED,
@@ -627,33 +978,16 @@ pub async fn handle_get_sync_deltas(
     }
     let after = query.after_seq.unwrap_or(0);
 
-    let Ok(guard) = state.qr_hub.channels.lock() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "lock_error",
-            "error interno",
-        );
+    // Los bloques se copian por referencia dentro del cerrojo y se codifican fuera de él.
+    let (latest_seq, pending) = match state
+        .qr_hub
+        .fetch_deltas(&channel_id, after, Instant::now())
+    {
+        Ok(found) => found,
+        Err(err) => return sync_store_error_response(err),
     };
-    let Some(ch) = guard.get(&channel_id) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "canal de sincronización no encontrado",
-        );
-    };
-    if ch.revoked {
-        return json_error(
-            StatusCode::GONE,
-            "channel_revoked",
-            "este navegador fue desvinculado desde la app móvil",
-        );
-    }
-
-    let latest_seq = ch.next_seq.saturating_sub(1);
-    let deltas = ch
-        .deltas
+    let deltas = pending
         .iter()
-        .filter(|d| d.seq > after)
         .map(|d| SyncDeltaWire {
             seq: d.seq,
             blob_b64: encode_base64url(&d.opaque_blob),
@@ -699,31 +1033,12 @@ pub async fn handle_revoke_sync_channel(
         );
     };
 
-    let Ok(mut guard) = state.qr_hub.channels.lock() else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "lock_error",
-            "error interno",
-        );
-    };
-    let Some(ch) = guard.get_mut(&channel_id) else {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "channel_not_found",
-            "canal no encontrado",
-        );
-    };
-
-    if !verify_revoke_secret(secret_b64, &ch.revoke_token_hash_b64) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "invalid_revoke_secret",
-            "secreto de revocación inválido",
-        );
+    if let Err(err) = state
+        .qr_hub
+        .revoke_channel(&channel_id, secret_b64, Instant::now())
+    {
+        return sync_store_error_response(err);
     }
-
-    ch.revoked = true;
-    ch.deltas.clear();
 
     (
         StatusCode::OK,

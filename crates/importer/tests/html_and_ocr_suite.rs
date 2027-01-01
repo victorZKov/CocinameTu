@@ -1,3 +1,4 @@
+use recetario_db::{Database, SaveRecipeInput};
 use recetario_domain::{DishCategory, ScalingMode};
 use recetario_heuristic_nlp::parse_ocr_recipe;
 use recetario_importer::{
@@ -208,6 +209,46 @@ fn parses_main_entity_with_inline_html_list_instructions_and_rejects_non_recipes
 
     assert_eq!(parse_iso8601_duration("PT1H30M"), Some(90));
     assert_eq!(parse_iso8601_duration("P0DT0H25M0S"), Some(25));
+}
+
+#[test]
+fn iso8601_long_durations_stay_within_total_limit() {
+    let catalog = FoodCatalogIndex::new(vec![]);
+    let html = r#"<html><head><script type="application/ld+json">
+    {"@context":"https://schema.org","@type":"Recipe","name":"Jamón curado",
+     "prepTime":"P60D","cookTime":"P60D","recipeYield":"4",
+     "recipeIngredient":["1 pierna de cerdo"],
+     "recipeInstructions":[{"@type":"HowToStep","text":"Curar en sal."}]}
+    </script></head><body></body></html>"#;
+    let doc = import_recipe_from_html(html, &catalog).expect("importa la receta de curado largo");
+    assert_eq!(doc.validate(), Ok(()));
+    assert_eq!(
+        u32::from(doc.prep_minutes) + u32::from(doc.cook_minutes),
+        65_535
+    );
+
+    // Un tiempo largo y otro corto: se conserva el corto y se reduce el largo.
+    let html_mixed = html.replace(r#""cookTime":"P60D""#, r#""cookTime":"PT10M""#);
+    let doc = import_recipe_from_html(&html_mixed, &catalog).expect("importa tiempos mixtos");
+    assert_eq!(doc.validate(), Ok(()));
+    assert_eq!(doc.prep_minutes, 65_525);
+    assert_eq!(doc.cook_minutes, 10);
+
+    // La receta importada se guarda y el listado sigue funcionando.
+    let mut db = Database::open_in_memory().expect("base en memoria");
+    db.save_recipe(&SaveRecipeInput::from_doc(doc))
+        .expect("guarda la receta importada");
+    let listed = db.list_active_recipes().expect("lista las recetas");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].total_minutes, 65_535);
+
+    // Un curado de 30 días cabe entero.
+    let html_30_days = html
+        .replace(r#""prepTime":"P60D""#, r#""prepTime":"P30D""#)
+        .replace(r#""cookTime":"P60D""#, r#""cookTime":"PT10M""#);
+    let doc = import_recipe_from_html(&html_30_days, &catalog).expect("importa 30 días");
+    assert_eq!(doc.prep_minutes, 43_200);
+    assert_eq!(doc.cook_minutes, 10);
 }
 
 #[test]

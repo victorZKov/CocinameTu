@@ -240,7 +240,7 @@ async fn phase7_disk_upload_is_atomic_sharded_and_indexed() {
     assert_eq!(og_title, None);
     assert_eq!(relay.storage.used_bytes().expect("bytes usados"), 4096);
 
-    // Descarga: mismos bytes y cabecera de caché para el proxy inverso.
+    // Descarga: mismos bytes, y ninguna caché debe conservarla.
     let (status, headers, body) = send(
         &relay.app,
         request("GET", &format!("/v1/share/{}", uploaded.id), Body::empty()),
@@ -250,7 +250,7 @@ async fn phase7_disk_upload_is_atomic_sharded_and_indexed() {
     assert_eq!(body.as_ref(), blob.as_slice());
     assert_eq!(
         headers.get("cache-control").and_then(|v| v.to_str().ok()),
-        Some("public, max-age=86400, immutable")
+        Some("no-store")
     );
 
     // TTL por defecto de 90 días, y un TTL pedido mayor se recorta al del servidor.
@@ -486,6 +486,65 @@ async fn phase7_share_landing_without_static_dir_serves_minimal_html() {
     let html = String::from_utf8(body.to_vec()).expect("HTML UTF-8");
     assert!(html.starts_with("<!doctype html>"));
     assert!(html.contains("<meta property=\"og:title\" content=\"Paella de domingo\">"));
+}
+
+fn cache_control(headers: &HeaderMap) -> Option<&str> {
+    headers.get("cache-control").and_then(|v| v.to_str().ok())
+}
+
+/// La descarga de un enlace no autoriza a ninguna caché a conservarla: el enlace puede anularse
+/// o caducar en cualquier momento.
+#[tokio::test]
+async fn share_download_is_not_publicly_cacheable() {
+    let relay = disk_relay("share-no-store", GIB);
+    let (secret_b64, hash_b64) = delete_secret(3);
+    let uploaded = upload_share(
+        &relay.app,
+        &format!("?ttl_seconds=60&delete_hash={hash_b64}"),
+        &opaque_blob(512, 9),
+    )
+    .await;
+    let share_uri = format!("/v1/share/{}", uploaded.id);
+
+    let (status, headers, _) = send(&relay.app, request("GET", &share_uri, Body::empty())).await;
+    assert_eq!(status, StatusCode::OK);
+    let value = cache_control(&headers).expect("cabecera Cache-Control");
+    assert_eq!(value, "no-store");
+    assert!(!value.contains("public"));
+    assert!(!value.contains("immutable"));
+    assert!(!value.contains("max-age"));
+
+    // Tras anularlo, el `404` tampoco se puede guardar.
+    let (status, _, _) = send(
+        &relay.app,
+        request_with_secret("DELETE", &share_uri, &secret_b64),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, headers, _) = send(&relay.app, request("GET", &share_uri, Body::empty())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(cache_control(&headers), Some("no-store"));
+}
+
+/// Ninguna respuesta de la API se guarda en caché, tampoco los errores; las páginas y los
+/// archivos estáticos conservan su propia política.
+#[tokio::test]
+async fn api_responses_are_not_stored_by_caches() {
+    let relay = disk_relay("api-no-store", GIB);
+    for uri in [
+        "/v1/share/no-existe",
+        "/v1/sync/canal-que-no-existe?after_seq=0",
+        "/v1/qr/session/sesion-que-no-existe/pubkey",
+        "/v1/mailbox/buzon-que-no-existe/items",
+        "/v1/ruta-que-no-existe",
+    ] {
+        let (_, headers, _) = send(&relay.app, request("GET", uri, Body::empty())).await;
+        assert_eq!(cache_control(&headers), Some("no-store"), "{uri}");
+    }
+
+    let (status, headers, _) = send(&relay.app, request("GET", "/healthz", Body::empty())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache_control(&headers), None);
 }
 
 #[tokio::test]

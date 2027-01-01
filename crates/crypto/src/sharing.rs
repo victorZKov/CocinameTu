@@ -1026,6 +1026,30 @@ mod tests {
     }
 
     #[test]
+    fn offline_qr_rejects_total_minutes_overflow() {
+        let mut too_long = recipe("Fabada de la tía", 2);
+        too_long.prep_minutes = 40_000;
+        too_long.cook_minutes = 40_000;
+
+        // El codificador no genera un QR para una receta que no pasa la validación.
+        assert!(matches!(
+            encode_offline_recipe_qr(&too_long, Some("Tía")),
+            Err(CryptoError::Serialization(_))
+        ));
+
+        // Un QR construido sin pasar por el codificador se rechaza al leerlo.
+        let wire_json = encode_offline_qr_wire(&too_long, Some("Tía")).expect("wire json");
+        let compressed = compress_zstd_with_level(&wire_json, OFFLINE_QR_ZSTD_LEVEL).expect("zstd");
+        let payload = format!("{OFFLINE_QR_PREFIX}{}", encode_base64url(&compressed));
+        match decode_offline_recipe_qr(&payload) {
+            Err(CryptoError::InvalidOfflineQrPayload(detail)) => {
+                assert!(detail.contains("65535"), "detalle inesperado: {detail}");
+            }
+            other => panic!("se esperaba un error de validación, se obtuvo {other:?}"),
+        }
+    }
+
+    #[test]
     fn offline_qr_rejects_recipes_that_do_not_fit_and_malformed_payloads() {
         // Los pasos llevan texto distinto entre sí para que la compresión no los reduzca a nada.
         let mut long_doc = recipe("Cocido completo de tres vuelcos", 1);

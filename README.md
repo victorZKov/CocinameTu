@@ -151,8 +151,9 @@ El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su pr
 | `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de los enlaces (1 a 365 días) |
 | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
 | `PRINT_CHECKOUT_BASE_URL` | — | Activa el checkout alojado de imprenta |
+| `RELAY_TRUSTED_PROXY_HOPS` | `0` | Número de proxies inversos propios delante del servidor (ver abajo) |
 
-El servidor debe estar detrás de un proxy inverso que fije `X-Forwarded-For`, porque el límite de peticiones se aplica por esa IP. La lista completa de variables, el contrato HTTP y lo pendiente están en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
+El límite de peticiones se aplica por dirección IP. Con `RELAY_TRUSTED_PROXY_HOPS=0` el servidor usa la dirección de la conexión e ignora `X-Forwarded-For`, que es lo correcto cuando recibe las conexiones directamente. Detrás de proxies inversos propios hay que indicar cuántos son: con `1` (el valor de `docker-compose.yml`) el servidor toma el último valor de `X-Forwarded-For`; con `2`, el penúltimo, y el proxy más cercano al servidor debe conservar la cabecera que recibe del anterior (en Caddy, `trusted_proxies`). Un número menor que el real hace que todos los visitantes compartan un mismo límite; uno mayor permite a un visitante elegir la dirección con la que se le cuenta. La lista completa de variables, el contrato HTTP y lo pendiente están en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 
 `docker-compose.yml` acota los recursos del contenedor `cocinametu-web` con `mem_limit: 1g`, `memswap_limit: 1g` (sin swap adicional más allá de 1 GiB de RAM) y `pids_limit: 256`. Ajusta estas tres claves en `docker-compose.yml` según la memoria disponible y la carga esperada de la máquina anfitriona.
 
