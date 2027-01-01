@@ -265,7 +265,7 @@
   .cloth {
     display: grid;
     place-items: center;
-    padding: 2.2rem 1.1rem;
+    padding: 1.4rem 0.9rem;
   }
 
   /* Hoja de libreta: papel cuadriculado y letra a mano. */

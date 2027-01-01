@@ -7,51 +7,90 @@
     'Pues lleva lentejas, un chorizo, dos zanahorias, una cebolla y una hoja de laurel, para cuatro. Picas la cebolla y la zanahoria, lo pones todo en la olla con agua y lo cueces a fuego lento.'.split(
       ' ',
     );
+  // `after`: palabras que hay que haber oído para que se escriba la línea.
   const ingredients = [
-    { text: '300 g de lentejas', proposed: true },
-    { text: '1 chorizo' },
-    { text: '2 zanahorias' },
-    { text: '1 cebolla' },
-    { text: '1 hoja de laurel' },
+    { text: '300 g de lentejas', after: 3, proposed: true },
+    { text: '1 chorizo', after: 5 },
+    { text: '2 zanahorias', after: 7 },
+    { text: '1 cebolla', after: 9 },
+    { text: '1 hoja de laurel', after: 14 },
   ];
+  const WORD_MS = 170;
+  /** Un momento después de la última palabra, lo propuesto se marca en amarillo. */
+  const END = said.length + 5;
 
-  let run = $state(0);
+  let box: HTMLElement | undefined = $state();
+  // Sin movimiento (o sin JavaScript) se ve la receta ya terminada.
+  let heard = $state(END);
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  function play(): void {
+    clearInterval(timer);
+    heard = 0;
+    timer = setInterval(() => {
+      heard += 1;
+      if (heard >= END) clearInterval(timer);
+    }, WORD_MS);
+  }
+
+  // Empieza cuando la persona la tiene delante, no al abrir la página.
+  $effect(() => {
+    if (!box || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    heard = 0;
+    const seen = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        seen.disconnect();
+        play();
+      },
+      { threshold: 0.55 },
+    );
+    seen.observe(box);
+    return () => {
+      seen.disconnect();
+      clearInterval(timer);
+    };
+  });
 </script>
 
-<div class="demo">
-  {#key run}
-    <figure class="said">
-      <figcaption><Icon name="mic" size={22} /> Tú lo cuentas</figcaption>
-      <blockquote>
-        {#each said as word, i (i)}<span style:--i={i}>{word}</span>{' '}{/each}
-      </blockquote>
-    </figure>
-
-    <figure class="written">
-      <figcaption>Y queda escrito</figcaption>
-      <h3>Lentejas de mamá</h3>
-      <p class="people">Para 4 personas</p>
-      <ul>
-        {#each ingredients as item, i (item.text)}
-          <li style:--i={i}>
-            <span class={{ mark: item.proposed }}>{item.text}</span>
-          </li>
-        {/each}
-      </ul>
-      <ol>
-        <li style:--i={5}>Picas la cebolla y la zanahoria.</li>
-        <li style:--i={6}>
-          Lo pones todo en la olla con agua y lo cueces a fuego lento
-          <span class="mark">durante unos 45 minutos</span>.
-        </li>
-      </ol>
-      <p class="key" style:--i={7}>
-        <span class="mark">En amarillo</span>, lo que no dijiste. La aplicación te lo propone y tú
-        decides.
+<div class={['demo', { done: heard >= END }]} bind:this={box}>
+  <figure class="said">
+    <figcaption>
+      <span class={['mic', { on: heard < said.length }]}><Icon name="mic" size={22} /></span>
+      Tú lo cuentas
+    </figcaption>
+    <blockquote>
+      <p>
+        {#each said as word, i (i)}<span class={{ off: i >= heard }}>{word}{' '}</span>{/each}
       </p>
-    </figure>
-  {/key}
-  <button type="button" class="again-button" onclick={() => (run += 1)}>Verlo otra vez</button>
+    </blockquote>
+  </figure>
+
+  <figure class="written">
+    <figcaption>Y queda escrito</figcaption>
+    <h3>Lentejas de mamá</h3>
+    <p class={['people', { off: heard < 16 }]}>Para 4 personas</p>
+    <ul>
+      {#each ingredients as item (item.text)}
+        <li class={{ off: heard < item.after }}>
+          <span class={{ mark: item.proposed }}>{item.text}</span>
+        </li>
+      {/each}
+    </ul>
+    <ol>
+      <li class={{ off: heard < 22 }}>Picas la cebolla y la zanahoria.</li>
+      <li class={{ off: heard < said.length }}>
+        Lo pones todo en la olla con agua y lo cueces a fuego lento
+        <span class="mark">durante unos 45 minutos</span>.
+      </li>
+    </ol>
+    <p class={['key', { off: heard < END }]}>
+      <span class="mark">En amarillo</span>, lo que no dijiste: te lo propone y tú decides.
+    </p>
+  </figure>
+  <button type="button" class={['again-button', { off: heard < END }]} onclick={play}>
+    Verlo otra vez
+  </button>
 </div>
 
 <style>
@@ -138,7 +177,6 @@
     margin-inline: -0.08em;
     padding: 0.05em 0.2em;
     border-radius: 0.3em;
-    background: #ffe08a;
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
   }
@@ -165,15 +203,45 @@
     cursor: pointer;
   }
 
-  /* Una sola secuencia: se oye la receta palabra a palabra y después se escribe línea a línea. */
+  /* El hueco de cada línea está reservado: nada se mueve mientras se escribe. */
+  .off {
+    visibility: hidden;
+    opacity: 0;
+    translate: 0 0.35rem;
+  }
+
+  .said .off {
+    translate: none;
+  }
+
+  .mark {
+    background-color: transparent;
+  }
+
+  .done .mark {
+    background-color: #ffe08a;
+  }
+
+  .mic {
+    display: inline-flex;
+    padding: 0.3rem;
+    border-radius: 50%;
+  }
+
   @media (prefers-reduced-motion: no-preference) {
-    blockquote span {
-      animation: appear 0.25s calc(0.4s + var(--i) * 0.085s) backwards;
+    .written :is(li, p),
+    .again-button {
+      transition:
+        opacity 0.3s,
+        translate 0.3s;
     }
 
-    .written li,
-    .written .key {
-      animation: appear 0.35s calc(1.6s + var(--i) * 0.34s) backwards;
+    .mark {
+      transition: background-color 0.5s;
+    }
+
+    .mic.on {
+      animation: listen 0.9s infinite alternate ease-in-out;
     }
   }
 
@@ -183,9 +251,66 @@
     }
   }
 
-  @keyframes appear {
+  /* En el móvil las dos cajas caben a la vez en la pantalla. De lo dicho se ven las últimas
+     líneas, como en un subtítulo, y la receta se va llenando debajo. */
+  @media (max-width: 859px) {
+    .said {
+      inline-size: 96%;
+      padding: 0.7rem 1rem 0.9rem;
+    }
+
+    blockquote {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      block-size: 4.5em;
+      margin-block-start: 0.2rem;
+      overflow: hidden;
+      font-size: 1.1rem;
+    }
+
+    .said .off {
+      display: none;
+    }
+
+    .written {
+      inline-size: 96%;
+      padding: 1.4rem 1rem 1rem;
+    }
+
+    h3 {
+      margin-block-start: 0;
+      font-size: 1.65rem;
+    }
+
+    ul {
+      grid-template-columns: auto auto;
+      gap: 0.15rem 0.8rem;
+    }
+
+    ul,
+    ol {
+      margin-block-start: 0.6rem;
+      font-size: 1rem;
+    }
+
+    ol {
+      gap: 0.25rem;
+    }
+
+    .key {
+      margin-block-start: 0.6rem;
+      font-size: 0.95rem;
+    }
+  }
+
+  @keyframes listen {
     from {
-      opacity: 0;
+      background: transparent;
+    }
+
+    to {
+      background: rgba(255, 184, 0, 0.35);
     }
   }
 </style>
