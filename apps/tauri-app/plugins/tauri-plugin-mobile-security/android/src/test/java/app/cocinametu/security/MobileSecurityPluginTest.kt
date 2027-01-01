@@ -19,4 +19,12 @@ class MobileSecurityPluginTest {
         assertEquals(expectedModern, allowedAuthenticators(30))
         assertEquals(expectedModern, allowedAuthenticators(35))
     }
+
+    @Test
+    fun vaultUsesOnlyStrongBiometricsBeforeApi30() {
+        assertEquals(Authenticators.BIOMETRIC_STRONG, vaultAuthenticators(26))
+        assertEquals(Authenticators.BIOMETRIC_STRONG, vaultAuthenticators(29))
+        val modern = Authenticators.BIOMETRIC_STRONG or Authenticators.DEVICE_CREDENTIAL
+        assertEquals(modern, vaultAuthenticators(30))
+    }
 }
