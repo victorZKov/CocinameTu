@@ -107,6 +107,8 @@ pub enum TauriBoundaryError {
     BackupPassphraseRequired,
     #[error("la contraseña de la copia de seguridad no es correcta")]
     BackupWrongPassphrase,
+    #[error("la copia de seguridad no está cifrada y se ha indicado una contraseña")]
+    BackupNotEncrypted,
     #[error("el archivo de copia de seguridad está dañado o no es válido: {0}")]
     BackupCorrupted(String),
     #[error("bloqueo interno de estado concurrente")]
@@ -1771,6 +1773,7 @@ pub fn recognize_photo_with_engine<E: LocalOcrEngine>(
 fn map_backup_error(err: BackupError) -> TauriBoundaryError {
     match err {
         BackupError::PassphraseRequired => TauriBoundaryError::BackupPassphraseRequired,
+        BackupError::UnencryptedArchiveWithPassphrase => TauriBoundaryError::BackupNotEncrypted,
         BackupError::Crypto(CryptoError::AeadAuthenticationFailed) => {
             TauriBoundaryError::BackupWrongPassphrase
         }
@@ -3617,6 +3620,23 @@ mod tests {
         assert!(
             matches!(wrong_err, TauriBoundaryError::BackupWrongPassphrase),
             "esperado BackupWrongPassphrase, recibido {wrong_err:?}"
+        );
+
+        // Copia sin cifrar con contraseña: quien escribe su contraseña espera su copia cifrada.
+        let plain_export = state.export_encrypted_backup(None).expect("export plain");
+        let plain_bytes = BASE64_STD
+            .decode(&plain_export.bytes_b64)
+            .expect("decode plain backup");
+        let not_encrypted_err = state
+            .restore_backup(&plain_bytes, "clave-correcta")
+            .expect_err("plain archive with a passphrase must fail");
+        assert!(
+            matches!(not_encrypted_err, TauriBoundaryError::BackupNotEncrypted),
+            "esperado BackupNotEncrypted, recibido {not_encrypted_err:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&not_encrypted_err).expect("json"),
+            serde_json::json!({ "kind": "backup_not_encrypted" })
         );
 
         // Archivo dañado

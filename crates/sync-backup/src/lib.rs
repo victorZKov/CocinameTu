@@ -50,6 +50,9 @@ pub enum BackupError {
     #[error("el snapshot requiere contraseña para descifrarse")]
     PassphraseRequired,
 
+    #[error("la copia no está cifrada y se ha indicado una contraseña; no se restaura")]
+    UnencryptedArchiveWithPassphrase,
+
     #[error("manifiesto ausente o inválido en el archivo .tar.zst: {0}")]
     InvalidArchive(String),
 
@@ -298,6 +301,12 @@ fn parse_and_verify_snapshot(
         let pwd = passphrase.ok_or(BackupError::PassphraseRequired)?;
         decrypt_backup_with_passphrase(raw_archive_bytes, pwd)?
     } else {
+        // Quien indica una contraseña espera que solo alguien que la conoce haya podido crear
+        // la copia. Una copia sin cifrar no cumple eso: cualquiera que pueda escribir donde se
+        // guarda la copia puede haberla puesto ahí.
+        if passphrase.is_some() {
+            return Err(BackupError::UnencryptedArchiveWithPassphrase);
+        }
         raw_archive_bytes.to_vec()
     };
 
@@ -605,6 +614,10 @@ fn stage_media_files_to_dir(
 /// Si alguna precondición no se cumple, devuelve `BackupError::DestinationInUse` sin modificar ni la
 /// base ni los archivos multimedia de destino. Para restaurar con la base abierta en modo WAL, usa
 /// [`restore_snapshot_bytes_into_database`].
+///
+/// `passphrase`: con `Some`, la copia tiene que estar cifrada; una copia sin cifrar se rechaza con
+/// `BackupError::UnencryptedArchiveWithPassphrase` antes de descomprimir nada. Con `None`, una copia
+/// cifrada se rechaza con `BackupError::PassphraseRequired`.
 pub fn restore_snapshot_bytes_atomic(
     raw_archive_bytes: &[u8],
     target_db_path: impl AsRef<Path>,
@@ -715,6 +728,10 @@ fn restore_snapshot_bytes_atomic_inner(
 
 /// Restaura un snapshot `.tar.zst` directamente sobre una instancia viva de [`Database`] usando la API
 /// de copia en línea de SQLite (`rusqlite::backup::Backup`), segura con conexiones abiertas y en modo WAL.
+///
+/// `passphrase`: con `Some`, la copia tiene que estar cifrada; una copia sin cifrar se rechaza con
+/// `BackupError::UnencryptedArchiveWithPassphrase` antes de descomprimir nada. Con `None`, una copia
+/// cifrada se rechaza con `BackupError::PassphraseRequired`.
 pub fn restore_snapshot_bytes_into_database(
     raw_archive_bytes: &[u8],
     target_db: &mut Database,
@@ -791,7 +808,8 @@ pub fn restore_snapshot_bytes_into_database(
     })
 }
 
-/// Restaura atómicamente un snapshot leyendo desde un archivo en disco.
+/// Restaura atómicamente un snapshot leyendo desde un archivo en disco. `passphrase` se trata igual
+/// que en [`restore_snapshot_bytes_atomic`].
 pub fn restore_snapshot_file_atomic(
     archive_path: impl AsRef<Path>,
     target_db_path: impl AsRef<Path>,
@@ -1718,5 +1736,135 @@ mod tests {
         assert_eq!(live_titles, ["Receta del backup"]);
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Una copia sin cifrar y otra cifrada con `passphrase` de la misma base de una receta.
+    fn plain_and_encrypted_snapshots(title: &str, passphrase: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut db = Database::open_in_memory().expect("abrir base");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(title)))
+            .expect("guardar receta");
+        let (plain, _) =
+            create_snapshot_bytes(&db, None, &BackupProtection::PlainTarZst).expect("copia");
+        let (encrypted, _) = create_snapshot_bytes(
+            &db,
+            None,
+            &BackupProtection::EncryptedPassphrase {
+                passphrase: passphrase.to_string(),
+                params: Argon2BackupParams::interactive_fast(),
+            },
+        )
+        .expect("copia cifrada");
+        (plain, encrypted)
+    }
+
+    #[test]
+    fn restore_rejects_plain_archive_when_passphrase_given() {
+        let dir = std::env::temp_dir().join(format!("cry09-plain-pass-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("crear directorio");
+        // Un tercero deja una copia sin cifrar en el lugar de la copia cifrada de la familia.
+        let (substituted, _) = plain_and_encrypted_snapshots("Receta sustituida", "otra-clave");
+        let dest_db = dir.join("db.sqlite");
+        let dest_media = dir.join("media");
+
+        let err = restore_snapshot_bytes_atomic(
+            &substituted,
+            &dest_db,
+            &dest_media,
+            Some("contraseña-de-la-familia"),
+        )
+        .expect_err("una copia sin cifrar no se restaura si se indica contraseña");
+        assert!(
+            matches!(err, BackupError::UnencryptedArchiveWithPassphrase),
+            "{err:?}"
+        );
+        assert!(!dest_db.exists());
+        assert!(!dest_media.exists());
+
+        // La restauración desde archivo y la restauración sobre una base abierta hacen lo mismo.
+        let archive_path = dir.join("copia.tar.zst");
+        fs::write(&archive_path, &substituted).expect("escribir copia");
+        let err = restore_snapshot_file_atomic(
+            &archive_path,
+            &dest_db,
+            &dest_media,
+            Some("contraseña-de-la-familia"),
+        )
+        .expect_err("tampoco desde archivo");
+        assert!(matches!(err, BackupError::UnencryptedArchiveWithPassphrase));
+        assert!(!dest_db.exists());
+
+        let mut live = Database::open_in_memory().expect("base abierta");
+        live.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Receta de la familia",
+        )))
+        .expect("guardar receta");
+        let err = restore_snapshot_bytes_into_database(
+            &substituted,
+            &mut live,
+            dir.join("media-viva"),
+            Some("contraseña-de-la-familia"),
+        )
+        .expect_err("tampoco sobre una base abierta");
+        assert!(matches!(err, BackupError::UnencryptedArchiveWithPassphrase));
+        let kept = live.list_active_recipes().expect("listar");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].doc.title, "Receta de la familia");
+
+        fs::remove_dir_all(&dir).expect("limpiar");
+    }
+
+    #[test]
+    fn restore_accepts_plain_archive_without_passphrase() {
+        let dir = std::env::temp_dir().join(format!("cry09-plain-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("crear directorio");
+        let (plain, _) = plain_and_encrypted_snapshots("Arroz al horno", "sin-uso");
+        let dest_db = dir.join("db.sqlite");
+
+        let report = restore_snapshot_bytes_atomic(&plain, &dest_db, dir.join("media"), None)
+            .expect("una copia sin cifrar se restaura sin contraseña");
+        assert!(!report.was_encrypted);
+        let restored = Database::open(&dest_db).expect("abrir restaurada");
+        let recipes = restored.list_active_recipes().expect("listar");
+        assert_eq!(recipes.len(), 1);
+        assert_eq!(recipes[0].doc.title, "Arroz al horno");
+
+        drop(restored);
+        fs::remove_dir_all(&dir).expect("limpiar");
+    }
+
+    #[test]
+    fn restore_accepts_encrypted_archive_with_passphrase() {
+        let dir = std::env::temp_dir().join(format!("cry09-enc-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("crear directorio");
+        let (_, encrypted) = plain_and_encrypted_snapshots("Caldo de Navidad", "clave-abuela");
+        let dest_db = dir.join("db.sqlite");
+        let dest_media = dir.join("media");
+
+        let err = restore_snapshot_bytes_atomic(&encrypted, &dest_db, &dest_media, None)
+            .expect_err("una copia cifrada necesita contraseña");
+        assert!(matches!(err, BackupError::PassphraseRequired), "{err:?}");
+        let err =
+            restore_snapshot_bytes_atomic(&encrypted, &dest_db, &dest_media, Some("otra-clave"))
+                .expect_err("con otra contraseña no se abre");
+        assert!(
+            matches!(
+                err,
+                BackupError::Crypto(CryptoError::AeadAuthenticationFailed)
+            ),
+            "{err:?}"
+        );
+        assert!(!dest_db.exists());
+
+        let report =
+            restore_snapshot_bytes_atomic(&encrypted, &dest_db, &dest_media, Some("clave-abuela"))
+                .expect("con su contraseña se restaura");
+        assert!(report.was_encrypted);
+        let restored = Database::open(&dest_db).expect("abrir restaurada");
+        let recipes = restored.list_active_recipes().expect("listar");
+        assert_eq!(recipes.len(), 1);
+        assert_eq!(recipes[0].doc.title, "Caldo de Navidad");
+
+        drop(restored);
+        fs::remove_dir_all(&dir).expect("limpiar");
     }
 }
