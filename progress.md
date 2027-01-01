@@ -37,7 +37,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 
 ### Fase 3 — Plugins Móviles de IA Nativa y Seguridad
 - [x] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` en Swift / `ML Kit Text Recognition v2` en Kotlin) con bloques espaciales + confianza y motor mock/fallback en Linux/macOS.
-- [x] `tauri-plugin-local-ai`: Contrato `OnDeviceAssistant`, orquestador `LocalAiOrchestrator` con degradación automática a `heuristic-nlp` / `nutrition`, puentes `FoundationModels` / `Gemini Nano (AICore)` y tests de los estados `Available`, `BatteryQuotaExceeded`, `ContextWindowExceeded`, `SchemaValidationFailed` y `Unavailable`.
+- [x] `tauri-plugin-local-ai`: Contrato `OnDeviceAssistant`, orquestador `LocalAiOrchestrator` con degradación automática a `heuristic-nlp` / `nutrition`, puente `FoundationModels` (iOS) y stub Android `Gemini Nano (AICore)` (devuelve `available: false` / `not_implemented` hasta integrar ML Kit GenAI), junto con tests de los estados `Available`, `BatteryQuotaExceeded`, `ContextWindowExceeded`, `SchemaValidationFailed` y `Unavailable`.
 - [x] `tauri-plugin-mobile-security`: Bóveda biométrica Keychain/FaceID (iOS) y AndroidKeyStore/BiometricPrompt (Android) + control `WakeLock` para Modo Cocina.
 
 ### Fase 4 — Cifrado E2EE Híbrido Post-Cuántico, Backups, WebAssembly y Relay Ciego
