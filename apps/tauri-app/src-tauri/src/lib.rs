@@ -24,7 +24,9 @@ use recetario_crypto::{
     verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, HybridSigningKeypair,
     MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
-use recetario_db::{Database, DbError, LinkedBrowserRow, SaveRecipeInput, StoredRecipe};
+use recetario_db::{
+    Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput, StoredRecipe,
+};
 use recetario_domain::{
     new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
@@ -58,8 +60,8 @@ use thiserror::Error;
 pub use sharing::{
     CocinaFileExportDto, ImportChoiceDto, ImportDecisionDto, ImportPreviewDto,
     ImportPreviewOutcomeDto, ImportPreviewRecipeDto, ImportResultDto, ImportSourceDto,
-    OfflineQrDto, ShareLinkDto, ShareRequestDto, SyncPullResultDto, DEFAULT_RELAY_BASE_URL,
-    MAX_SHARE_BLOB_BYTES, MAX_SYNC_PULL_BYTES,
+    OfflineQrDto, ShareLinkDto, ShareRequestDto, SyncPullResultDto, SyncPushResultDto,
+    DEFAULT_RELAY_BASE_URL, MAX_SHARE_BLOB_BYTES, MAX_SYNC_PULL_BYTES,
 };
 
 const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
@@ -303,7 +305,7 @@ pub(crate) struct LinkedBrowserRecord {
     pub(crate) last_pulled_seq: u64,
 }
 
-fn linked_browser_row_from_record(rec: &LinkedBrowserRecord) -> LinkedBrowserRow {
+pub(crate) fn linked_browser_row_from_record(rec: &LinkedBrowserRecord) -> LinkedBrowserRow {
     LinkedBrowserRow {
         channel_id: rec.info.channel_id.clone(),
         device_label: rec.info.device_label.clone(),
@@ -315,6 +317,22 @@ fn linked_browser_row_from_record(rec: &LinkedBrowserRecord) -> LinkedBrowserRow
         last_pulled_seq: rec.last_pulled_seq,
         revoked: rec.info.revoked,
     }
+}
+
+pub(crate) fn enqueue_sync_for_active_browsers(
+    db: &mut Database,
+    linked_browsers: &[LinkedBrowserRecord],
+    recipe_id: &str,
+    op: PendingSyncOp,
+    exclude_channel_id: Option<&str>,
+) -> Result<(), TauriBoundaryError> {
+    let channel_ids: Vec<String> = linked_browsers
+        .iter()
+        .filter(|b| !b.info.revoked && exclude_channel_id != Some(b.info.channel_id.as_str()))
+        .map(|b| b.info.channel_id.clone())
+        .collect();
+    db.enqueue_sync_change_for_channels(&channel_ids, recipe_id, op)
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))
 }
 
 fn linked_browsers_from_db(db: &Database) -> Result<Vec<LinkedBrowserRecord>, TauriBoundaryError> {
@@ -652,6 +670,7 @@ impl TauriCoreState {
             ref catalog_index,
             ref embedder,
             ref cover_images,
+            ref linked_browsers,
             ..
         } = *guard;
         let stored = save_and_index_recipe(
@@ -661,6 +680,13 @@ impl TauriCoreState {
             doc,
             source_type,
             extraction_engine,
+        )?;
+        enqueue_sync_for_active_browsers(
+            db,
+            linked_browsers,
+            &stored.doc.id,
+            PendingSyncOp::Upsert,
+            None,
         )?;
         Ok(map_stored_to_card(stored, cover_images))
     }
@@ -710,6 +736,7 @@ impl TauriCoreState {
             ref catalog_index,
             ref embedder,
             ref cover_images,
+            ref linked_browsers,
             ..
         } = *guard;
         let previous = match recipe_id {
@@ -744,6 +771,13 @@ impl TauriCoreState {
         }
         .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         index_recipe_embedding(db, embedder, &stored)?;
+        enqueue_sync_for_active_browsers(
+            db,
+            linked_browsers,
+            &stored.doc.id,
+            PendingSyncOp::Upsert,
+            None,
+        )?;
         Ok(map_stored_to_card(stored, cover_images))
     }
 
@@ -760,6 +794,7 @@ impl TauriCoreState {
             ref catalog_index,
             ref embedder,
             ref cover_images,
+            ref linked_browsers,
             ..
         } = *guard;
         let previous = db
@@ -782,6 +817,13 @@ impl TauriCoreState {
             .update_recipe(&input)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         index_recipe_embedding(db, embedder, &stored)?;
+        enqueue_sync_for_active_browsers(
+            db,
+            linked_browsers,
+            &stored.doc.id,
+            PendingSyncOp::Upsert,
+            None,
+        )?;
         Ok(map_stored_to_card(stored, cover_images))
     }
 
@@ -821,12 +863,27 @@ impl TauriCoreState {
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        guard
-            .db
+        let CoreInner {
+            ref mut db,
+            ref mut cover_images,
+            ref media_dir,
+            ref linked_browsers,
+            ..
+        } = *guard;
+        let deleted = db
             .soft_delete_recipe(recipe_id, None)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        guard.cover_images.remove(recipe_id);
-        if let Some(path) = cover_path(guard.media_dir.as_deref(), recipe_id) {
+        if deleted {
+            enqueue_sync_for_active_browsers(
+                db,
+                linked_browsers,
+                recipe_id,
+                PendingSyncOp::Delete,
+                None,
+            )?;
+        }
+        cover_images.remove(recipe_id);
+        if let Some(path) = cover_path(media_dir.as_deref(), recipe_id) {
             let _ = fs::remove_file(path);
         }
         Ok(())
@@ -951,6 +1008,7 @@ impl TauriCoreState {
             ref catalog_index,
             ref embedder,
             ref cover_images,
+            ref linked_browsers,
             ..
         } = *guard;
         let variant_doc = apply_substitutions(&base_recipe, goal, &applied, catalog_index)
@@ -966,6 +1024,13 @@ impl TauriCoreState {
             .save_recipe(&input)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         index_recipe_embedding(db, embedder, &stored)?;
+        enqueue_sync_for_active_browsers(
+            db,
+            linked_browsers,
+            &stored.doc.id,
+            PendingSyncOp::Upsert,
+            None,
+        )?;
         Ok(map_stored_to_card(stored, cover_images))
     }
 
@@ -1570,7 +1635,9 @@ impl TauriCoreState {
         Ok((parsed.session_id, req, dto))
     }
 
-    /// Genera un nuevo delta diferencial cifrado con `K_sync` para un navegador vinculado activo.
+    /// Genera un nuevo delta diferencial cifrado con `K_sync` para un navegador vinculado activo,
+    /// incluyendo únicamente las recetas modificadas/creadas y los borrados pendientes desde el
+    /// último push.
     pub fn build_encrypted_delta_for_channel(
         &self,
         channel_id: &str,
@@ -1579,13 +1646,13 @@ impl TauriCoreState {
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let stored_recipes = guard
-            .db
-            .list_active_recipes()
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let CoreInner {
+            ref mut db,
+            ref mut linked_browsers,
+            ..
+        } = *guard;
 
-        let rec = guard
-            .linked_browsers
+        let rec = linked_browsers
             .iter_mut()
             .find(|b| b.info.channel_id == channel_id && !b.info.revoked)
             .ok_or_else(|| {
@@ -1594,22 +1661,47 @@ impl TauriCoreState {
                 ))
             })?;
 
+        let pending = db
+            .list_pending_sync_outbox(channel_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let mut upserted_recipes = Vec::new();
+        let mut deleted_recipe_ids = Vec::new();
+        let mut ack_items = Vec::with_capacity(pending.len());
+        for row in pending {
+            ack_items.push((row.recipe_id.clone(), row.revision));
+            match row.op {
+                PendingSyncOp::Upsert => {
+                    if let Some(stored) = db
+                        .get_recipe(&row.recipe_id)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+                    {
+                        upserted_recipes.push(SharedRecipeBundle {
+                            recipe: stored.doc,
+                            cover_webp: None,
+                        });
+                    }
+                }
+                PendingSyncOp::Delete => {
+                    deleted_recipe_ids.push(row.recipe_id);
+                }
+            }
+        }
+
         rec.info.last_synced_seq = rec.info.last_synced_seq.saturating_add(1);
         let delta = SyncDeltaPayloadV1 {
             sequence: rec.info.last_synced_seq,
             exported_at_unix: current_unix_seconds(),
-            upserted_recipes: stored_recipes
-                .into_iter()
-                .map(|r| SharedRecipeBundle {
-                    recipe: r.doc,
-                    cover_webp: None,
-                })
-                .collect(),
-            deleted_recipe_ids: Vec::new(),
+            upserted_recipes,
+            deleted_recipe_ids,
         };
 
-        seal_sync_delta(channel_id, &rec.sync_key, &delta)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
+        let sealed = seal_sync_delta(channel_id, &rec.sync_key, &delta)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        db.update_linked_browser_synced_seq(channel_id, rec.info.last_synced_seq)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        db.ack_pending_sync_outbox(channel_id, &ack_items)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(sealed)
     }
 
     /// Lista los navegadores web vinculados desde este móvil.
@@ -2478,16 +2570,20 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_save_recipe(
+    pub async fn cmd_save_recipe(
         state: State<'_, TauriCoreState>,
         doc: RecipeDocV1,
         source_type: SourceType,
         extraction_engine: Option<ExtractionEngine>,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        match extraction_engine {
-            Some(engine) => state.save_recipe_with_engine(doc, source_type, engine),
-            None => state.save_recipe(doc, source_type),
-        }
+        let card = match extraction_engine {
+            Some(engine) => state.save_recipe_with_engine(doc, source_type, engine)?,
+            None => state.save_recipe(doc, source_type)?,
+        };
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(card)
     }
 
     #[tauri::command]
@@ -2499,20 +2595,28 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_save_written_recipe(
+    pub async fn cmd_save_written_recipe(
         state: State<'_, TauriCoreState>,
         fields: WrittenRecipe,
         recipe_id: Option<String>,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.save_written_recipe(&fields, recipe_id.as_deref())
+        let card = state.save_written_recipe(&fields, recipe_id.as_deref())?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(card)
     }
 
     #[tauri::command]
-    pub fn cmd_update_recipe(
+    pub async fn cmd_update_recipe(
         state: State<'_, TauriCoreState>,
         doc: RecipeDocV1,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.update_recipe(doc)
+        let card = state.update_recipe(doc)?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(card)
     }
 
     #[tauri::command]
@@ -2533,11 +2637,15 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_delete_recipe(
+    pub async fn cmd_delete_recipe(
         state: State<'_, TauriCoreState>,
         recipe_id: String,
     ) -> Result<(), TauriBoundaryError> {
-        state.delete_recipe(&recipe_id)
+        state.delete_recipe(&recipe_id)?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(())
     }
 
     #[tauri::command]
@@ -2580,13 +2688,17 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_save_variant_recipe(
+    pub async fn cmd_save_variant_recipe(
         state: State<'_, TauriCoreState>,
         base_recipe: RecipeDocV1,
         goal: String,
         suggestions: Vec<VariantSuggestionDto>,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.save_variant_recipe(base_recipe, &goal, &suggestions)
+        let card = state.save_variant_recipe(base_recipe, &goal, &suggestions)?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(card)
     }
 
     #[tauri::command]
@@ -2764,7 +2876,11 @@ pub mod commands {
         import_token: String,
         decisions: Vec<ImportDecisionDto>,
     ) -> Result<ImportResultDto, TauriBoundaryError> {
-        state.apply_import(&import_token, &decisions)
+        let result = state.apply_import(&import_token, &decisions)?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(result)
     }
 
     #[tauri::command]

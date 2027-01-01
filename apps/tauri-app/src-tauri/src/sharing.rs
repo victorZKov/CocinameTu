@@ -15,13 +15,14 @@ use base64::Engine as _;
 use recetario_crypto::{
     cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr,
     encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1,
-    open_sync_delta, parse_share_link, seal_share_bundle_v1, verify_and_seal_for_mailbox,
-    Argon2BackupParams, CryptoError, ParsedShareLink, SharedPackView, SharedRecipeBundle,
-    SharedRecipeView, MAX_OFFLINE_QR_BYTES, OFFLINE_QR_PREFIX,
+    open_sync_delta, parse_share_link, seal_share_bundle_v1, seal_sync_delta,
+    verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, ParsedShareLink, SharedPackView,
+    SharedRecipeBundle, SharedRecipeView, SyncDeltaPayloadV1, MAX_OFFLINE_QR_BYTES,
+    OFFLINE_QR_PREFIX,
 };
 use recetario_db::{
-    Database, DbError, ImportConflict, ImportOutcome, ImportResolution, ShareLinkRecord,
-    StoredRecipe,
+    Database, DbError, ImportConflict, ImportOutcome, ImportResolution, PendingSyncOp,
+    ShareLinkRecord, StoredRecipe,
 };
 use recetario_domain::{
     new_uuid_v7, sanitize_public_hint_title, slugify, ExtractionEngine, RecipeDocV1, ShareBundleV1,
@@ -29,15 +30,16 @@ use recetario_domain::{
 };
 use recetario_nutrition::analyze_recipe_nutrition;
 use recetario_relay_server::{
-    current_unix_seconds, ListSyncDeltasResponse, RegisterMailboxRequest, ShareUploadResponse,
-    DELETE_SECRET_HEADER,
+    current_unix_seconds, ListSyncDeltasResponse, PostSyncDeltaResponse, RegisterMailboxRequest,
+    ShareUploadResponse, DELETE_SECRET_HEADER,
 };
 use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cover_path, index_recipe_embedding, map_stored_to_card, prepare_save_input, store_cover,
-    CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState, BASE64_STD,
+    cover_path, enqueue_sync_for_active_browsers, index_recipe_embedding, map_stored_to_card,
+    prepare_save_input, store_cover, CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState,
+    BASE64_STD,
 };
 
 /// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
@@ -177,6 +179,14 @@ pub struct SyncPullResultDto {
     pub import_previews: Vec<ImportPreviewDto>,
     pub revoked_channels: Vec<String>,
     pub updated_recipes: Vec<RecipeCardDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncPushResultDto {
+    pub channels_pushed: u32,
+    pub upserted_recipes: u32,
+    pub deleted_recipes: u32,
+    pub revoked_channels: Vec<String>,
 }
 
 /// Paquete abierto y pendiente de que el usuario decida qué guardar.
@@ -1124,6 +1134,7 @@ impl TauriCoreState {
             ref mut cover_images,
             ref media_dir,
             ref mut pending_imports,
+            ref linked_browsers,
             ..
         } = *guard;
 
@@ -1229,6 +1240,13 @@ impl TauriCoreState {
             };
 
             index_recipe_embedding(db, embedder, &stored)?;
+            enqueue_sync_for_active_browsers(
+                db,
+                linked_browsers,
+                &stored.doc.id,
+                PendingSyncOp::Upsert,
+                None,
+            )?;
             if let Some(cover) = bundle
                 .recipes
                 .get(entry_index)
@@ -1360,8 +1378,201 @@ impl TauriCoreState {
         Ok((box_id, envelope_len))
     }
 
+    /// Publica en `POST /v1/sync/{channel_id}` todos los cambios pendientes de la cola local para
+    /// cada navegador vinculado activo. Si el servidor falla o no hay red, mantiene la cola pendiente
+    /// en SQLite para reintentarla después.
+    pub async fn push_pending_sync_deltas(&self) -> Result<SyncPushResultDto, TauriBoundaryError> {
+        self.push_pending_sync_deltas_with_timeout(HTTP_TIMEOUT)
+            .await
+    }
+
+    pub async fn push_pending_sync_deltas_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<SyncPushResultDto, TauriBoundaryError> {
+        struct PendingPushJob {
+            channel_id: String,
+            base_url: String,
+            next_seq: u64,
+            sealed_blob: Vec<u8>,
+            ack_items: Vec<(String, i64)>,
+            upserted_count: u32,
+            deleted_count: u32,
+        }
+
+        let jobs: Vec<PendingPushJob> = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let CoreInner {
+                ref mut db,
+                ref linked_browsers,
+                ..
+            } = *guard;
+
+            let mut prepared = Vec::new();
+            for rec in linked_browsers
+                .iter()
+                .filter(|b| !b.info.revoked && !b.info.relay_base_url.trim().is_empty())
+            {
+                let channel_id = &rec.info.channel_id;
+                let pending = db
+                    .list_pending_sync_outbox(channel_id)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                if pending.is_empty() {
+                    continue;
+                }
+
+                let mut upserted_recipes = Vec::new();
+                let mut deleted_recipe_ids = Vec::new();
+                let mut ack_items = Vec::with_capacity(pending.len());
+                for row in pending {
+                    ack_items.push((row.recipe_id.clone(), row.revision));
+                    match row.op {
+                        PendingSyncOp::Upsert => {
+                            if let Some(stored) = db
+                                .get_recipe(&row.recipe_id)
+                                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+                            {
+                                upserted_recipes.push(SharedRecipeBundle {
+                                    recipe: stored.doc,
+                                    cover_webp: None,
+                                });
+                            }
+                        }
+                        PendingSyncOp::Delete => {
+                            deleted_recipe_ids.push(row.recipe_id);
+                        }
+                    }
+                }
+
+                if upserted_recipes.is_empty() && deleted_recipe_ids.is_empty() {
+                    db.ack_pending_sync_outbox(channel_id, &ack_items)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                    continue;
+                }
+
+                let upserted_count = u32::try_from(upserted_recipes.len()).unwrap_or(u32::MAX);
+                let deleted_count = u32::try_from(deleted_recipe_ids.len()).unwrap_or(u32::MAX);
+                let next_seq = rec.info.last_synced_seq.saturating_add(1);
+                let delta = SyncDeltaPayloadV1 {
+                    sequence: next_seq,
+                    exported_at_unix: current_unix_seconds(),
+                    upserted_recipes,
+                    deleted_recipe_ids,
+                };
+                let sealed_blob = seal_sync_delta(channel_id, &rec.sync_key, &delta)
+                    .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+                prepared.push(PendingPushJob {
+                    channel_id: channel_id.clone(),
+                    base_url: rec.info.relay_base_url.trim_end_matches('/').to_string(),
+                    next_seq,
+                    sealed_blob,
+                    ack_items,
+                    upserted_count,
+                    deleted_count,
+                });
+            }
+            prepared
+        };
+
+        if jobs.is_empty() {
+            return Ok(SyncPushResultDto::default());
+        }
+
+        let client = http_client_with_timeout(timeout)?;
+        let mut result = SyncPushResultDto::default();
+
+        for job in jobs {
+            if !is_allowed_server_origin(&job.base_url) {
+                return Err(sharing_error(
+                    "invalid_server",
+                    "La dirección del servidor vinculado no es segura.",
+                ));
+            }
+            let url = format!("{}/v1/sync/{}", job.base_url, job.channel_id);
+            let response = client
+                .post(&url)
+                .header("content-type", "application/octet-stream")
+                .body(job.sealed_blob)
+                .send()
+                .await
+                .map_err(|_| {
+                    sharing_error(
+                        "sync_unreachable",
+                        "No se pudieron enviar los cambios al ordenador. Quedan pendientes para el próximo intento.",
+                    )
+                })?;
+
+            match response.status().as_u16() {
+                200 | 201 => {
+                    let confirmed_seq = response
+                        .json::<PostSyncDeltaResponse>()
+                        .await
+                        .ok()
+                        .map_or(job.next_seq, |created| created.seq.max(job.next_seq));
+
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+                    if let Some(rec) = guard
+                        .linked_browsers
+                        .iter_mut()
+                        .find(|b| b.info.channel_id == job.channel_id)
+                    {
+                        rec.info.last_synced_seq = confirmed_seq;
+                    }
+                    guard
+                        .db
+                        .update_linked_browser_synced_seq(&job.channel_id, confirmed_seq)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                    guard
+                        .db
+                        .ack_pending_sync_outbox(&job.channel_id, &job.ack_items)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+
+                    result.channels_pushed = result.channels_pushed.saturating_add(1);
+                    result.upserted_recipes =
+                        result.upserted_recipes.saturating_add(job.upserted_count);
+                    result.deleted_recipes =
+                        result.deleted_recipes.saturating_add(job.deleted_count);
+                }
+                410 => {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+                    if let Some(rec) = guard
+                        .linked_browsers
+                        .iter_mut()
+                        .find(|b| b.info.channel_id == job.channel_id)
+                    {
+                        rec.info.revoked = true;
+                    }
+                    guard
+                        .db
+                        .mark_linked_browser_revoked(&job.channel_id)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                    result.revoked_channels.push(job.channel_id);
+                }
+                _ => {
+                    return Err(sharing_error(
+                        "sync_server_error",
+                        "El servidor no pudo recibir los cambios. Quedan pendientes para el próximo intento.",
+                    ));
+                }
+            }
+        }
+
+        Ok(result)
+    }
+
     /// Descarga y aplica los deltas cifrados enviados desde los navegadores web vinculados.
     ///
+    /// Antes de descargar, reintenta publicar cualquier cambio local pendiente en la cola.
     /// Las recetas nuevas se guardan, las idénticas se omiten sin duplicar y las que entran en
     /// conflicto con una receta local pasan al flujo de vista previa (`register_import_preview`)
     /// sin sobrescribir nunca en silencio.
@@ -1375,6 +1586,8 @@ impl TauriCoreState {
         timeout: Duration,
         max_response_bytes: usize,
     ) -> Result<SyncPullResultDto, TauriBoundaryError> {
+        let _ = self.push_pending_sync_deltas_with_timeout(timeout).await;
+
         let targets: Vec<_> = {
             let guard = self
                 .inner
@@ -1546,6 +1759,13 @@ impl TauriCoreState {
                             if let Some(path) = cover_path(media_dir.as_deref(), &del_id) {
                                 let _ = fs::remove_file(path);
                             }
+                            enqueue_sync_for_active_browsers(
+                                db,
+                                linked_browsers,
+                                &del_id,
+                                PendingSyncOp::Delete,
+                                Some(&channel_id),
+                            )?;
                             result.deleted = result.deleted.saturating_add(1);
                         }
                     }
@@ -1571,6 +1791,13 @@ impl TauriCoreState {
                                 match outcome {
                                     ImportOutcome::SavedNew(stored) => {
                                         index_recipe_embedding(db, embedder, &stored)?;
+                                        enqueue_sync_for_active_browsers(
+                                            db,
+                                            linked_browsers,
+                                            &stored.doc.id,
+                                            PendingSyncOp::Upsert,
+                                            Some(&channel_id),
+                                        )?;
                                         if let Some(cover) = cover_webp
                                             .as_deref()
                                             .and_then(cover_data_url_from_bytes)

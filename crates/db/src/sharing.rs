@@ -75,6 +75,40 @@ pub struct LinkedBrowserRow {
     pub revoked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingSyncOp {
+    Upsert,
+    Delete,
+}
+
+impl PendingSyncOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upsert => "upsert",
+            Self::Delete => "delete",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DbError> {
+        match raw {
+            "upsert" => Ok(Self::Upsert),
+            "delete" => Ok(Self::Delete),
+            other => Err(DbError::Sqlite(format!(
+                "operación de sincronización desconocida: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSyncOutboxRow {
+    pub channel_id: String,
+    pub recipe_id: String,
+    pub op: PendingSyncOp,
+    pub updated_at: i64,
+    pub revision: i64,
+}
+
 impl Database {
     /// Compara una receta entrante con el recetario local (`SHARING_SPEC.md` §5.3).
     ///
@@ -643,12 +677,107 @@ impl Database {
         Ok(())
     }
 
-    /// Marca como revocado un navegador vinculado en SQLite.
+    /// Marca como revocado un navegador vinculado en SQLite y limpia su cola pendiente.
     pub fn mark_linked_browser_revoked(&mut self, channel_id: &str) -> Result<(), DbError> {
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "UPDATE linked_browsers SET revoked = 1 WHERE channel_id = ?1",
             params![channel_id],
         )?;
+        tx.execute(
+            "DELETE FROM pending_sync_outbox WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Encola una operación diferencial (`upsert` o `delete`) para los canales vinculados indicados.
+    pub fn enqueue_sync_change_for_channels(
+        &mut self,
+        channel_ids: &[String],
+        recipe_id: &str,
+        op: PendingSyncOp,
+    ) -> Result<(), DbError> {
+        if channel_ids.is_empty() {
+            return Ok(());
+        }
+        let now = current_unix_timestamp();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pending_sync_outbox (channel_id, recipe_id, op, updated_at, revision)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(channel_id, recipe_id) DO UPDATE SET
+                    op = excluded.op,
+                    updated_at = excluded.updated_at,
+                    revision = pending_sync_outbox.revision + 1",
+            )?;
+            for channel_id in channel_ids {
+                stmt.execute(params![channel_id, recipe_id, op.as_str(), now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lista los cambios pendientes de enviar para un canal vinculado.
+    pub fn list_pending_sync_outbox(
+        &self,
+        channel_id: &str,
+    ) -> Result<Vec<PendingSyncOutboxRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, recipe_id, op, updated_at, revision
+             FROM pending_sync_outbox
+             WHERE channel_id = ?1
+             ORDER BY updated_at ASC, revision ASC, recipe_id ASC",
+        )?;
+        let raw_rows = stmt
+            .query_map(params![channel_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (channel_id, recipe_id, op_raw, updated_at, revision) in raw_rows {
+            out.push(PendingSyncOutboxRow {
+                channel_id,
+                recipe_id,
+                op: PendingSyncOp::parse(&op_raw)?,
+                updated_at,
+                revision,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Confirma y elimina de `pending_sync_outbox` los elementos cuya revisión no ha cambiado
+    /// desde que se construyó el delta publicado.
+    pub fn ack_pending_sync_outbox(
+        &mut self,
+        channel_id: &str,
+        acknowledged: &[(String, i64)],
+    ) -> Result<(), DbError> {
+        if acknowledged.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM pending_sync_outbox
+                 WHERE channel_id = ?1 AND recipe_id = ?2 AND revision = ?3",
+            )?;
+            for (recipe_id, revision) in acknowledged {
+                stmt.execute(params![channel_id, recipe_id, revision])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1387,5 +1516,57 @@ mod tests {
         assert!(list2[0].revoked);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_sync_outbox_coalesces_and_acks_by_revision() {
+        let mut db = Database::open_in_memory().expect("db");
+        let channels = vec!["ch-1".to_string(), "ch-2".to_string()];
+
+        db.enqueue_sync_change_for_channels(&channels, "rec-a", PendingSyncOp::Upsert)
+            .expect("upsert 1");
+        db.enqueue_sync_change_for_channels(&channels, "rec-a", PendingSyncOp::Upsert)
+            .expect("upsert 2");
+        db.enqueue_sync_change_for_channels(&channels, "rec-b", PendingSyncOp::Delete)
+            .expect("delete b");
+
+        let pending_1 = db.list_pending_sync_outbox("ch-1").expect("list ch-1");
+        assert_eq!(pending_1.len(), 2);
+        let rec_a = pending_1
+            .iter()
+            .find(|r| r.recipe_id == "rec-a")
+            .expect("rec-a");
+        assert_eq!(rec_a.op, PendingSyncOp::Upsert);
+        assert_eq!(rec_a.revision, 2);
+
+        // Si llega una edición posterior (revision=3), confirmar revision=2 no la borra.
+        db.enqueue_sync_change_for_channels(&["ch-1".to_string()], "rec-a", PendingSyncOp::Upsert)
+            .expect("upsert 3");
+        db.ack_pending_sync_outbox("ch-1", &[("rec-a".to_string(), 2)])
+            .expect("stale ack");
+        let still_pending = db
+            .list_pending_sync_outbox("ch-1")
+            .expect("list after stale");
+        assert_eq!(still_pending.len(), 2);
+        assert_eq!(
+            still_pending
+                .iter()
+                .find(|r| r.recipe_id == "rec-a")
+                .expect("rec-a")
+                .revision,
+            3
+        );
+
+        // Confirmar con la revisión actual sí la limpia.
+        db.ack_pending_sync_outbox(
+            "ch-1",
+            &[("rec-a".to_string(), 3), ("rec-b".to_string(), 1)],
+        )
+        .expect("current ack");
+        assert!(db
+            .list_pending_sync_outbox("ch-1")
+            .expect("empty")
+            .is_empty());
+        assert_eq!(db.list_pending_sync_outbox("ch-2").expect("ch-2").len(), 2);
     }
 }

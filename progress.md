@@ -88,7 +88,7 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
 
 Ocultado porque no funcionaba: enviar recetas al libro de otra persona, precio de imprenta y copia en un NAS.
-Pendiente: los cambios hechos en el ordenador no llegan al móvil, y el ordenador no recibe las recetas añadidas después de conectarlo.
+Sincronización bidireccional con navegadores vinculados (`/v1/sync/{channel_id}`): el móvil publica deltas diferenciales (altas, ediciones, importaciones y borrados con cola persistente en SQLite ante caídas de red) y descarga los cambios hechos en la web sin sobrescribir conflictos en silencio.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
 - [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
