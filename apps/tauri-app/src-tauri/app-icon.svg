@@ -1,6 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <!-- Icono fuente de CocinameTu (paleta "Mercado Fresco Pop" de UI_SPEC.md).
-       Regenerar el juego de iconos: cd apps/tauri-app && pnpm dlx @tauri-apps/cli icon src-tauri/app-icon.svg -->
+       Regenerar el juego de iconos: cd apps/tauri-app && pnpm dlx @tauri-apps/cli icon src-tauri/app-icon.svg
+       Las apps móviles no usan icons/, sino gen/android/app/src/main/res y
+       gen/apple/Assets.xcassets: hay que actualizar también esas carpetas. En iPhone el naranja
+       llena el cuadrado entero (sin esquinas transparentes) y en Android el fondo va aparte. -->
   <rect x="100" y="100" width="824" height="824" rx="186" fill="#FF6B35"/>
 
   <!-- Vapor -->
