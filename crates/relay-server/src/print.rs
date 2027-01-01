@@ -6,6 +6,12 @@ use crate::storage::{generate_opaque_id, PrintFileKind};
 
 /// Tiempo que el relay conserva los PDF de imprenta de un pedido antes de purgarlos (72 h).
 pub const PRINT_FILE_TTL_SECONDS: u32 = 72 * 3600;
+const MAX_TRIM_SIZE_CHARS: usize = 32;
+const MAX_QUOTE_ID_CHARS: usize = 64;
+
+pub(crate) fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// Errores del conector desacoplado de impresión bajo demanda (Print-on-Demand).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
@@ -80,43 +86,84 @@ pub trait PrintProvider: Send + Sync {
     ) -> Result<PrintCheckoutResponse, PrintProviderError>;
 }
 
+fn binding_base_cents(binding_type: &str) -> Result<u32, PrintProviderError> {
+    match binding_type {
+        "hardcover" => Ok(1_150),
+        "paperback" => Ok(590),
+        "coil" => Ok(680),
+        other => Err(PrintProviderError::InvalidSpec(format!(
+            "binding_type no soportado: '{other}'"
+        ))),
+    }
+}
+
+fn validate_bounded_printable(
+    value: &str,
+    field: &str,
+    max_chars: usize,
+) -> Result<(), PrintProviderError> {
+    if value.trim().is_empty() {
+        return Err(PrintProviderError::InvalidSpec(format!("{field} vacío")));
+    }
+    if value.chars().count() > max_chars {
+        return Err(PrintProviderError::InvalidSpec(format!(
+            "{field} no puede superar {max_chars} caracteres"
+        )));
+    }
+    if !value.chars().all(|c| !c.is_control()) {
+        return Err(PrintProviderError::InvalidSpec(format!(
+            "{field} contiene caracteres no imprimibles"
+        )));
+    }
+    Ok(())
+}
+
+/// Valida los parámetros físicos del libro compartidos entre `/v1/print/quote` y `/v1/print/checkout`.
+fn validate_physical_spec(
+    page_count: u16,
+    copies: u16,
+    country_code: &str,
+    binding_type: &str,
+) -> Result<(), PrintProviderError> {
+    if !(16..=800).contains(&page_count) {
+        return Err(PrintProviderError::InvalidSpec(
+            "page_count debe estar entre 16 y 800 páginas".to_string(),
+        ));
+    }
+    if copies == 0 || copies > 200 {
+        return Err(PrintProviderError::InvalidSpec(
+            "copies debe estar entre 1 y 200 ejemplares".to_string(),
+        ));
+    }
+    let country = country_code.trim();
+    if country.len() != 2 || !country.chars().all(|c| c.is_ascii_alphabetic()) {
+        return Err(PrintProviderError::InvalidSpec(
+            "country_code debe ser ISO-3166 alfa-2 (ej. 'ES')".to_string(),
+        ));
+    }
+    binding_base_cents(binding_type)?;
+    Ok(())
+}
+
 /// Presupuesto determinista de impresión y envío, compartido por el estimador local y el adaptador de
 /// checkout alojado. Solo usa metadatos físicos del libro (páginas, encuadernación, copias, país).
 fn estimate_quote(
     req: &PrintQuoteRequest,
     provider_name: &str,
 ) -> Result<PrintQuoteResponse, PrintProviderError> {
-    if req.page_count < 16 || req.page_count > 800 {
-        return Err(PrintProviderError::InvalidSpec(
-            "page_count debe estar entre 16 y 800 páginas".to_string(),
-        ));
-    }
-    if req.copies == 0 || req.copies > 200 {
-        return Err(PrintProviderError::InvalidSpec(
-            "copies debe estar entre 1 y 200 ejemplares".to_string(),
-        ));
-    }
-    if req.country_code.trim().len() != 2 {
-        return Err(PrintProviderError::InvalidSpec(
-            "country_code debe ser ISO-3166 alfa-2 (ej. 'ES')".to_string(),
-        ));
-    }
-
-    let binding_base_cents: u32 = match req.binding_type.as_str() {
-        "hardcover" => 1_150,
-        "paperback" => 590,
-        "coil" => 680,
-        other => {
-            return Err(PrintProviderError::InvalidSpec(format!(
-                "binding_type no soportado: '{other}'"
-            )));
-        }
-    };
+    validate_physical_spec(
+        req.page_count,
+        req.copies,
+        &req.country_code,
+        &req.binding_type,
+    )?;
+    validate_bounded_printable(&req.trim_size, "trim_size", MAX_TRIM_SIZE_CHARS)?;
+    let binding_base_cents = binding_base_cents(&req.binding_type)?;
 
     let per_page_cents: u32 = 6;
     let unit_print = binding_base_cents + u32::from(req.page_count) * per_page_cents;
     let printing_cents = unit_print * u32::from(req.copies);
-    let shipping_cents = if req.country_code.eq_ignore_ascii_case("ES") {
+    let shipping_cents = if req.country_code.trim().eq_ignore_ascii_case("ES") {
         495 + (u32::from(req.copies.saturating_sub(1)) * 120)
     } else {
         990 + (u32::from(req.copies.saturating_sub(1)) * 220)
@@ -133,16 +180,19 @@ fn estimate_quote(
     })
 }
 
-/// Validación común de una solicitud de checkout: presupuesto presente y hashes SHA-256 con forma válida.
+/// Validación común de una solicitud de checkout: presupuesto, parámetros físicos y hashes SHA-256 hex.
 fn validate_checkout_request(req: &PrintCheckoutRequest) -> Result<(), PrintProviderError> {
-    if req.quote_id.trim().is_empty() {
+    validate_bounded_printable(&req.quote_id, "quote_id", MAX_QUOTE_ID_CHARS)?;
+    validate_bounded_printable(&req.trim_size, "trim_size", MAX_TRIM_SIZE_CHARS)?;
+    validate_physical_spec(
+        req.page_count,
+        req.copies,
+        &req.country_code,
+        &req.binding_type,
+    )?;
+    if !is_sha256_hex(&req.interior_pdf_sha256) || !is_sha256_hex(&req.cover_pdf_sha256) {
         return Err(PrintProviderError::InvalidSpec(
-            "quote_id vacío".to_string(),
-        ));
-    }
-    if req.interior_pdf_sha256.len() != 64 || req.cover_pdf_sha256.len() != 64 {
-        return Err(PrintProviderError::InvalidSpec(
-            "los hashes SHA-256 de interior.pdf y cover.pdf deben tener 64 caracteres hex"
+            "los hashes SHA-256 de interior.pdf y cover.pdf deben ser 64 caracteres hexadecimales"
                 .to_string(),
         ));
     }
@@ -414,5 +464,121 @@ mod tests {
             provider.create_checkout(&short_hash),
             Err(PrintProviderError::InvalidSpec(_))
         ));
+        let mut non_hex_hash = checkout_request();
+        non_hex_hash.interior_pdf_sha256 = "g".repeat(64);
+        assert!(matches!(
+            provider.create_checkout(&non_hex_hash),
+            Err(PrintProviderError::InvalidSpec(_))
+        ));
+    }
+
+    #[test]
+    fn checkout_rejects_specs_that_quote_rejects() {
+        let local = LocalEstimatorPrintProvider;
+        let hosted =
+            HostedCheckoutPrintProvider::new("https://checkout.example", "https://cocinametu.es")
+                .expect("proveedor");
+        let providers: [&dyn PrintProvider; 2] = [&local, &hosted];
+
+        type SpecMutator = fn(&mut PrintQuoteRequest, &mut PrintCheckoutRequest);
+        let invalid_cases: [(&str, SpecMutator); 7] = [
+            ("páginas < 16", |q, c| {
+                q.page_count = 15;
+                c.page_count = 15;
+            }),
+            ("páginas > 800", |q, c| {
+                q.page_count = 801;
+                c.page_count = 801;
+            }),
+            ("copias == 0", |q, c| {
+                q.copies = 0;
+                c.copies = 0;
+            }),
+            ("copias > 200", |q, c| {
+                q.copies = 201;
+                c.copies = 201;
+            }),
+            ("país corto", |q, c| {
+                q.country_code = "E".to_string();
+                c.country_code = "E".to_string();
+            }),
+            ("país no alfabético", |q, c| {
+                q.country_code = "12".to_string();
+                c.country_code = "12".to_string();
+            }),
+            ("encuadernación desconocida", |q, c| {
+                q.binding_type = "leather".to_string();
+                c.binding_type = "leather".to_string();
+            }),
+        ];
+
+        for (label, mutate) in invalid_cases {
+            let mut quote_req = PrintQuoteRequest {
+                page_count: 96,
+                trim_size: "170x240mm".to_string(),
+                binding_type: "coil".to_string(),
+                paper_ppi: 400,
+                copies: 1,
+                country_code: "ES".to_string(),
+                postal_code: "46001".to_string(),
+            };
+            let mut ck_req = checkout_request();
+            mutate(&mut quote_req, &mut ck_req);
+
+            for provider in providers {
+                let q_err = provider
+                    .quote(&quote_req)
+                    .expect_err(&format!("{label}: quote debería fallar"));
+                let c_err = provider
+                    .create_checkout(&ck_req)
+                    .expect_err(&format!("{label}: checkout debería fallar"));
+                assert!(
+                    matches!(q_err, PrintProviderError::InvalidSpec(_)),
+                    "{label}: quote err inesperado: {q_err:?}"
+                );
+                assert_eq!(
+                    q_err, c_err,
+                    "{label}: quote y checkout deben dar el mismo detalle"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checkout_rejects_oversized_trim_size_and_quote_id() {
+        let local = LocalEstimatorPrintProvider;
+        let hosted =
+            HostedCheckoutPrintProvider::new("https://checkout.example", "https://cocinametu.es")
+                .expect("proveedor");
+
+        for provider in [&local as &dyn PrintProvider, &hosted as &dyn PrintProvider] {
+            let mut long_trim = checkout_request();
+            long_trim.trim_size = "x".repeat(33);
+            assert!(matches!(
+                provider.create_checkout(&long_trim),
+                Err(PrintProviderError::InvalidSpec(_))
+            ));
+
+            let mut ctrl_trim = checkout_request();
+            ctrl_trim.trim_size = "170x240mm\n".to_string();
+            assert!(matches!(
+                provider.create_checkout(&ctrl_trim),
+                Err(PrintProviderError::InvalidSpec(_))
+            ));
+
+            let mut long_quote = checkout_request();
+            long_quote.quote_id = "q".repeat(65);
+            assert!(matches!(
+                provider.create_checkout(&long_quote),
+                Err(PrintProviderError::InvalidSpec(_))
+            ));
+
+            let mut ctrl_quote = checkout_request();
+            ctrl_quote.quote_id = "quote\r\n1".to_string();
+            assert!(matches!(
+                provider.create_checkout(&ctrl_quote),
+                Err(PrintProviderError::InvalidSpec(_))
+            ));
+        }
     }
 }
