@@ -1662,6 +1662,14 @@ fn infer_flavor_profile(
     profile
 }
 
+fn words_contain_phrase(words: &[&str], phrase: &str) -> bool {
+    let target: Vec<&str> = phrase.split_whitespace().collect();
+    if target.is_empty() || words.len() < target.len() {
+        return false;
+    }
+    words.windows(target.len()).any(|w| w == target.as_slice())
+}
+
 fn infer_dish_category(
     title: &str,
     ingredients: &[IngredientItem],
@@ -1669,20 +1677,101 @@ fn infer_dish_category(
     catalog: &FoodCatalogIndex,
 ) -> DishCategory {
     let norm_title = normalize_search_text(title);
+    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
 
-    // 1. Bebidas
+    // 0. Reglas específicas de dos o más palabras para desambiguar cabeceras polisémicas
+    // ("cóctel de" + marisco, "crema pastelera", "crema de" + licor, "flan de" + verdura,
+    // "tostadas francesas", "huevos batidos", "arroz caldoso").
+    for savory_cocktail in [
+        "coctel de gambas",
+        "coctel de gamba",
+        "coctel de langostinos",
+        "coctel de langostino",
+        "coctel de marisco",
+        "coctel de mariscos",
+        "coctel de cangrejo",
+        "coctel de aguacate",
+        "coctel de salmon",
+        "coctel de pulpo",
+    ] {
+        if words_contain_phrase(&title_words, savory_cocktail) {
+            return DishCategory::Starter;
+        }
+    }
+
+    for savory_flan in [
+        "flan de verdura",
+        "flan de verduras",
+        "flan de calabacin",
+        "flan de espinacas",
+        "flan de esparragos",
+        "flan de puerros",
+        "flan de setas",
+        "flan de coliflor",
+        "flan de zanahoria",
+        "flan de berenjena",
+        "flan de pescado",
+    ] {
+        if words_contain_phrase(&title_words, savory_flan) {
+            return DishCategory::Starter;
+        }
+    }
+
+    for cream_liquor in [
+        "crema de orujo",
+        "crema de whisky",
+        "crema de aguardiente",
+        "crema de licor",
+        "crema de ron",
+        "crema de anis",
+    ] {
+        if words_contain_phrase(&title_words, cream_liquor) {
+            return DishCategory::Drink;
+        }
+    }
+
+    for dessert_phrase in [
+        "crema pastelera",
+        "crema catalana",
+        "tostada francesa",
+        "tostadas francesas",
+    ] {
+        if words_contain_phrase(&title_words, dessert_phrase) {
+            return DishCategory::Dessert;
+        }
+    }
+
+    for main_phrase in [
+        "arroz caldoso",
+        "arroces caldosos",
+        "huevo batido",
+        "huevos batidos",
+    ] {
+        if words_contain_phrase(&title_words, main_phrase) {
+            return DishCategory::Main;
+        }
+    }
+
+    // 1. Bebidas (comparación por palabra/frase completa sobre el título)
     for kw in [
         "sangria",
+        "sangrias",
         "batido",
+        "batidos",
         "limonada",
+        "limonadas",
         "horchata",
+        "horchatas",
         "granizado",
+        "granizados",
         "zumo",
+        "zumos",
         "chocolate a la taza",
         "coctel",
+        "cocteles",
         "agua de valencia",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Drink;
         }
     }
@@ -1690,6 +1779,7 @@ fn infer_dish_category(
     // 2. Salsas
     for kw in [
         "salsa",
+        "salsas",
         "alioli",
         "mayonesa",
         "mahonesa",
@@ -1699,81 +1789,108 @@ fn infer_dish_category(
         "romesco",
         "pesto",
     ] {
-        if norm_title.starts_with(kw) || norm_title.contains(&format!(" {kw} ")) {
-            // Evitar clasificar "Albóndigas en salsa" como Sauce
-            if !norm_title.contains(" en salsa") && !norm_title.contains(" con salsa") {
-                return DishCategory::Sauce;
-            }
+        if words_contain_phrase(&title_words, kw)
+            && !words_contain_phrase(&title_words, "en salsa")
+            && !words_contain_phrase(&title_words, "con salsa")
+        {
+            return DishCategory::Sauce;
         }
     }
 
     // 3. Postres y dulces tradicionales
     for kw in [
         "bizcocho",
+        "bizcochos",
         "tarta",
+        "tartas",
+        "tartaleta",
+        "tartaletas",
         "flan",
+        "flanes",
         "natillas",
         "arroz con leche",
         "torrija",
         "torrijas",
         "magdalena",
+        "magdalenas",
+        "galleta",
         "galletas",
+        "churro",
         "churros",
+        "bunuelo",
         "bunuelos",
-        "crema catalana",
+        "sopaipilla",
+        "sopaipillas",
         "leche frita",
         "brownie",
+        "brownies",
         "mousse",
         "roscon",
+        "roscones",
         "polvoron",
+        "polvorones",
         "mantecado",
+        "mantecados",
         "postre",
+        "postres",
         "peras al vino",
         "manzanas asadas",
         "quesada",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Dessert;
         }
     }
 
     // 4. Sopas, cremas y cuchara fría/caliente líquida
-    if norm_title.starts_with("crema ") && !norm_title.contains("crema catalana") {
+    if title_words.first() == Some(&"crema") {
         return DishCategory::Soup;
     }
     for kw in [
         "sopa",
+        "sopas",
         "crema de",
+        "cremas de",
         "gazpacho",
         "salmorejo",
         "ajoblanco",
         "ajo blanco",
         "caldo",
+        "caldos",
         "consome",
         "pure de",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Soup;
         }
     }
 
     // 5. Entrantes, ensaladas y tapas
     for kw in [
+        "tartar",
+        "tartares",
         "ensalada",
+        "ensaladas",
         "ensaladilla",
+        "croqueta",
         "croquetas",
         "gambas al ajillo",
         "patatas bravas",
         "huevos rellenos",
         "boquerones en vinagre",
         "tosta",
+        "tostas",
+        "tostada",
+        "tostadas",
         "aperitivo",
+        "aperitivos",
         "entrante",
+        "entrantes",
         "escalivada",
         "pulpo a la gallega",
         "pimientos del piquillo rellenos",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Starter;
         }
     }

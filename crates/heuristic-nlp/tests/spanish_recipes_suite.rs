@@ -1025,3 +1025,33 @@ fn fahrenheit_is_converted() {
     assert_eq!(paso_c.temperature_celsius, Some(180));
     assert_eq!(paso_c.timer_seconds, Some(1500));
 }
+
+#[test]
+fn category_uses_whole_words() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let expected_table = [
+        ("Tartar de atún", DishCategory::Starter),
+        ("Cóctel de gambas", DishCategory::Starter),
+        ("Crema pastelera", DishCategory::Dessert),
+        ("Arroz caldoso con bogavante", DishCategory::Main),
+        ("Huevos batidos con jamón", DishCategory::Main),
+        ("Flan de verduras", DishCategory::Starter),
+        ("Sopaipillas", DishCategory::Dessert),
+        ("Crema de orujo", DishCategory::Drink),
+        ("Tostadas francesas", DishCategory::Dessert),
+    ];
+
+    for (titulo, expected) in expected_table {
+        let doc = parse_ocr_recipe(
+            &format!(
+                "{titulo}\nIngredientes:\n- 200 g de atún\n- 1 cebolla\nPreparación:\n1. Mezclar todo."
+            ),
+            &catalog,
+        )
+        .expect("receta");
+        assert_eq!(
+            doc.category, expected,
+            "categoría incorrecta para '{titulo}'"
+        );
+    }
+}
