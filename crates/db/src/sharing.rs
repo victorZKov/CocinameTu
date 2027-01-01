@@ -73,6 +73,8 @@ pub struct LinkedBrowserRow {
     pub last_synced_seq: u64,
     pub last_pulled_seq: u64,
     pub revoked: bool,
+    /// Anulación pedida que el servidor todavía no ha confirmado.
+    pub revocation_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,8 +569,8 @@ impl Database {
         self.conn.execute(
             "INSERT INTO linked_browsers (
                 channel_id, device_label, relay_base_url, sync_key_b64, revoke_secret_b64,
-                paired_at_unix, last_synced_seq, last_pulled_seq, revoked
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                paired_at_unix, last_synced_seq, last_pulled_seq, revoked, revocation_pending
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(channel_id) DO UPDATE SET
                 device_label = excluded.device_label,
                 relay_base_url = excluded.relay_base_url,
@@ -577,7 +579,8 @@ impl Database {
                 paired_at_unix = excluded.paired_at_unix,
                 last_synced_seq = excluded.last_synced_seq,
                 last_pulled_seq = excluded.last_pulled_seq,
-                revoked = excluded.revoked",
+                revoked = excluded.revoked,
+                revocation_pending = excluded.revocation_pending",
             params![
                 row.channel_id,
                 row.device_label,
@@ -588,6 +591,7 @@ impl Database {
                 last_synced_seq,
                 last_pulled_seq,
                 i64::from(u8::from(row.revoked)),
+                i64::from(u8::from(row.revocation_pending)),
             ],
         )?;
         Ok(())
@@ -597,7 +601,7 @@ impl Database {
     pub fn list_linked_browsers(&self) -> Result<Vec<LinkedBrowserRow>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT channel_id, device_label, relay_base_url, sync_key_b64, revoke_secret_b64,
-                    paired_at_unix, last_synced_seq, last_pulled_seq, revoked
+                    paired_at_unix, last_synced_seq, last_pulled_seq, revoked, revocation_pending
              FROM linked_browsers
              ORDER BY paired_at_unix ASC, channel_id ASC",
         )?;
@@ -613,6 +617,7 @@ impl Database {
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -628,6 +633,7 @@ impl Database {
             last_synced_i64,
             last_pulled_i64,
             revoked_i64,
+            revocation_pending_i64,
         ) in raw_rows
         {
             out.push(LinkedBrowserRow {
@@ -650,6 +656,7 @@ impl Database {
                     }
                 })?,
                 revoked: revoked_i64 != 0,
+                revocation_pending: revocation_pending_i64 != 0,
             });
         }
         Ok(out)
@@ -762,11 +769,29 @@ impl Database {
         Ok(())
     }
 
+    /// Deja un navegador vinculado pendiente de anular y limpia su cola: ya no se le publica nada.
+    pub fn mark_linked_browser_revocation_pending(
+        &mut self,
+        channel_id: &str,
+    ) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE linked_browsers SET revocation_pending = 1 WHERE channel_id = ?1 AND revoked = 0",
+            params![channel_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_sync_outbox WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Marca como revocado un navegador vinculado en SQLite y limpia su cola pendiente.
     pub fn mark_linked_browser_revoked(&mut self, channel_id: &str) -> Result<(), DbError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE linked_browsers SET revoked = 1 WHERE channel_id = ?1",
+            "UPDATE linked_browsers SET revoked = 1, revocation_pending = 0 WHERE channel_id = ?1",
             params![channel_id],
         )?;
         tx.execute(
@@ -1475,7 +1500,7 @@ mod tests {
             })
             .expect("version");
         // Se aplican todas las migraciones pendientes: la V3 de compartición y las posteriores.
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(db.load_dictation_draft().expect("draft table"), None);
 
         let migrated = db
@@ -1634,6 +1659,69 @@ mod tests {
     }
 
     #[test]
+    fn linked_browser_saved_before_v5_is_migrated_and_keeps_pending_revocation() {
+        let dir = std::env::temp_dir().join(format!("linked-browsers-v5-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+
+        {
+            // Base de datos tal como la dejaba la versión anterior: esquema 4 y la tabla sin la
+            // columna nueva.
+            let conn = rusqlite::Connection::open(&path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+            )
+            .expect("migrations table");
+            for sql in [
+                include_str!("migrations.sql"),
+                include_str!("migrations_v2.sql"),
+                include_str!("migrations_v3.sql"),
+                include_str!("migrations_v4.sql"),
+            ] {
+                conn.execute_batch(sql).expect("migration");
+            }
+            conn.execute_batch(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, 1), (2, 1), (3, 1), (4, 1);
+                 CREATE TABLE linked_browsers (
+                    channel_id TEXT PRIMARY KEY, device_label TEXT NOT NULL,
+                    relay_base_url TEXT NOT NULL, sync_key_b64 TEXT NOT NULL,
+                    revoke_secret_b64 TEXT NOT NULL, paired_at_unix INTEGER NOT NULL,
+                    last_synced_seq INTEGER NOT NULL DEFAULT 1,
+                    last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO linked_browsers
+                    VALUES ('ch-v4', 'Firefox Casa', 'https://cocinametu.es', 'k', 's', 1, 1, 0, 0);",
+            )
+            .expect("v4 data");
+        }
+
+        {
+            let mut db = Database::open(&path).expect("open and migrate");
+            let list = db.list_linked_browsers().expect("list");
+            assert_eq!(list.len(), 1);
+            assert!(!list[0].revoked);
+            assert!(!list[0].revocation_pending);
+            db.mark_linked_browser_revocation_pending("ch-v4")
+                .expect("pending");
+        }
+
+        let mut reopened = Database::open(&path).expect("reopen");
+        let list = reopened.list_linked_browsers().expect("list");
+        assert!(list[0].revocation_pending);
+        assert!(!list[0].revoked);
+
+        reopened
+            .mark_linked_browser_revoked("ch-v4")
+            .expect("revoke");
+        let list = reopened.list_linked_browsers().expect("list");
+        assert!(list[0].revoked);
+        assert!(!list[0].revocation_pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn linked_browsers_survive_reopen_and_track_pulled_seq() {
         let dir = std::env::temp_dir().join(format!("linked-browsers-{}", new_uuid_v7()));
         std::fs::create_dir_all(&dir).expect("create dir");
@@ -1651,6 +1739,7 @@ mod tests {
                 last_synced_seq: 1,
                 last_pulled_seq: 1,
                 revoked: false,
+                revocation_pending: false,
             };
             db.upsert_linked_browser(&row).expect("upsert");
             db.update_linked_browser_pulled_seq("ch-test-01", 7)

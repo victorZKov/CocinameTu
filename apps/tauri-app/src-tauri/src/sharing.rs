@@ -1827,6 +1827,9 @@ impl TauriCoreState {
             deleted_count: u32,
         }
 
+        // También cubre la apertura de la app, que descarga los cambios y por eso pasa por aquí.
+        self.retry_pending_revocations_with_timeout(timeout).await?;
+
         let jobs: Vec<PendingPushJob> = {
             let mut guard = self
                 .inner
@@ -1841,7 +1844,7 @@ impl TauriCoreState {
             let mut prepared = Vec::new();
             for rec in linked_browsers
                 .iter()
-                .filter(|b| !b.info.revoked && !b.info.relay_base_url.trim().is_empty())
+                .filter(|b| b.accepts_sync() && !b.info.relay_base_url.trim().is_empty())
             {
                 let channel_id = &rec.info.channel_id;
                 let pending = db
@@ -1929,6 +1932,14 @@ impl TauriCoreState {
         let mut result = SyncPushResultDto::default();
 
         for job in jobs {
+            // La anulación se puede haber pedido mientras se enviaban los trabajos anteriores.
+            let revocation_requested = self
+                .list_linked_browsers()?
+                .iter()
+                .any(|b| b.channel_id == job.channel_id && b.revocation_pending);
+            if revocation_requested {
+                continue;
+            }
             if !is_allowed_server_origin(&job.base_url) {
                 return Err(sharing_error(
                     "invalid_server",
@@ -2005,6 +2016,7 @@ impl TauriCoreState {
                         .find(|b| b.info.channel_id == job.channel_id)
                     {
                         rec.info.revoked = true;
+                        rec.info.revocation_pending = false;
                     }
                     guard
                         .db
@@ -2050,7 +2062,7 @@ impl TauriCoreState {
             guard
                 .linked_browsers
                 .iter()
-                .filter(|b| !b.info.revoked && !b.info.relay_base_url.trim().is_empty())
+                .filter(|b| b.accepts_sync() && !b.info.relay_base_url.trim().is_empty())
                 .map(|b| {
                     (
                         b.info.channel_id.clone(),
@@ -2111,6 +2123,7 @@ impl TauriCoreState {
                         .find(|b| b.info.channel_id == channel_id)
                     {
                         rec.info.revoked = true;
+                        rec.info.revocation_pending = false;
                     }
                     guard
                         .db
@@ -2188,7 +2201,7 @@ impl TauriCoreState {
                 let still_active = guard
                     .linked_browsers
                     .iter()
-                    .any(|b| b.info.channel_id == channel_id && !b.info.revoked);
+                    .any(|b| b.info.channel_id == channel_id && b.accepts_sync());
                 if !still_active {
                     continue;
                 }

@@ -1436,3 +1436,295 @@ async fn linked_browser_can_be_listed_and_revoked_after_reopening_the_app() {
     destroy_web_session_core();
     server.abort();
 }
+
+/// Relay real al que se le puede hacer responder con un error a la anulación o a la aprobación.
+struct FaultyRelay {
+    base_url: String,
+    /// Estado con el que se contesta a `DELETE` sin que llegue al relay; 0 lo deja pasar.
+    delete_status: Arc<AtomicUsize>,
+    /// Lo mismo para `POST .../approve`.
+    approve_status: Arc<AtomicUsize>,
+    /// Peticiones `GET` y `POST` recibidas en `/v1/sync/{channel_id}`.
+    sync_hits: Arc<AtomicUsize>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl FaultyRelay {
+    async fn spawn() -> Self {
+        let delete_status = Arc::new(AtomicUsize::new(0));
+        let approve_status = Arc::new(AtomicUsize::new(0));
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let (delete, approve, hits) = (
+            Arc::clone(&delete_status),
+            Arc::clone(&approve_status),
+            Arc::clone(&sync_hits),
+        );
+        let router = build_relay_router(RelayAppState::new_in_memory()).layer(middleware::from_fn(
+            move |req: Request, next: Next| {
+                let (delete, approve, hits) =
+                    (Arc::clone(&delete), Arc::clone(&approve), Arc::clone(&hits));
+                async move {
+                    let is_delete = req.method() == axum::http::Method::DELETE;
+                    let path = req.uri().path();
+                    let forced = if is_delete {
+                        delete.load(Ordering::SeqCst)
+                    } else if path.ends_with("/approve") {
+                        approve.load(Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    if !is_delete && path.starts_with("/v1/sync/") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    match u16::try_from(forced)
+                        .ok()
+                        .and_then(|code| StatusCode::from_u16(code).ok())
+                    {
+                        Some(status) => Response::builder()
+                            .status(status)
+                            .body(Body::empty())
+                            .expect("respuesta forzada"),
+                        None => next.run(req).await,
+                    }
+                }
+            },
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Self {
+            base_url,
+            delete_status,
+            approve_status,
+            sync_hits,
+            server,
+        }
+    }
+
+    /// Para el servidor y espera a que deje de aceptar conexiones.
+    async fn stop(self) {
+        self.server.abort();
+        let _ = self.server.await;
+    }
+
+    async fn pair(&self, mobile: &TauriCoreState, session_id: &str) -> LinkedBrowserDto {
+        // El navegador completa el emparejamiento: así hay token de canal para `channel_status`.
+        pair_mobile_and_web_live(mobile, &self.base_url, session_id).await
+    }
+
+    async fn channel_status(&self, channel_id: &str) -> reqwest::StatusCode {
+        reqwest::Client::new()
+            .get(format!("{}/v1/sync/{channel_id}", self.base_url))
+            .header("x-sync-token", web_sync_token())
+            .send()
+            .await
+            .expect("GET /v1/sync")
+            .status()
+    }
+}
+
+fn only_linked_browser(mobile: &TauriCoreState) -> LinkedBrowserDto {
+    let mut list = mobile.list_linked_browsers().expect("listar");
+    assert_eq!(list.len(), 1);
+    list.remove(0)
+}
+
+fn assert_sharing_code(err: TauriBoundaryError, expected: &str) {
+    match err {
+        TauriBoundaryError::Sharing { code, message } => {
+            assert_eq!(code, expected);
+            assert!(!message.trim().is_empty());
+        }
+        other => panic!("se esperaba Sharing({expected}), recibido: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn revoke_is_not_marked_when_relay_is_unreachable() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    let linked = relay.pair(&mobile, "qrs-rust23-offline-01").await;
+    relay.stop().await;
+
+    let err = mobile
+        .revoke_linked_browser_via_relay(&linked.channel_id)
+        .await
+        .expect_err("sin servidor no se puede anular");
+    assert_sharing_code(err, "revoke_unreachable");
+    let listed = only_linked_browser(&mobile);
+    assert!(!listed.revoked);
+    assert!(listed.revocation_pending);
+
+    destroy_web_session_core();
+}
+
+#[tokio::test]
+async fn revoke_is_not_marked_on_relay_error_status() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+
+    for status in [401, 500] {
+        let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+        let linked = relay
+            .pair(&mobile, &format!("qrs-rust23-status-{status}"))
+            .await;
+        relay.delete_status.store(status, Ordering::SeqCst);
+
+        let err = mobile
+            .revoke_linked_browser_via_relay(&linked.channel_id)
+            .await
+            .expect_err("un error del servidor no anula el vínculo");
+        assert_sharing_code(err, "revoke_rejected");
+        let listed = only_linked_browser(&mobile);
+        assert!(!listed.revoked, "estado {status}");
+        assert!(listed.revocation_pending, "estado {status}");
+
+        // 404: el canal ya no existe, la anulación se da por hecha.
+        relay.delete_status.store(404, Ordering::SeqCst);
+        let revoked = mobile
+            .revoke_linked_browser_via_relay(&linked.channel_id)
+            .await
+            .expect("anular un canal inexistente");
+        assert!(revoked.revoked);
+        assert!(!revoked.revocation_pending);
+        relay.delete_status.store(0, Ordering::SeqCst);
+    }
+
+    destroy_web_session_core();
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn failed_pairing_leaves_no_linked_browser() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+    relay.approve_status.store(500, Ordering::SeqCst);
+    let app_dir = TempAppDir::new();
+    let mobile = app_dir.open_app();
+    let qr_uri = register_web_qr_session(&relay.base_url, "qrs-rust23-approve-01").await;
+
+    mobile
+        .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
+    mobile
+        .pair_web_qr_via_relay(&relay.base_url, &qr_uri, "Firefox Sobremesa")
+        .await
+        .expect_err("el relay rechaza la aprobación");
+    assert!(mobile.list_linked_browsers().expect("listar").is_empty());
+    assert!(app_dir
+        .open_app()
+        .list_linked_browsers()
+        .expect("listar")
+        .is_empty());
+
+    destroy_web_session_core();
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn revoked_channel_is_gone_and_the_browser_is_listed_as_revoked() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    let linked = relay.pair(&mobile, "qrs-rust23-gone-01").await;
+
+    mobile
+        .revoke_linked_browser_via_relay(&linked.channel_id)
+        .await
+        .expect("anular");
+    let listed = only_linked_browser(&mobile);
+    assert!(listed.revoked);
+    assert!(!listed.revocation_pending);
+    assert_eq!(
+        relay.channel_status(&linked.channel_id).await,
+        reqwest::StatusCode::GONE
+    );
+
+    destroy_web_session_core();
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn pending_revocation_stops_sync_and_is_completed_by_a_later_operation() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    let linked = relay.pair(&mobile, "qrs-rust23-retry-01").await;
+    relay.delete_status.store(500, Ordering::SeqCst);
+    mobile
+        .revoke_linked_browser_via_relay(&linked.channel_id)
+        .await
+        .expect_err("anulación rechazada");
+
+    mobile
+        .save_recipe(
+            sample_web_recipe(new_uuid_v7(), "Pisto tras anular", "1 calabacín"),
+            SourceType::Manual,
+        )
+        .expect("guardar receta");
+    let pushed = mobile.push_pending_sync_deltas().await.expect("publicar");
+    assert_eq!(pushed.channels_pushed, 0);
+    mobile.pull_linked_browsers_sync().await.expect("descargar");
+    assert_eq!(
+        relay.sync_hits.load(Ordering::SeqCst),
+        0,
+        "a un navegador pendiente de anular no se le publica ni se le descarga nada"
+    );
+    assert!(mobile
+        .build_encrypted_delta_for_channel(&linked.channel_id)
+        .is_err());
+    assert!(only_linked_browser(&mobile).revocation_pending);
+
+    relay.delete_status.store(0, Ordering::SeqCst);
+    mobile.pull_linked_browsers_sync().await.expect("descargar");
+    let listed = only_linked_browser(&mobile);
+    assert!(listed.revoked);
+    assert!(!listed.revocation_pending);
+    assert_eq!(
+        relay.channel_status(&linked.channel_id).await,
+        reqwest::StatusCode::GONE
+    );
+
+    destroy_web_session_core();
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn pending_revocation_survives_reopening_the_app() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay = FaultyRelay::spawn().await;
+    let app_dir = TempAppDir::new();
+    let linked = {
+        let mobile = app_dir.open_app();
+        let linked = relay.pair(&mobile, "qrs-rust23-reopen-01").await;
+        relay.delete_status.store(500, Ordering::SeqCst);
+        mobile
+            .revoke_linked_browser_via_relay(&linked.channel_id)
+            .await
+            .expect_err("anulación rechazada");
+        linked
+    };
+
+    let reopened = app_dir.open_app();
+    let listed = only_linked_browser(&reopened);
+    assert!(!listed.revoked);
+    assert!(listed.revocation_pending);
+
+    // La app pide los cambios al abrirse (`AppShell.svelte`), y eso reintenta la anulación.
+    relay.delete_status.store(0, Ordering::SeqCst);
+    reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("descargar");
+    assert!(only_linked_browser(&reopened).revoked);
+    assert_eq!(
+        relay.channel_status(&linked.channel_id).await,
+        reqwest::StatusCode::GONE
+    );
+
+    destroy_web_session_core();
+    relay.stop().await;
+}

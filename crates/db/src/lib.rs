@@ -40,12 +40,14 @@ const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
 const MIGRATION_V2_SQL: &str = include_str!("migrations_v2.sql");
 const MIGRATION_V3_SQL: &str = include_str!("migrations_v3.sql");
 const MIGRATION_V4_SQL: &str = include_str!("migrations_v4.sql");
+const MIGRATION_V5_SQL: &str = include_str!("migrations_v5.sql");
 /// Migraciones en orden; cada una se aplica una sola vez dentro de su propia transacción.
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, MIGRATION_V1_SQL),
     (2, MIGRATION_V2_SQL),
     (3, MIGRATION_V3_SQL),
     (4, MIGRATION_V4_SQL),
+    (5, MIGRATION_V5_SQL),
 ];
 
 const FTS_STOPWORDS_ES: &[&str] = &[
@@ -252,7 +254,6 @@ impl Database {
 
         ensure_food_catalog_provenance_columns(&mut self.conn)?;
         ensure_app_settings_table(&mut self.conn)?;
-        ensure_linked_browsers_table(&mut self.conn)?;
         ensure_pending_sync_outbox_table(&mut self.conn)?;
         ensure_sync_delta_counters_table(&mut self.conn)?;
         ensure_collaborative_mailboxes_table(&mut self.conn)?;
@@ -1440,23 +1441,6 @@ fn ensure_app_settings_table(conn: &mut Connection) -> Result<(), DbError> {
         "CREATE TABLE IF NOT EXISTS app_settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        );",
-    )?;
-    Ok(())
-}
-
-fn ensure_linked_browsers_table(conn: &mut Connection) -> Result<(), DbError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS linked_browsers (
-            channel_id TEXT PRIMARY KEY,
-            device_label TEXT NOT NULL,
-            relay_base_url TEXT NOT NULL,
-            sync_key_b64 TEXT NOT NULL,
-            revoke_secret_b64 TEXT NOT NULL,
-            paired_at_unix INTEGER NOT NULL,
-            last_synced_seq INTEGER NOT NULL DEFAULT 1,
-            last_pulled_seq INTEGER NOT NULL DEFAULT 0,
-            revoked INTEGER NOT NULL DEFAULT 0
         );",
     )?;
     Ok(())

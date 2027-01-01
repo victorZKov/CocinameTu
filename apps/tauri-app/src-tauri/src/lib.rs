@@ -354,6 +354,10 @@ pub struct LinkedBrowserDto {
     pub paired_at_unix: i64,
     pub last_synced_seq: u64,
     pub revoked: bool,
+    /// Se ha pedido anular y el servidor todavía no lo ha confirmado: el navegador conserva el
+    /// acceso al canal, pero la app ya no le publica ni descarga nada.
+    #[serde(default)]
+    pub revocation_pending: bool,
 }
 
 pub(crate) struct LinkedBrowserRecord {
@@ -361,6 +365,13 @@ pub(crate) struct LinkedBrowserRecord {
     pub(crate) sync_key: SyncChannelKey,
     pub(crate) revoke_secret_b64: zeroize::Zeroizing<String>,
     pub(crate) last_pulled_seq: u64,
+}
+
+impl LinkedBrowserRecord {
+    /// Solo se intercambian recetas con un navegador sin anulación, ni hecha ni pendiente.
+    pub(crate) fn accepts_sync(&self) -> bool {
+        !self.info.revoked && !self.info.revocation_pending
+    }
 }
 
 pub(crate) fn linked_browser_row_from_record(rec: &LinkedBrowserRecord) -> LinkedBrowserRow {
@@ -374,6 +385,7 @@ pub(crate) fn linked_browser_row_from_record(rec: &LinkedBrowserRecord) -> Linke
         last_synced_seq: rec.info.last_synced_seq,
         last_pulled_seq: rec.last_pulled_seq,
         revoked: rec.info.revoked,
+        revocation_pending: rec.info.revocation_pending,
     }
 }
 
@@ -386,7 +398,7 @@ pub(crate) fn enqueue_sync_for_active_browsers(
 ) -> Result<(), TauriBoundaryError> {
     let channel_ids: Vec<String> = linked_browsers
         .iter()
-        .filter(|b| !b.info.revoked && exclude_channel_id != Some(b.info.channel_id.as_str()))
+        .filter(|b| b.accepts_sync() && exclude_channel_id != Some(b.info.channel_id.as_str()))
         .map(|b| b.info.channel_id.clone())
         .collect();
     db.enqueue_sync_change_for_channels(&channel_ids, recipe_id, op)
@@ -409,6 +421,7 @@ fn linked_browsers_from_db(db: &Database) -> Result<Vec<LinkedBrowserRecord>, Ta
                 paired_at_unix: row.paired_at_unix,
                 last_synced_seq: row.last_synced_seq,
                 revoked: row.revoked,
+                revocation_pending: row.revocation_pending,
             },
             sync_key,
             revoke_secret_b64: zeroize::Zeroizing::new(row.revoke_secret_b64),
@@ -1851,6 +1864,9 @@ impl TauriCoreState {
     /// 1. Exige la confirmación dada para este mismo `qr_uri`, y la gasta.
     /// 2. Verifica en tiempo constante `BLAKE3(pk_web) == h` (protección anti-MITM).
     /// 3. Encapsula `K_sync` (256 bits) con `X-Wing`, firma con `Ed25519 + ML-DSA-65` y cifra el snapshot inicial con `XChaCha20-Poly1305`.
+    ///
+    /// Añade el navegador a la lista en memoria sin esperar al servidor. El emparejamiento real
+    /// ([`Self::pair_web_qr_via_relay`]) no la usa: añade el navegador cuando el servidor acepta.
     pub fn prepare_web_qr_approval(
         &self,
         qr_uri: &str,
@@ -1858,6 +1874,26 @@ impl TauriCoreState {
         relay_base_url: &str,
         device_label: &str,
     ) -> Result<(String, ApproveQrSessionRequest, LinkedBrowserDto), TauriBoundaryError> {
+        let (session_id, req, record) =
+            self.build_web_qr_approval(qr_uri, fetched_pk_web, relay_base_url, device_label)?;
+        let dto = record.info.clone();
+        self.inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+            .linked_browsers
+            .push(record);
+        Ok((session_id, req, dto))
+    }
+
+    /// Primer paso del emparejamiento: construye la aprobación y el registro del navegador, sin
+    /// añadirlo todavía a la lista.
+    fn build_web_qr_approval(
+        &self,
+        qr_uri: &str,
+        fetched_pk_web: &[u8],
+        relay_base_url: &str,
+        device_label: &str,
+    ) -> Result<(String, ApproveQrSessionRequest, LinkedBrowserRecord), TauriBoundaryError> {
         let parsed = parse_qr_pairing_uri(qr_uri)
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
 
@@ -1914,6 +1950,7 @@ impl TauriCoreState {
             paired_at_unix: now,
             last_synced_seq: 1,
             revoked: false,
+            revocation_pending: false,
         };
 
         let req = ApproveQrSessionRequest {
@@ -1924,14 +1961,35 @@ impl TauriCoreState {
             initial_sync_blob_b64: Some(encode_base64url(&encrypted_snapshot)),
         };
 
-        guard.linked_browsers.push(LinkedBrowserRecord {
-            info: dto.clone(),
+        let record = LinkedBrowserRecord {
+            info: dto,
             sync_key: approval.sync_key,
             revoke_secret_b64: approval.revoke_secret_b64,
             last_pulled_seq: 0,
-        });
+        };
 
-        Ok((parsed.session_id, req, dto))
+        Ok((parsed.session_id, req, record))
+    }
+
+    /// Segundo paso del emparejamiento, cuando el servidor ha aceptado la aprobación: añade el
+    /// navegador a la lista y lo guarda.
+    fn confirm_linked_browser(
+        &self,
+        record: LinkedBrowserRecord,
+    ) -> Result<(), TauriBoundaryError> {
+        // No se usa `lock()`: si la app se ha cerrado con huella mientras respondía el servidor, hay
+        // que guardar igualmente el secreto, porque sin él no se puede anular el canal ya creado.
+        let mut guard = self
+            .inner
+            .data
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let row = linked_browser_row_from_record(&record);
+        guard.linked_browsers.push(record);
+        guard
+            .db
+            .upsert_linked_browser(&row)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))
     }
 
     /// Genera un nuevo delta diferencial cifrado con `K_sync` para un navegador vinculado activo,
@@ -1953,7 +2011,7 @@ impl TauriCoreState {
 
         let rec = linked_browsers
             .iter_mut()
-            .find(|b| b.info.channel_id == channel_id && !b.info.revoked)
+            .find(|b| b.info.channel_id == channel_id && b.accepts_sync())
             .ok_or_else(|| {
                 TauriBoundaryError::CryptoOrBackup(format!(
                     "canal no encontrado o revocado: {channel_id}"
@@ -2019,37 +2077,76 @@ impl TauriCoreState {
             .collect())
     }
 
-    /// Marca como revocado un navegador vinculado y devuelve `(relay_base_url, X-Revoke-Secret)`.
-    pub fn mark_linked_browser_revoked(
+    /// Marca como revocado un navegador vinculado. Solo se llama cuando el servidor ya no tiene su
+    /// canal o cuando su dirección no es un origen al que se pueda enviar el secreto.
+    fn mark_linked_browser_revoked(
         &self,
         channel_id: &str,
-    ) -> Result<(String, zeroize::Zeroizing<String>, LinkedBrowserDto), TauriBoundaryError> {
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let out = {
-            let rec = guard
-                .linked_browsers
-                .iter_mut()
-                .find(|b| b.info.channel_id == channel_id)
-                .ok_or_else(|| {
-                    TauriBoundaryError::CryptoOrBackup(format!(
-                        "navegador vinculado no encontrado: {channel_id}"
-                    ))
-                })?;
-            rec.info.revoked = true;
-            (
-                rec.info.relay_base_url.clone(),
-                rec.revoke_secret_b64.clone(),
-                rec.info.clone(),
-            )
-        };
         guard
             .db
             .mark_linked_browser_revoked(channel_id)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Ok(out)
+        let rec = guard
+            .linked_browsers
+            .iter_mut()
+            .find(|b| b.info.channel_id == channel_id)
+            .ok_or_else(|| linked_browser_not_found(channel_id))?;
+        rec.info.revoked = true;
+        rec.info.revocation_pending = false;
+        Ok(rec.info.clone())
+    }
+
+    /// Guarda que hay que anular el navegador, antes de pedírselo al servidor: si la app se cierra
+    /// durante la petición, se reintenta al volver a abrirla. Devuelve el secreto de revocación.
+    fn start_linked_browser_revocation(
+        &self,
+        channel_id: &str,
+    ) -> Result<(zeroize::Zeroizing<String>, LinkedBrowserDto), TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard
+            .db
+            .mark_linked_browser_revocation_pending(channel_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let rec = guard
+            .linked_browsers
+            .iter_mut()
+            .find(|b| b.info.channel_id == channel_id)
+            .ok_or_else(|| linked_browser_not_found(channel_id))?;
+        if !rec.info.revoked {
+            rec.info.revocation_pending = true;
+        }
+        Ok((rec.revoke_secret_b64.clone(), rec.info.clone()))
+    }
+
+    /// Vuelve a pedir al servidor las anulaciones pendientes. Las que fallen siguen pendientes.
+    pub async fn retry_pending_revocations(&self) -> Result<(), TauriBoundaryError> {
+        self.retry_pending_revocations_with_timeout(sharing::HTTP_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn retry_pending_revocations_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), TauriBoundaryError> {
+        let pending: Vec<String> = self
+            .list_linked_browsers()?
+            .into_iter()
+            .filter(|b| b.revocation_pending)
+            .map(|b| b.channel_id)
+            .collect();
+        for channel_id in pending {
+            // El error ya queda reflejado en el estado «pendiente de anular» del navegador.
+            let _ = self.revoke_linked_browser(&channel_id, timeout).await;
+        }
+        Ok(())
     }
 
     /// Ejecuta el flujo completo HTTP contra el relay ciego (`GET /pubkey` -> verificación `BLAKE3` -> `POST /approve`).
@@ -2102,6 +2199,8 @@ impl TauriCoreState {
         {
             return Err(pairing_not_confirmed());
         }
+        // Ya que se va a hablar con el servidor, se reintentan las anulaciones pendientes.
+        self.retry_pending_revocations_with_timeout(timeout).await?;
         let client = sharing::http_client_with_timeout(timeout)?;
 
         let pk_resp = client
@@ -2118,83 +2217,103 @@ impl TauriCoreState {
         let fetched_pk =
             sharing::read_body_bounded(pk_resp, recetario_crypto::XWING_PUBLIC_KEY_BYTES).await?;
 
-        let (session_id, approve_req, dto) =
-            self.prepare_web_qr_approval(qr_uri, &fetched_pk, base, device_label)?;
+        let (session_id, approve_req, mut record) =
+            self.build_web_qr_approval(qr_uri, &fetched_pk, base, device_label)?;
 
-        let app_resp = match client
+        let app_resp = client
             .post(format!("{base}/v1/qr/session/{session_id}/approve"))
             .json(&approve_req)
             .send()
             .await
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                if let Ok(mut guard) = self.inner.lock() {
-                    guard
-                        .linked_browsers
-                        .retain(|b| b.info.channel_id != dto.channel_id);
-                }
-                return Err(TauriBoundaryError::CryptoOrBackup(e.to_string()));
-            }
-        };
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         if !app_resp.status().is_success() {
             let status = app_resp.status();
-            if let Ok(mut guard) = self.inner.lock() {
-                guard
-                    .linked_browsers
-                    .retain(|b| b.info.channel_id != dto.channel_id);
-            }
             return Err(TauriBoundaryError::CryptoOrBackup(format!(
                 "el relay rechazó la aprobación QR ({status})"
             )));
         }
 
-        let initial_seq = app_resp
+        record.last_pulled_seq = app_resp
             .json::<ApproveQrSessionResponse>()
             .await
             .ok()
             .and_then(|resp| resp.initial_seq)
             .unwrap_or(0);
 
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        if let Some(rec) = guard
-            .linked_browsers
-            .iter_mut()
-            .find(|b| b.info.channel_id == dto.channel_id)
-        {
-            rec.last_pulled_seq = initial_seq;
-            let row = linked_browser_row_from_record(rec);
-            guard
-                .db
-                .upsert_linked_browser(&row)
-                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        }
+        let dto = record.info.clone();
+        self.confirm_linked_browser(record)?;
 
         Ok(dto)
     }
 
-    /// Revoca un navegador vinculado tanto en local como enviando `DELETE /v1/sync/{channel_id}` al relay.
+    /// Pide al servidor que borre el canal (`DELETE /v1/sync/{channel_id}`) y solo entonces marca el
+    /// navegador como revocado. Si no hay red o el servidor no lo confirma, devuelve un error y el
+    /// navegador queda pendiente de anular.
     pub async fn revoke_linked_browser_via_relay(
         &self,
         channel_id: &str,
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
-        let (base_url, secret, dto) = self.mark_linked_browser_revoked(channel_id)?;
-        // El secreto de revocación solo se envía a un origen admitido, con el mismo cliente que el
-        // resto de peticiones al servidor: tiempo máximo y sin seguir redirecciones.
-        if sharing::is_allowed_server_origin(&base_url) {
-            if let Ok(client) = sharing::http_client() {
-                let _ = client
-                    .delete(format!("{base_url}/v1/sync/{channel_id}"))
-                    .header("x-revoke-secret", secret.as_str())
-                    .send()
-                    .await;
-            }
+        // Antes, las anulaciones que quedaron pendientes. La de este canal va aparte, para devolver
+        // su resultado.
+        let others: Vec<String> = self
+            .list_linked_browsers()?
+            .into_iter()
+            .filter(|b| b.revocation_pending && b.channel_id != channel_id)
+            .map(|b| b.channel_id)
+            .collect();
+        let result = self
+            .revoke_linked_browser(channel_id, sharing::HTTP_TIMEOUT)
+            .await;
+        for other in others {
+            let _ = self
+                .revoke_linked_browser(&other, sharing::HTTP_TIMEOUT)
+                .await;
         }
-        Ok(dto)
+        result
     }
+
+    async fn revoke_linked_browser(
+        &self,
+        channel_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        let (secret, dto) = self.start_linked_browser_revocation(channel_id)?;
+        if dto.revoked {
+            return Ok(dto);
+        }
+        // El secreto de revocación solo se envía a un origen admitido. Con cualquier otra dirección
+        // no hay petición posible y el navegador se anula solo en este dispositivo.
+        let base_url = dto.relay_base_url.trim_end_matches('/');
+        if !sharing::is_allowed_server_origin(base_url) {
+            return self.mark_linked_browser_revoked(channel_id);
+        }
+
+        let response = sharing::http_client_with_timeout(timeout)?
+            .delete(format!("{base_url}/v1/sync/{channel_id}"))
+            .header("x-revoke-secret", secret.as_str())
+            .send()
+            .await
+            .map_err(|_| {
+                sharing::sharing_error(
+                    "revoke_unreachable",
+                    "No se ha podido conectar con el servidor. El ordenador queda pendiente de anular y se volverá a intentar.",
+                )
+            })?;
+        let status = response.status();
+        // 404: el servidor no tiene el canal, así que no queda acceso que anular.
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            self.mark_linked_browser_revoked(channel_id)
+        } else {
+            Err(sharing::sharing_error(
+                "revoke_rejected",
+                "El servidor no ha confirmado la anulación. El ordenador queda pendiente de anular y se volverá a intentar.",
+            ))
+        }
+    }
+}
+
+fn linked_browser_not_found(channel_id: &str) -> TauriBoundaryError {
+    TauriBoundaryError::CryptoOrBackup(format!("navegador vinculado no encontrado: {channel_id}"))
 }
 
 /// Antigüedad mínima de un archivo intermedio para borrarlo al abrir la app.
