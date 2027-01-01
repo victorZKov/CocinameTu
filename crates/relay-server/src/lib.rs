@@ -44,7 +44,9 @@ pub use storage::{
     PurgeReport, SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
     DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
 };
-pub use web_static::{GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME};
+pub use web_static::{
+    validate_static_dir, GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME,
+};
 
 /// Límite máximo por blob cifrado según `SPEC.md` §7 y `SHARING_SPEC.md` §3 (5 MiB).
 pub const MAX_ENCRYPTED_BLOB_BYTES: usize = 5 * 1024 * 1024;

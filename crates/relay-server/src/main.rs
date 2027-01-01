@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, spawn_periodic_purge, BlindStorage, FilesystemBlindStorage,
-    HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider,
-    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, DEFAULT_PRINT_FILE_MAX_BYTES,
-    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    build_relay_router, spawn_periodic_purge, validate_static_dir, BlindStorage,
+    FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter,
+    LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub, RelayAppState,
+    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -97,10 +98,15 @@ fn load_config() -> Result<RelayConfig, String> {
         Some(secs) => secs,
     };
 
+    let static_dir = non_empty_env("RELAY_STATIC_DIR").map(PathBuf::from);
+    if let Some(ref dir) = static_dir {
+        validate_static_dir(dir)?;
+    }
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
-        static_dir: non_empty_env("RELAY_STATIC_DIR").map(PathBuf::from),
+        static_dir,
         max_storage_bytes,
         share_ttl_seconds,
         print_file_max_bytes,
@@ -202,6 +208,10 @@ async fn main() -> ExitCode {
         }
         None => Arc::new(LocalEstimatorPrintProvider),
     };
+
+    if let Some(ref static_dir) = config.static_dir {
+        println!("Web estática: {}", static_dir.display());
+    }
 
     // Purga de caducados: una pasada al arrancar y después cada 6 horas.
     let purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
