@@ -908,3 +908,46 @@ fn unnumbered_steps_one_per_line_are_not_merged() {
     );
     assert_eq!(wrapped.steps[0].timer_seconds, Some(600));
 }
+
+#[test]
+fn sub_headers_are_not_ingredients() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Tarta de queso\nIngredientes:\nPara la base:\n- 200 g de galletas\n- 80 g de mantequilla\nPara la crema:\n- 500 g de queso crema\n- 3 huevos\nPreparación:\n1. Triturar las galletas.",
+        &catalog,
+    )
+    .expect("receta");
+    let textos: Vec<&str> = doc
+        .ingredients
+        .iter()
+        .map(|i| i.display_text.as_str())
+        .collect();
+    assert_eq!(doc.ingredients.len(), 4, "ingredientes: {textos:?}");
+
+    // "Sal: 1 pizca" sigue siendo ingrediente, "Para 4 personas" fija raciones y no entra como ingrediente,
+    // y cabeceras terminadas en ':' sin alimento/cantidad o "Para los/las/el/la ..." se descartan.
+    let doc_extra = parse_ocr_recipe(
+        "Tarta salada\nIngredientes:\nPara 6 personas\nPara el relleno:\n- 200 g de queso crema\n- Sal: 1 pizca\nCobertura:\n- 100 g de harina\nPara las natillas\n- 2 huevos\nPreparación:\n1. Hornear 20 min.",
+        &catalog,
+    )
+    .expect("receta extra");
+    let textos_extra: Vec<&str> = doc_extra
+        .ingredients
+        .iter()
+        .map(|i| i.display_text.as_str())
+        .collect();
+    assert_eq!(doc_extra.servings_base, 6);
+    assert_eq!(
+        doc_extra.ingredients.len(),
+        4,
+        "ingredientes extra: {textos_extra:?}"
+    );
+    assert!(
+        doc_extra
+            .ingredients
+            .iter()
+            .any(|i| i.canonical_food_id.as_deref() == Some("sal") && i.quantity_value == Some(1.0)),
+        "debe conservar 'Sal: 1 pizca' como ingrediente: {:?}",
+        doc_extra.ingredients
+    );
+}
