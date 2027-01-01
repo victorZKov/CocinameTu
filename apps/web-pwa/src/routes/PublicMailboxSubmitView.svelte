@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SiteFooter from '../components/SiteFooter.svelte';
   import SiteHeader from '../components/SiteHeader.svelte';
 
   let { onGo }: { onGo: (path: string) => void } = $props();
@@ -20,6 +21,7 @@
       Escribir la receta
     </button>
   </main>
+  <SiteFooter {onGo} />
 </div>
 
 <style>

@@ -9,6 +9,7 @@
     type RecipeCardItem,
     type ScaledRecipe,
   } from '@recetario/ui-shared';
+  import SiteFooter from '../components/SiteFooter.svelte';
   import SiteHeader from '../components/SiteHeader.svelte';
   import type { SharedPackCards, WasmPwaBackend } from '../wasmBackend.js';
 
@@ -202,6 +203,7 @@
         </section>
       {/if}
     </main>
+    <SiteFooter {onGo} />
   </div>
 
   <ImportBundleModal

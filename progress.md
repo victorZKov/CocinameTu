@@ -76,6 +76,7 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - [x] Asistente de inicio, sin recetas de ejemplo, y cierre con huella, cara o código del móvil
 - [x] Cantidades recalculadas en la frase del ingrediente y en los pasos al cambiar de personas
 - [x] Portada orientada a instalar la aplicación e información técnica en `/tecnico`
+- [x] Aviso legal (`/aviso-legal`) y privacidad (`/privacidad` y «Ajustes»), con el plazo de los envíos comprobado por un test
 - [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
 
 Ocultado porque no funcionaba: enviar recetas al libro de otra persona, precio de imprenta y copia en un NAS.

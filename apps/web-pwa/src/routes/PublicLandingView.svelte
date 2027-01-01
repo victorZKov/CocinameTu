@@ -1,6 +1,7 @@
 <script lang="ts">
   import InstallApp from '../components/InstallApp.svelte';
   import PhoneCodeDialog from '../components/PhoneCodeDialog.svelte';
+  import SiteFooter from '../components/SiteFooter.svelte';
   import SiteHeader from '../components/SiteHeader.svelte';
   import type { WasmPwaBackend } from '../wasmBackend.js';
   import shotCook from '../assets/pantalla-cocinar.webp';
@@ -89,6 +90,7 @@
       <p>Tus recetas se guardan en tu móvil. Solo las ve la persona a la que se las envíes.</p>
     </section>
   </main>
+  <SiteFooter {onGo} />
 </div>
 
 <PhoneCodeDialog

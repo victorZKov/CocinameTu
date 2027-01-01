@@ -52,7 +52,7 @@ CocinameTu/
 │   │       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
 │   │       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
 │   │       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
-│   └── web-pwa/                # Web cocinametu.es (/ portada, /s/#key receta recibida, /app recetario, /tecnico)
+│   └── web-pwa/                # Web cocinametu.es (/ portada, /s/#key receta recibida, /app recetario, /tecnico, /privacidad, /aviso-legal)
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
     ├── db/                     # SQLite (rusqlite bundled), FTS5 sin acentos, índice FLOAT[256] y fusión híbrida RRF

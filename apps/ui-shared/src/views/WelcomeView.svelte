@@ -36,6 +36,12 @@
     error = '';
   });
 
+  // En la última pantalla ya está todo contestado: si se cierra aquí, el asistente no se repite.
+  // Si no se puede guardar ahora, se vuelve a intentar al pulsar uno de los botones.
+  $effect(() => {
+    if (page === 'ready') backend.finishSetup().catch(() => undefined);
+  });
+
   function setLarge(next: boolean): void {
     large = next;
     applyLargeText(next);

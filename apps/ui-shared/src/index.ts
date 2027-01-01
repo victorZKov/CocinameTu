@@ -7,6 +7,8 @@ export { default as ImportBundleModal } from './components/ImportBundleModal.sve
 export { default as Icon } from './components/Icon.svelte';
 export { default as PeopleStepper } from './components/PeopleStepper.svelte';
 export { default as ConfirmDialog } from './components/ConfirmDialog.svelte';
+export { default as PrivacyText } from './components/PrivacyText.svelte';
+export { COMPANY, SHARE_DAYS } from './legal.js';
 export { readSenderName, saveSenderName } from './senderName.js';
 export { userMessage } from './userMessage.js';
 export { prepareCoverForSharing } from './sharePhoto.js';

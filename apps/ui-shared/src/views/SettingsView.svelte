@@ -3,6 +3,7 @@
   import { deliverFile } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
   import Icon from '../components/Icon.svelte';
+  import PrivacyText from '../components/PrivacyText.svelte';
   import { photoToLuma } from '../photo.js';
   import { prepareCoverForSharing } from '../sharePhoto.js';
   import { applyLargeText, readLargeText } from '../textSize.js';
@@ -207,6 +208,10 @@
         {/each}
       </ul>
     {/if}
+  {:else if panel === 'privacy'}
+    <BackHeader {onBack} />
+    <h1>Privacidad</h1>
+    <PrivacyText />
   {:else}
     <h1>Ajustes</h1>
 
@@ -260,6 +265,19 @@
     </ul>
 
     {@render extra?.()}
+
+    <ul class="rows">
+      <li>
+        <button type="button" class="row" onclick={() => onGo('privacy')}>
+          <span class="row-icon"><Icon name="lock" /></span>
+          <span class="row-text">
+            <strong>Privacidad</strong>
+            <small>Qué pasa con tus recetas y tus datos</small>
+          </span>
+          <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+        </button>
+      </li>
+    </ul>
   {/if}
 
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}

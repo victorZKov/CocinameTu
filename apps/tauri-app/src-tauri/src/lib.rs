@@ -722,12 +722,15 @@ impl TauriCoreState {
         recipe_id: &str,
         data_url: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        if !is_photo_data_url(&data_url) {
+            return Err(TauriBoundaryError::Capture(
+                "la foto no es una imagen admitida o es demasiado grande".to_string(),
+            ));
+        }
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        store_cover(guard.media_dir.as_deref(), recipe_id, &data_url);
-        guard.cover_images.insert(recipe_id.to_string(), data_url);
         let found = guard
             .db
             .list_active_recipes()
@@ -735,6 +738,8 @@ impl TauriCoreState {
             .into_iter()
             .find(|r| r.doc.id == recipe_id)
             .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {recipe_id}")))?;
+        store_cover(guard.media_dir.as_deref(), recipe_id, &data_url);
+        guard.cover_images.insert(recipe_id.to_string(), data_url);
         Ok(map_stored_to_card(found, &guard.cover_images))
     }
 
@@ -1274,6 +1279,25 @@ fn cover_path(media_dir: Option<&Path>, recipe_id: &str) -> Option<PathBuf> {
     media_dir
         .filter(|_| safe)
         .map(|dir| dir.join(format!("{recipe_id}.portada")))
+}
+
+/// La interfaz envía la foto ya reducida (lado mayor de 1600 px): 8 MiB sobran.
+const MAX_PHOTO_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_photo_data_url(data_url: &str) -> bool {
+    let body = ["jpeg", "png", "webp"].iter().find_map(|kind| {
+        data_url
+            .strip_prefix("data:image/")?
+            .strip_prefix(kind)?
+            .strip_prefix(";base64,")
+    });
+    data_url.len() <= MAX_PHOTO_DATA_URL_BYTES
+        && body.is_some_and(|body| {
+            !body.is_empty()
+                && body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        })
 }
 
 /// Guarda la foto (data URL) en disco. Si falla, la foto sigue visible hasta cerrar la app.
@@ -1881,6 +1905,26 @@ pub mod commands {
         channel_id: String,
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
         state.revoke_linked_browser_via_relay(&channel_id).await
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn only_reasonable_images_are_accepted_as_recipe_photo() {
+        assert!(is_photo_data_url("data:image/jpeg;base64,/9j/4AAQ=="));
+        assert!(!is_photo_data_url("javascript:alert(1)"));
+        assert!(!is_photo_data_url("data:text/html;base64,PGI+"));
+        assert!(!is_photo_data_url("data:image/svg+xml;base64,PHN2Zz4="));
+        assert!(!is_photo_data_url("data:image/jpeg;base64,\"><script>"));
+        assert!(!is_photo_data_url("data:image/jpeg;base64,"));
+        let huge = format!(
+            "data:image/jpeg;base64,{}",
+            "A".repeat(MAX_PHOTO_DATA_URL_BYTES)
+        );
+        assert!(!is_photo_data_url(&huge));
     }
 }
 

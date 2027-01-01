@@ -437,6 +437,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
    * Desde los ajustes del móvil el usuario puede listar sus navegadores vinculados y revocar cualquiera al instante (`DELETE /v1/sync/{channel_id}` autenticado con `BLAKE3(revoke_secret)`).
 4. **Rutas Web (`apps/web-pwa` servidas por `crates/relay-server`):**
    * `/` — Portada con un único objetivo, instalar la aplicación; la información técnica está aparte, en `/tecnico` (`UI_SPEC.md` §6).
+   * `/privacidad` y `/aviso-legal` — Titular del servicio, datos que trata y plazos. Enlazadas al pie de todas las páginas públicas.
    * `/s/{id}#key` — Visor público E2EE con escalado no lineal, 3 anillos nutricionales, Modo Cocina con `WakeLock` y exportación.
    * `/m/{box_id}#pk_hash` — Buzón colaborativo público con cifrado post-cuántico `X-Wing` en navegador para aportar recetas con foto y dedicatoria al libro familiar. La página de envío está retirada hasta que la aplicación pueda recoger lo enviado.
    * `/app` — Workspace privado Desktop Bento de 3 columnas con opción de **Sesión efímera en RAM** (limpiada con `zeroize` al cerrar) o **Recordar en este equipo** (persistencia cifrada localmente en OPFS/IndexedDB).

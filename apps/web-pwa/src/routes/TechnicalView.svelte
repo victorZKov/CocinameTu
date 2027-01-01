@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SiteFooter from '../components/SiteFooter.svelte';
   import SiteHeader from '../components/SiteHeader.svelte';
 
   let { onGo }: { onGo: (path: string) => void } = $props();
@@ -60,6 +61,7 @@
       incluye el <code>Dockerfile</code> y el <code>docker-compose.yml</code>.
     </p>
   </main>
+  <SiteFooter {onGo} />
 </div>
 
 <style>

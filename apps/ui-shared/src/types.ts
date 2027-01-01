@@ -46,7 +46,7 @@ export type AppView =
   | { name: 'home' }
   | { name: 'recipes' }
   | { name: 'book'; panel?: 'text' | 'cover' | 'chapters' | 'done' }
-  | { name: 'settings'; panel?: 'copy' | 'computer' }
+  | { name: 'settings'; panel?: 'copy' | 'computer' | 'privacy' }
   | { name: 'add'; way?: AddWay; step?: number }
   | { name: 'recipe'; id: string }
   | { name: 'edit'; id: string }

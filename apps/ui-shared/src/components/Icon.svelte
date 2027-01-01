@@ -19,6 +19,7 @@
     plus: 'M12 5v14M5 12h14',
     minus: 'M5 12h14',
     code: 'M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h2v2h-2ZM18 18h2v2h-2ZM18 14h2M14 20v-2',
+    lock: 'M6 11h12v9H6ZM8.5 11V8a3.5 3.5 0 0 1 7 0v3M12 14.5v2',
     check: 'M5 12.500 10 17.500 19.500 7',
   } as const;
   export type IconName = keyof typeof paths;
