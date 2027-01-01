@@ -9,6 +9,7 @@
     AddWay,
     AppTab,
     AppView,
+    Dictation,
     ImportPreview,
     ImportResult,
     NutritionPerServingView,
@@ -57,7 +58,18 @@
   let activeSyncPreview = $derived(pendingSyncPreviews[0] ?? null);
   let importOpen = $derived(receiving || activeSyncPreview !== null);
 
+  let voice = $state.raw<Dictation | null>(null);
+  $effect(() => {
+    // Sin transcripción en el propio móvil no se ofrece dictar.
+    const dictation = backend.dictation;
+    void dictation
+      ?.status()
+      .then((state) => (voice = state === 'unsupported' ? null : dictation))
+      .catch(() => undefined);
+  });
+
   let ways = $derived<AddWay[]>([
+    ...(voice ? (['speak'] as const) : []),
     ...(backend.recognizePhoto ? (['photo'] as const) : []),
     'write',
     ...(backend.canImportLinks ? (['web'] as const) : []),
@@ -472,6 +484,7 @@
         {:else if view.name === 'add'}
           <AddRecipeView
             {backend}
+            {voice}
             {ways}
             way={view.way}
             step={view.step ?? 0}
@@ -483,6 +496,7 @@
         {:else if view.name === 'edit'}
           <EditRecipeView
             {backend}
+            {voice}
             recipeId={view.id}
             onBack={back}
             onSaved={(item) => void savedFromForm(item, 'Cambios guardados')}

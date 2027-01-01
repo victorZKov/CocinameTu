@@ -17,7 +17,7 @@ export type TrimSize = 'editorial_170x240' | 'compact_a5' | 'square_210x210';
 export type BookTemplateStyle = 'classic_family' | 'modern_bento' | 'kitchen_coil';
 export type AppTab = 'home' | 'recipes' | 'book' | 'settings';
 /** Formas de añadir una receta. */
-export type AddWay = 'photo' | 'write' | 'web' | 'paste';
+export type AddWay = 'speak' | 'photo' | 'write' | 'web' | 'paste';
 
 /** Receta tal como la escribe o corrige una persona: ingredientes y pasos, uno por línea. */
 export interface WrittenRecipe {
@@ -26,6 +26,65 @@ export interface WrittenRecipe {
   ingredients: string;
   steps: string;
   note: string;
+}
+
+/** Casilla de la receta que se dicta. `free` es la receta entera contada seguida. */
+export type DictationSection = 'title' | 'ingredients' | 'steps' | 'free' | 'note';
+
+export type DictationAvailability =
+  | 'available'
+  | 'model_download_required'
+  | 'permission_required'
+  | 'permission_denied'
+  | 'unsupported';
+
+export interface DictationListener {
+  /** Lo que se está diciendo; sustituye al anterior. */
+  onPartial(text: string): void;
+  /** Trozo que ya no cambia. */
+  onFinal(text: string, confidence: number | null): void;
+  /** Volumen de la voz, de 0 a 1. */
+  onLevel(level: number): void;
+  onState(state: 'listening' | 'paused' | 'stopped'): void;
+  /** Frase lista para enseñar. */
+  onError(message: string): void;
+}
+
+export interface DictationSession {
+  /** Sigue escuchando tras una pausa. */
+  resume(): Promise<void>;
+  stop(): Promise<void>;
+  cancel(): Promise<void>;
+}
+
+export interface DictationMark {
+  field: 'title' | 'servings' | 'ingredient' | 'ingredient_quantity' | 'steps';
+  question: string;
+}
+
+export interface DictationDraft {
+  fields: WrittenRecipe;
+  servings: number | null;
+  said: string;
+}
+
+/** Dictado en el propio móvil. La voz no se guarda ni se envía. */
+export interface Dictation {
+  status(): Promise<DictationAvailability>;
+  /** Descarga el idioma si falta. */
+  prepare(): Promise<DictationAvailability>;
+  listen(listener: DictationListener): Promise<DictationSession>;
+  /** Ordena lo dicho para una casilla. */
+  tidy(section: DictationSection, text: string): Promise<{ text: string; servings: number | null }>;
+  /** Reparte en casillas una receta contada seguida. */
+  arrange(text: string): Promise<{ fields: WrittenRecipe; servings: number | null }>;
+  /** Lo que falta por decir. */
+  marks(fields: WrittenRecipe, servingsSaid: boolean): Promise<DictationMark[]>;
+  draft(): Promise<DictationDraft | null>;
+  keep(section: DictationSection, text: string, confidence: number | null): Promise<void>;
+  /** Olvida una parte de lo dicho, o todo con `null`. */
+  clear(section: DictationSection | null): Promise<void>;
+  save(fields: WrittenRecipe): Promise<RecipeCardItem>;
 }
 
 /** Con qué se identifica la persona en su móvil. */
@@ -417,6 +476,8 @@ export interface RecetarioBackend {
   setFamilyRating(recipeId: string, rating: number | null): Promise<RecipeCardItem>;
   /** Suma 1 al contador de veces que se ha cocinado esta receta. */
   markCooked(recipeId: string): Promise<RecipeCardItem>;
+  /** Dictar con la voz. Ausente en la web. */
+  readonly dictation?: Dictation;
   /** Menú del móvil para enviar un texto. Ausente donde no existe. */
   shareText?(text: string): Promise<void>;
   /** Menú del móvil para guardar o enviar un archivo. Ausente donde se puede descargar. */

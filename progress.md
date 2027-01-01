@@ -91,9 +91,9 @@ Buzón familiar colaborativo (`APP-26`): la app nativa persiste en SQLite la sem
 Sincronización bidireccional con navegadores vinculados (`/v1/sync/{channel_id}`): el móvil publica deltas diferenciales (altas, ediciones, importaciones y borrados con cola persistente en SQLite ante caídas de red) y descarga los cambios hechos en la web sin sobrescribir conflictos en silencio.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
-- [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
-- [ ] Normalizador `heuristic-nlp::dictation` (números hablados, muletillas, rectificaciones, pasos) con suite de al menos 15 transcripciones
-- [ ] `tauri-plugin-local-speech` (iOS, Android y simulado en escritorio) con transcripción solo en el dispositivo
-- [ ] Orquestación por secciones y marcado de datos no dichos
-- [ ] `DictationView.svelte` y `DictationReview.svelte`
+- [x] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
+- [x] Normalizador `heuristic-nlp::dictation` (números hablados, muletillas, rectificaciones, pasos) con suite de al menos 15 transcripciones
+- [x] `tauri-plugin-local-speech` (iOS, Android y simulado en escritorio) con transcripción solo en el dispositivo (compilado en las dos plataformas; la prueba con voz en un móvil es la última casilla)
+- [x] Ordenación por secciones en Rust y marcado de datos no dichos (sin LLM)
+- [x] `DictateRecipe.svelte` (guiado, de corrido y revisión) y `VoiceButton.svelte` en las casillas de escribir y corregir
 - [ ] Prueba en modo avión en iPhone y Android reales

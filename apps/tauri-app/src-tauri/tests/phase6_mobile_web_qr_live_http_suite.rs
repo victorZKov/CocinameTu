@@ -14,6 +14,7 @@ use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
     SourceType, StepItem,
 };
+use recetario_heuristic_nlp::WrittenRecipe;
 use recetario_relay_server::{
     build_relay_router, CreateQrSessionRequest, ListSyncDeltasResponse, PostSyncDeltaResponse,
     QrPairedNotification, RelayAppState,
@@ -721,6 +722,20 @@ async fn saving_a_recipe_publishes_a_delta_to_linked_browsers() {
         new_recipe.title
     );
     assert!(deltas[0].1.deleted_recipe_ids.is_empty());
+
+    let dictated = mobile
+        .save_dictated_recipe(&WrittenRecipe {
+            title: "Flan dictado".to_string(),
+            servings: 4,
+            ingredients: "4 huevos".to_string(),
+            steps: "Bates los huevos".to_string(),
+            note: String::new(),
+        })
+        .expect("save dictated recipe");
+    mobile.push_pending_sync_deltas().await.expect("push");
+    let deltas = fetch_decrypted_deltas(&base_url, &linked.channel_id, 2).await;
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].1.upserted_recipes[0].recipe.id, dictated.doc.id);
 
     destroy_web_session_core();
     server_handle.abort();

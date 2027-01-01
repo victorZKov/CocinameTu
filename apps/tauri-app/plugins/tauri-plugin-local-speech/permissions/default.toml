@@ -1,0 +1,11 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Permite consultar si hay dictado local, preparar el modelo de idioma e iniciar, detener y cancelar un dictado."
+permissions = [
+    "allow-status",
+    "allow-prepare-model",
+    "allow-start",
+    "allow-stop",
+    "allow-cancel",
+]

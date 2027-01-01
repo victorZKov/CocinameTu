@@ -114,22 +114,22 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
 ---
 
-## 7. Dictado de Recetas (`DictationView.svelte` y `DictationReview.svelte`, Fase 8)
+## 7. Dictado de Recetas (`DictateRecipe.svelte` y `VoiceButton.svelte`, Fase 8)
 
-Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin términos técnicos.
+Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin términos técnicos. Si el móvil no puede transcribir en local, no aparece nada de esto. En la web tampoco.
 
-1. **Entrada:** botón **"Dictar receta"** con icono de micrófono y texto, de `56px` de alto como mínimo, visible en Inicio sin desplegar nada. Se oculta si el teléfono no puede transcribir en local.
-2. **Dictado guiado (`DictationView`):**
-   * Tres pantallas con la pregunta en `28px`: *"¿Cómo se llama el plato?"*, *"¿Qué lleva y para cuántos es?"*, *"¿Cómo se hace?"*. Debajo, un ejemplo breve.
-   * Botón de micrófono de `120x120px` en `--color-tangerine`. Se pulsa una vez para empezar y otra para terminar; prohibido exigir mantenerlo pulsado.
-   * El estado se indica con texto, color y movimiento a la vez: *"Te escucho…"*, *"En pausa"*. Respeta `prefers-reduced-motion`.
-   * El texto aparece a `22px` o más mientras se habla.
-   * Un silencio no termina el dictado: pasa a *"En pausa. Pulsa para seguir"*.
-   * Acciones: **"Repetir"**, **"Añadir más"** y **"Siguiente"**. Enlace secundario *"Prefiero contarla de corrido"* para el modo libre.
-3. **Revisión (`DictationReview`):**
-   * Ficha ya ordenada con título, comensales, ingredientes y pasos. Cada elemento se corrige tocándolo, escribiendo o volviendo a dictarlo.
-   * Los datos dudosos van sobre `--color-saffron-soft` con una pregunta concreta: *"¿Cuánta harina?"*. Se puede guardar sin responder.
-   * *"Ver lo que dije"* muestra la transcripción original.
-   * Botón principal: **"Guardar receta"**.
-4. **Avisos en lenguaje llano:** permiso de micrófono denegado (con botón a los ajustes), modelo de voz pendiente de descarga y borrador recuperado (*"Tienes una receta a medias. ¿Seguimos?"*).
-5. **Accesibilidad:** compatible con VoiceOver y TalkBack, y con el tamaño de letra del sistema al 200 % sin cortar texto. Los cambios de estado se anuncian con `aria-live="polite"`.
+1. **Entrada:** **«Dictarla»** es la primera forma de «Añadir una receta», en Inicio y en la pantalla de añadir (`AddWay = 'speak'`).
+2. **Dictado guiado (`DictateRecipe`):**
+   * Tres pantallas: *«¿Cómo se llama el plato?»*, *«¿Qué lleva y para cuántos es?»* y *«¿Cómo se hace?»*. Debajo, un ejemplo.
+   * Botón de micrófono redondo de `9rem`. Se pulsa una vez para empezar y «Ya está» para terminar; no hay que mantenerlo pulsado.
+   * El estado se indica con texto, color y un círculo que sigue el volumen de la voz: *«Te escucho…»*, *«En pausa»*. Respeta `prefers-reduced-motion`.
+   * El texto aparece a `1.4rem` mientras se habla.
+   * Un silencio no termina el dictado: pasa a *«En pausa»*, con **«Seguir hablando»**.
+   * Al terminar, el texto ya ordenado se puede tocar y corregir. Acciones: **«Añadir más»**, **«Borrar y decirlo otra vez»** y **«Siguiente»**.
+   * En la primera pantalla, *«Prefiero contarla toda seguida»* lleva al modo libre.
+3. **Revisión (*«¿Está bien?»*):**
+   * Nombre, personas, ingredientes, pasos y truco. Cada casilla se corrige escribiendo o dictando.
+   * *«Nos falta saber»*, sobre `--color-saffron-soft`, hace preguntas concretas: *«¿Qué cantidad de harina?»*. Se puede guardar sin responder.
+   * *«Ver lo que dije»* muestra lo dicho, sin ordenar.
+4. **En las casillas de escribir y de corregir una receta (`VoiceButton`):** botón con micrófono debajo de cada una. En el nombre, lo dictado sustituye a lo que había; en las demás, se añade en líneas nuevas. **«Deshacer»** lo quita. Mientras se dicta no se puede guardar.
+5. **Avisos:** permiso de micrófono denegado, idioma pendiente de descarga (con botón **«Descargar»**) y *«Tienes una receta a medias»*, con **«Seguir con ella»** y **«Borrarla y empezar otra»**. Pendiente: un botón que abra los ajustes del móvil cuando falta el permiso.

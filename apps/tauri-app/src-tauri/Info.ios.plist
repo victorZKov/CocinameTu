@@ -6,6 +6,10 @@
   <string>Para fotografiar tus recetas y leer su texto. La foto no sale de tu teléfono.</string>
   <key>NSPhotoLibraryUsageDescription</key>
   <string>Para elegir fotos de tus recetas.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Para escucharte cuando dictas una receta. Tu voz no se guarda ni sale de tu teléfono.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Para escribir lo que dices. Se hace en tu teléfono, sin enviar tu voz a nadie.</string>
   <key>NSFaceIDUsageDescription</key>
   <string>Para que solo tú puedas abrir tus recetas.</string>
   <key>CFBundleDevelopmentRegion</key>

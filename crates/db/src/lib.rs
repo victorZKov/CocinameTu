@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod dictation;
 pub mod hybrid_search;
 pub mod sharing;
 
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use dictation::DictationDraft;
 pub use hybrid_search::{
     blob_cosine_similarity, decode_f32_vec_le, encode_f32_vec_le, extract_explicit_filters,
     recipe_matches_filters, recipes_fts_bm25_sql, ExtractedQuery, HybridSearchHit, SearchFilters,
@@ -37,11 +39,13 @@ use thiserror::Error;
 const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
 const MIGRATION_V2_SQL: &str = include_str!("migrations_v2.sql");
 const MIGRATION_V3_SQL: &str = include_str!("migrations_v3.sql");
+const MIGRATION_V4_SQL: &str = include_str!("migrations_v4.sql");
 /// Migraciones en orden; cada una se aplica una sola vez dentro de su propia transacción.
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, MIGRATION_V1_SQL),
     (2, MIGRATION_V2_SQL),
     (3, MIGRATION_V3_SQL),
+    (4, MIGRATION_V4_SQL),
 ];
 
 const FTS_STOPWORDS_ES: &[&str] = &[

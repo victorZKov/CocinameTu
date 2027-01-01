@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod dictation;
 pub mod sharing;
 
 use std::collections::HashMap;

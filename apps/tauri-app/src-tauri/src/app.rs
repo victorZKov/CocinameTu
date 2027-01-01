@@ -8,7 +8,7 @@ use tauri_plugin_local_ocr::LocalOcrExt;
 use tauri_plugin_mobile_security::{BiometricPromptRequest, MobileSecurityExt};
 
 use crate::setup::{self, SetupStore};
-use crate::{commands, LinkedBrowserDto, TauriBoundaryError, TauriCoreState};
+use crate::{commands, dictation, LinkedBrowserDto, TauriBoundaryError, TauriCoreState};
 
 /// Fallo con una frase que la interfaz muestra tal cual.
 pub(crate) fn message_error(code: &str, message: &str) -> TauriBoundaryError {
@@ -341,6 +341,7 @@ pub fn try_run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_local_ocr::init())
         .plugin(tauri_plugin_local_ai::init())
+        .plugin(tauri_plugin_local_speech::init())
         .plugin(tauri_plugin_mobile_security::init())
         .setup(|app| {
             let root = data_root(app)?;
@@ -375,6 +376,13 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_written_fields,
             commands::cmd_save_written_recipe,
             commands::cmd_update_recipe,
+            dictation::cmd_tidy_dictation,
+            dictation::cmd_arrange_dictation,
+            dictation::cmd_dictation_marks,
+            dictation::cmd_dictation_draft,
+            dictation::cmd_keep_dictation,
+            dictation::cmd_clear_dictation,
+            dictation::cmd_save_dictated_recipe,
             commands::cmd_delete_recipe,
             commands::cmd_set_family_rating,
             commands::cmd_mark_cooked,

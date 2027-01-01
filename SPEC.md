@@ -344,13 +344,14 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
    * El modelo de idioma puede requerir una descarga inicial del sistema operativo. La app avisa antes; después funciona sin conexión.
    * El audio no se guarda en disco ni sale del teléfono. Solo se conserva el texto.
 3. **Normalización determinista (`heuristic-nlp::dictation`):** convierte texto corrido en líneas con cabeceras que entiende el parser existente. Resuelve números hablados, ingredientes encadenados, marcadores de paso, muletillas y rectificaciones (*"dos huevos, no, tres"*).
-4. **Estructuración:** misma cascada que §6.1 (LLM del sistema, con degradación a Rust). Los textos de más de 2.500 caracteres se procesan por secciones.
-5. **Sin datos inventados:** todo ingrediente o cantidad que no aparezca en la transcripción se marca para revisar. Una cantidad no dicha queda vacía.
+4. **Estructuración:** el normalizador reparte lo dicho en los mismos campos que rellena quien escribe la receta (`WrittenRecipe`) y el parser de siempre analiza cada línea. No hay límite de longitud. El LLM del sistema no interviene en el dictado.
+5. **Sin datos inventados:** el texto solo se corta y se ordena, no se completa. Lo que no se dijo (nombre, personas, cantidades, pasos) sale como pregunta en la revisión (`review_marks`). No se pregunta por la cantidad de sal, especias, agua ni aceite.
 6. **Revisión obligatoria:** la receta no se guarda sin confirmación. La transcripción original se puede consultar durante la revisión.
-7. **Sin pérdida de trabajo:** cada segmento final se guarda como borrador. Una llamada, un silencio largo o el cierre de la app no obligan a repetir lo dictado.
+7. **También al corregir:** cada casilla de «Escribirla» y de «Corregir la receta» se puede dictar. Lo dictado ahí no se guarda como borrador.
+8. **Sin pérdida de trabajo:** cada segmento final se guarda como borrador. Una llamada, un silencio largo o el cierre de la app no obligan a repetir lo dictado.
 
 ```rust
-pub enum DictationSection { Title, Ingredients, Steps, Free }
+pub enum DictationSection { Title, Ingredients, Steps, Free, Note }
 
 pub struct DictationSegment {
     pub section: DictationSection,

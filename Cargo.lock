@@ -4652,6 +4652,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-local-ai",
  "tauri-plugin-local-ocr",
+ "tauri-plugin-local-speech",
  "tauri-plugin-mobile-security",
  "thiserror 2.0.28",
  "tokio",
@@ -6014,6 +6015,17 @@ name = "tauri-plugin-local-ocr"
 version = "0.1.0"
 dependencies = [
  "recetario-importer",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.28",
+]
+
+[[package]]
+name = "tauri-plugin-local-speech"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "tauri",

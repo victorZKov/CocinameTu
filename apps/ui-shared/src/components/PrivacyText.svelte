@@ -5,7 +5,7 @@
 <!-- El mismo texto en la web (/privacidad) y en los ajustes de la aplicación. Cada dato sale de
      SHARING_SPEC.md y de crates/relay-server: si cambia el servidor, cambia este texto. -->
 <div class="legal-text">
-  <p>Última revisión: 31 de diciembre de 2026.</p>
+  <p>Última revisión: 1 de enero de 2027.</p>
 
   <h2>Lo más importante</h2>
   <ul>
@@ -36,6 +36,11 @@
   <p>
     La foto de una receta se lee dentro del propio móvil. No se envía a ningún sitio. Si abres la
     aplicación con la huella o con la cara, eso lo comprueba tu móvil: nosotros no recibimos nada.
+  </p>
+  <p>
+    Cuando dictas, es tu móvil quien escribe lo que dices. Tu voz no se guarda ni se envía a ningún
+    sitio. Solo se queda el texto, y si dejas una receta a medias puedes borrarla. La primera vez el
+    móvil puede tener que descargar el español de Google o de Apple.
   </p>
   <p>La web no usa cookies.</p>
 

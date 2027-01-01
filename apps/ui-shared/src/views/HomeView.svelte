@@ -17,6 +17,7 @@
   let { recipes, ways, onAdd, onReceive, onOpen, onSeeAll }: Props = $props();
 
   const wayButton: Record<AddWay, { label: string; icon: IconName }> = {
+    speak: { label: 'Dictarla', icon: 'mic' },
     photo: { label: 'Con una foto', icon: 'camera' },
     write: { label: 'Escribirla', icon: 'write' },
     web: { label: 'De internet', icon: 'web' },
@@ -57,7 +58,9 @@
     <h1>Guarda tu primera receta</h1>
     <section class="hero">
       <div class="hero-text">
-        <p>Puedes copiarla de una libreta o escribirla. La tendrás siempre a mano para cocinar.</p>
+        <p>{ways.includes('speak')
+            ? 'Puedes contarla en voz alta, hacerle una foto o escribirla.'
+            : 'Puedes copiarla de una libreta o escribirla.'} La tendrás siempre a mano para cocinar.</p>
         <button
           type="button"
           class="btn-pill btn-primary-tangerine main-action"

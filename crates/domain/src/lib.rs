@@ -4,6 +4,7 @@
 )]
 
 mod amounts;
+pub mod dictation;
 pub mod import;
 pub mod local_ai;
 pub mod relay_protocol;
@@ -13,6 +14,10 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
+pub use dictation::{
+    DictationReviewField, DictationReviewMark, DictationSection, DictationSegment,
+    DictationTranscript, DEFAULT_DICTATION_LOCALE, DICTATION_SECTIONED_THRESHOLD_CHARS,
+};
 pub use import::{
     detect_import_conflict, plan_import, ConflictMatch, ExistingRecipeRef, ImportConflict,
     ImportPlan, ImportResolution,
@@ -206,6 +211,8 @@ pub enum SourceType {
     #[default]
     Manual,
     Shared,
+    /// Receta contada en voz alta y transcrita en el dispositivo (`SPEC.md` §6.6).
+    VoiceDictation,
 }
 
 impl SourceType {
@@ -215,6 +222,7 @@ impl SourceType {
             Self::Url => "url",
             Self::Manual => "manual",
             Self::Shared => "shared",
+            Self::VoiceDictation => "voice_dictation",
         }
     }
 }
@@ -234,6 +242,7 @@ impl FromStr for SourceType {
             "url" => Ok(Self::Url),
             "manual" => Ok(Self::Manual),
             "shared" => Ok(Self::Shared),
+            "voice_dictation" => Ok(Self::VoiceDictation),
             other => Err(DomainError::UnknownEnumValue {
                 field: "source_type".to_string(),
                 value: other.to_string(),

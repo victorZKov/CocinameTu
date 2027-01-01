@@ -1,0 +1,20 @@
+[package]
+name = "tauri-plugin-local-speech"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+links = "tauri-plugin-local-speech"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# `tauri::test` (runtime simulado) para comprobar los nombres y la forma de los eventos que recibe la webview.
+tauri = { workspace = true, features = ["test"] }
+
+[build-dependencies]
+tauri-plugin.workspace = true

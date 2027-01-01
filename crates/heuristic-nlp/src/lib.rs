@@ -3,8 +3,12 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+mod dictation;
 mod written;
 
+pub use dictation::{
+    arrange_dictation, review_marks, tidy_dictation, ArrangedDictation, TidyDictation,
+};
 pub use written::{build_written_recipe, WrittenRecipe};
 
 use std::sync::OnceLock;

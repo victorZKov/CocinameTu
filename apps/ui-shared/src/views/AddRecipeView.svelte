@@ -2,18 +2,23 @@
   import BackHeader from '../components/BackHeader.svelte';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
+  import VoiceButton from '../components/VoiceButton.svelte';
   import { photoToJpeg } from '../photo.js';
   import type {
     AddWay,
+    Dictation,
     ParsedRecipeDraft,
     RecetarioBackend,
     RecipeCardItem,
     WrittenRecipe,
   } from '../types.js';
   import { userMessage } from '../userMessage.js';
+  import DictateRecipe from './DictateRecipe.svelte';
 
   interface Props {
     backend: RecetarioBackend;
+    /** Dictado, si el móvil puede escuchar. */
+    voice: Dictation | null;
     ways: AddWay[];
     way: AddWay | undefined;
     step: number;
@@ -23,9 +28,10 @@
     onSaved: (item: RecipeCardItem) => void;
   }
 
-  let { backend, ways, way, step, onGo, onReceive, onBack, onSaved }: Props = $props();
+  let { backend, voice, ways, way, step, onGo, onReceive, onBack, onSaved }: Props = $props();
 
   const wayRow: Record<AddWay, { title: string; hint: string; icon: IconName }> = {
+    speak: { title: 'Dictarla', hint: 'La cuentas y la escribimos nosotros', icon: 'mic' },
     photo: {
       title: 'Con una foto',
       hint: 'De una libreta, un libro o un recorte',
@@ -49,6 +55,7 @@
     note: '',
   });
   let busy = $state(false);
+  let listening = $state(false);
   let error = $state('');
   let draft = $state<ParsedRecipeDraft | null>(null);
   let draftNote = $state('');
@@ -149,7 +156,7 @@
 
   function submit(event: SubmitEvent): void {
     event.preventDefault();
-    if (busy || !canContinue) return;
+    if (busy || listening || !canContinue) return;
     if (way === 'write') {
       if (step < WRITE_STEPS - 1) onGo('write', step + 1);
       else void save(NOT_UNDERSTOOD, () => backend.saveWrittenRecipe(written, null));
@@ -192,6 +199,8 @@
         </button>
       </li>
     </ul>
+  {:else if way === 'speak' && voice}
+    <DictateRecipe {voice} {step} onGo={(next) => onGo('speak', next)} {onSaved} />
   {:else if way === 'photo' && step === 0}
     {#if !backend.recognizePhoto}
       <h1>Lectura de fotos no disponible aquí</h1>
@@ -299,6 +308,15 @@
             <h1><label for="w-title">¿Cómo se llama el plato?</label></h1>
             <input id="w-title" type="text" maxlength="140" bind:value={written.title} />
             <small class="lead">Por ejemplo: Lentejas de mamá</small>
+            {#if voice}
+              <VoiceButton
+              {voice}
+              section="title"
+              value={written.title}
+              onChange={(text) => (written.title = text)}
+              bind:busy={listening}
+            />
+            {/if}
           </div>
         {:else if step === 1}
           <h1>¿Para cuántas personas es?</h1>
@@ -313,6 +331,16 @@
               placeholder={'300 g de lentejas\n2 zanahorias\n1 cebolla'}
               bind:value={written.ingredients}
             ></textarea>
+            {#if voice}
+              <VoiceButton
+              {voice}
+              section="ingredients"
+              value={written.ingredients}
+              onChange={(text) => (written.ingredients = text)}
+              onServings={(n) => (written.servings = n)}
+              bind:busy={listening}
+            />
+            {/if}
           </div>
         {:else if step === 3}
           <div class="field">
@@ -324,12 +352,30 @@
               placeholder={'Picar la cebolla\nCocer todo 40 minutos'}
               bind:value={written.steps}
             ></textarea>
+            {#if voice}
+              <VoiceButton
+              {voice}
+              section="steps"
+              value={written.steps}
+              onChange={(text) => (written.steps = text)}
+              bind:busy={listening}
+            />
+            {/if}
           </div>
         {:else}
           <div class="field">
             <h1><label for="w-note">¿Tiene algún truco?</label></h1>
             <p class="lead">Si no tiene, guárdala sin más.</p>
             <textarea id="w-note" rows="3" bind:value={written.note}></textarea>
+            {#if voice}
+              <VoiceButton
+              {voice}
+              section="note"
+              value={written.note}
+              onChange={(text) => (written.note = text)}
+              bind:busy={listening}
+            />
+            {/if}
           </div>
         {/if}
       {:else if way === 'web'}
@@ -367,6 +413,7 @@
         type="submit"
         class="btn-pill btn-primary-tangerine main-action"
         disabled={busy ||
+          listening ||
           !canContinue ||
           (way === 'web' && !address.trim()) ||
           ((way === 'photo' || way === 'paste') && !text.trim())}

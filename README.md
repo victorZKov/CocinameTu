@@ -178,7 +178,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
 - [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
 - [x] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
-- [ ] **Fase 8:** Dictado de recetas por voz con transcripción en el dispositivo y ordenación con el motor local, pensado para personas mayores.
+- [ ] **Fase 8:** Dictado de recetas por voz con transcripción en el dispositivo y ordenación con el motor local, pensado para personas mayores. Implementado; falta la prueba con voz en un iPhone y un Android reales, en modo avión.
 
 ---
 

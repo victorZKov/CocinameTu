@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { createDictation } from './dictation.js';
 import type {
   BackupStatusView,
   BindingType,
@@ -7,6 +8,7 @@ import type {
   CocinaFileExport,
   CollaborativeMailboxView,
   CompiledBookDownload,
+  Dictation,
   ExtractionEngine,
   HybridSearchResponse,
   ImportDecision,
@@ -47,6 +49,7 @@ export class TauriIpcBackend implements RecetarioBackend {
   readonly runtimeKind = 'tauri' as const;
   readonly canImportLinks = true;
   readonly canMakeBook = true;
+  readonly dictation: Dictation = createDictation();
   readonly shareText?: (text: string) => Promise<void>;
   readonly shareFile?: (filename: string, mimeType: string, bytesB64: string) => Promise<void>;
   readonly saveExportedFile?: (

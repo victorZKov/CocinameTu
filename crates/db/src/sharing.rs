@@ -1404,7 +1404,9 @@ mod tests {
                 r.get(0)
             })
             .expect("version");
-        assert_eq!(version, 3);
+        // Se aplican todas las migraciones pendientes: la V3 de compartición y las posteriores.
+        assert_eq!(version, 4);
+        assert_eq!(db.load_dictation_draft().expect("draft table"), None);
 
         let migrated = db
             .get_recipe(&doc.id)
