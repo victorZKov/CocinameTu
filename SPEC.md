@@ -25,7 +25,7 @@ Aplicación multiplataforma (iOS, Android y Web minimalista) para digitalizar, a
      * **Android (dispositivos compatibles con AICore):** `ML Kit GenAI APIs` (`GenerativeModel` sobre **Gemini Nano** en local, gestionando cuotas de batería del sistema).
      * **Fallback Universal (Móviles antiguos y Web):** `crates/heuristic-nlp` en Rust (segmentador léxico de ingredientes, cantidades, unidades, tiempos y temperaturas + motor experto de mejoras culinarias).
   3. **Embeddings Semánticos Universales (`crates/local-embed`):** Inferencia en Rust puro usando **`candle`** (`candle-core` + `candle-transformers`, compilable a nativo y Wasm) ejecutando un modelo multilingüe cuantizado int8/q4 diminuto (~22–30 MB, ej. variante MiniLM/E5 multilingüe con truncado Matryoshka a `256` dimensiones). Esto asegura que los vectores guardados en SQLite sean matemáticamente compatibles al restaurar copias entre iPhone, Android y Web.
-* **Persistencia Local:** `rusqlite` (`bundled`) + **FTS5** (búsqueda léxica) + **`sqlite-vec`** (búsqueda vectorial `FLOAT[256]`).
+* **Persistencia Local:** `rusqlite` (`bundled`) + **FTS5** (búsqueda léxica) + tabla `recipes_vec` (`BLOB` IEEE-754 LE de 256 valores `f32`, formato compatible para una futura adopción de `sqlite-vec` sin migrar datos) consultada mediante recorrido completo con las funciones escalares propias en Rust `vec_cosine_similarity` y `vec_distance_cosine`.
 * **Motor Editorial / PDF:** **`typst`** + **`typst-pdf`** embebidos en Rust para generar `interior.pdf` y `cover.pdf` en local.
 * **Backups Soberanos:** Snapshots comprimidos `.tar.zst` exportables a iCloud Drive / Google Drive (selector nativo del sistema) y **WebDAV** (Nextcloud/NAS local).
 * **Backend Mínimo ("Blind Relay"):** Rust + `axum` + `tokio` + `rustls`, con almacén en disco local (`DATA_DIR` + `index.sqlite`) y limitador de peticiones propio. Sin `aws-sdk-s3`, Cloudflare R2 ni `tower-governor`.
@@ -41,7 +41,7 @@ recetario/
 ├── SPEC.md                     # Este documento
 ├── crates/
 │   ├── domain/                 # Tipos puros, serde schemas, validación, escalado no lineal
-│   ├── db/                     # SQLite, migraciones, FTS5, sqlite-vec, dataset nutricional
+│   ├── db/                     # SQLite, migraciones, FTS5, tabla vectorial recipes_vec (BLOB f32[256]), dataset nutricional
 │   ├── local-embed/            # Motor Candle en Rust: tokenizador + embeddings locales 256d
 │   ├── heuristic-nlp/          # Parser determinista ES/EN de ingredientes/pasos + motor culinario
 │   ├── nutrition/              # Motor determinista de cálculo nutricional, conversión a gramos y alérgenos
@@ -176,8 +176,11 @@ CREATE VIRTUAL TABLE recipes_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
--- 8. Índice vectorial universal sqlite-vec (256 dimensiones generadas en local por crates/local-embed)
--- CREATE VIRTUAL TABLE recipes_vec USING vec0(recipe_id TEXT PRIMARY KEY, embedding FLOAT[256]);
+-- 8. Tabla vectorial local (256 dimensiones f32 IEEE-754 LE generadas por crates/local-embed, aplicada en migrations_v2.sql; formato compatible con una futura adopción de sqlite-vec)
+CREATE TABLE IF NOT EXISTS recipes_vec (
+    recipe_id TEXT PRIMARY KEY REFERENCES recipes(id) ON DELETE CASCADE,
+    embedding BLOB NOT NULL
+);
 
 -- 9. Proyectos de Libros de Recetas
 CREATE TABLE book_projects (
@@ -293,7 +296,7 @@ Ningún LLM (ni local ni remoto) realiza operaciones matemáticas nutricionales:
 Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos con toque picante"*:
 1. **Extractor de filtros explícitos en Rust (< 1 ms):** Convierte restricciones duras a cláusulas SQL (`total_minutes <= 25`, `spicy >= 2`, banderas dietéticas como `sin gluten` / `vegetariano`).
 2. **Vectorización local unificada (`candle`):** Al guardar una receta (y al escribir una búsqueda), `crates/local-embed` genera un vector normalizado `FLOAT[256]` en ~15–40 ms en CPU móvil o WebAssembly.
-3. **Fusión Híbrida RRF (`Reciprocal Rank Fusion`):** Cruza los resultados de `recipes_fts` (BM25 léxico) y `recipes_vec` (distancia coseno en `sqlite-vec`) aplicando los filtros SQL. Sin red, instantáneo y consistente entre iOS, Android y Web.
+3. **Fusión Híbrida RRF (`Reciprocal Rank Fusion`):** Cruza los resultados de `recipes_fts` (BM25 léxico) y `recipes_vec` (tabla de `BLOB` de 256 valores `f32` evaluada mediante recorrido completo con las funciones escalares propias en Rust `vec_cosine_similarity` y `vec_distance_cosine`) aplicando los filtros SQL. Sin red y consistente entre iOS, Android y Web; como límite conocido, el coste vectorial crece linealmente con el número de recetas (asumible en recetarios familiares de cientos de entradas) y el formato binario permite adoptar `sqlite-vec` más adelante sin migrar datos.
 
 ### 6.4. Seguridad Biométrica, Compartición Cifrada Post-Cuántica y Backups
 * **Biometría, Passkeys y Firmas Híbridas PQ/T:**
@@ -401,7 +404,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
   * Esquema SQLite completo, semilla inicial de `food_catalog` (con densidades g/ml y pesos por unidad) y `culinary_substitutions`, cálculo nutricional determinista, escalado no lineal y parser en Rust capaz de estructurar texto OCR de recetas sin ningún LLM.
   * *Verificación:* Suite de tests con 20 textos reales de recetas caseras en español (con medidas como *"1 vaso"*, *"2 cdas"*, *"pizca"*) validando estructuración, gramos y cálculo exacto de calorías/alérgenos.
 * **Fase 2 — Búsqueda Semántica Local e Importador Web (`local-embed`, `importer`):**
-  * Integrar `candle` con un modelo multilingüe cuantizado pequeño generando embeddings `FLOAT[256]`, conectar `sqlite-vec` + `FTS5` con fusión RRF, e implementar el extractor `schema.org/Recipe` desde HTML.
+  * Integrar `candle` con un modelo multilingüe cuantizado pequeño generando embeddings `FLOAT[256]`, conectar `recipes_vec` (`BLOB` `f32[256]` con funciones escalares propias en recorrido completo) + `FTS5` con fusión RRF, e implementar el extractor `schema.org/Recipe` desde HTML.
   * *Verificación:* Tests de búsqueda semántica offline (*"algo caliente para un día de lluvia"* encontrando guisos/sopas sin coincidencia exacta de palabras) ejecutándose en menos de 50 ms por consulta.
 * **Fase 3 — Plugins Móviles de IA Nativa y Seguridad (`tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security`):**
   * Implementar OCR nativo (`VisionKit` / `ML Kit Text`), puente hacia `FoundationModels` (`@Generable` en Swift) y `ML Kit GenAI` (Gemini Nano en Kotlin) con fallback automático a `heuristic-nlp` si el dispositivo no es compatible o excede cuota de batería, más Keychain/Keystore biométrico.
