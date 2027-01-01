@@ -1523,4 +1523,84 @@ mod tests {
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
+
+    #[test]
+    fn restore_ignores_wal_and_journal_entries_in_archive() {
+        let dir = std::env::temp_dir().join(format!("srv17-wal-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir dir");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Guiso sin WAL externo",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        // Descomprimir el snapshot válido e inyectar entradas maliciosas `-wal`, `-shm` y `-journal`
+        // (p. ej. un WAL con tamaño de página discordante como en RUSTSEC-2026-0459).
+        let orig_tar =
+            decompress_zstd_bounded(&snap, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES).expect("unzstd");
+        let mut orig_archive = Archive::new(Cursor::new(orig_tar));
+        let mut tampered_tar = Vec::new();
+        {
+            let mut builder = Builder::new(&mut tampered_tar);
+            for entry_res in orig_archive.entries().expect("entries") {
+                let mut entry = entry_res.expect("entry");
+                let path = entry.path().expect("path").into_owned();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read entry");
+                append_tar_entry(&mut builder, &path.to_string_lossy(), &data)
+                    .expect("copy tar entry");
+            }
+            append_tar_entry(
+                &mut builder,
+                "recetario.sqlite-wal",
+                b"MALFORMED_WAL_MISMATCHED_PAGE_SIZE_PAYLOAD",
+            )
+            .expect("append wal");
+            append_tar_entry(
+                &mut builder,
+                "recetario.sqlite-journal",
+                b"MALFORMED_ROLLBACK_JOURNAL_PAYLOAD",
+            )
+            .expect("append journal");
+            append_tar_entry(&mut builder, "recetario.sqlite-shm", b"MALFORMED_SHM")
+                .expect("append shm");
+            builder.finish().expect("finish tar");
+        }
+        let tampered_snap = compress_zstd(&tampered_tar).expect("recompress zstd");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        let dest_db = dest.join("recetario.sqlite");
+
+        restore_snapshot_bytes_atomic(&tampered_snap, &dest_db, &dest_media, None)
+            .expect("restore ignores sidecar sqlite files");
+
+        assert!(dest_db.exists(), "recetario.sqlite debe restaurarse");
+        assert!(
+            !dest.join("recetario.sqlite-wal").exists(),
+            "recetario.sqlite-wal nunca debe escribirse en disco"
+        );
+        assert!(
+            !dest.join("recetario.sqlite-journal").exists(),
+            "recetario.sqlite-journal nunca debe escribirse en disco"
+        );
+        assert!(
+            !dest.join("recetario.sqlite-shm").exists(),
+            "recetario.sqlite-shm nunca debe escribirse en disco"
+        );
+
+        let restored_db = Database::open(&dest_db).expect("open restored db");
+        let titles: Vec<String> = restored_db
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Guiso sin WAL externo"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
 }
