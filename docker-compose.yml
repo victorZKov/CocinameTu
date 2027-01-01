@@ -17,6 +17,10 @@ services:
       SHARE_TTL_DAYS: "90"
       # Origen público con el que se construyen las URL temporales de los PDF de impresión.
       RELAY_PUBLIC_BASE_URL: "https://cocinametu.es"
+      # Proxies inversos propios delante del contenedor. El puerto solo se publica en 127.0.0.1, así
+      # que siempre hay al menos uno. Con dos en cadena, poner "2" y hacer que el más cercano conserve
+      # el X-Forwarded-For que recibe del otro (en Caddy, `trusted_proxies`).
+      RELAY_TRUSTED_PROXY_HOPS: "1"
       # Impresión con checkout alojado: sin PRINT_CHECKOUT_BASE_URL el servidor usa el estimador local.
       # PRINT_CHECKOUT_BASE_URL: "https://checkout.imprenta.example/start"
       # PRINT_CHECKOUT_MERCHANT_ID: ""

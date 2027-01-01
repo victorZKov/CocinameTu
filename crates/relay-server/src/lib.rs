@@ -9,12 +9,13 @@ pub mod storage;
 pub mod web_static;
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -69,6 +70,8 @@ pub const DELETE_SECRET_BYTES: usize = 32;
 pub const DEFAULT_UPLOADS_PER_MINUTE: u32 = 30;
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
+/// Cabecera en la que cada proxy inverso añade la dirección desde la que recibió la petición.
+const FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
 /// A partir de este número de claves, el limitador descarta las ventanas ya vencidas para no crecer sin límite.
 const RATE_LIMITER_MAX_TRACKED_CLIENTS: usize = 10_000;
 
@@ -126,6 +129,10 @@ pub struct RelayAppState {
     pub upload_rate_limiter: Arc<IpRateLimiter>,
     /// Tamaño máximo de cada PDF de imprenta temporal.
     pub print_file_max_bytes: usize,
+    /// Número de proxies inversos de confianza que hay delante del servidor
+    /// (`RELAY_TRUSTED_PROXY_HOPS`). Con `0`, los límites de tasa usan la dirección del socket y la
+    /// cabecera `X-Forwarded-For` se ignora. Ver [`resolve_client_ip`].
+    pub trusted_proxy_hops: usize,
 }
 
 impl RelayAppState {
@@ -148,6 +155,7 @@ impl RelayAppState {
                 Duration::from_secs(60),
             )),
             print_file_max_bytes: DEFAULT_PRINT_FILE_MAX_BYTES,
+            trusted_proxy_hops: 0,
         }
     }
 
@@ -385,21 +393,58 @@ fn storage_error_response(err: &StorageError) -> Response {
     }
 }
 
-fn client_ip_key(headers: &HeaderMap) -> &str {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+/// Dirección IP del cliente de una petición. La calcula [`rate_limit_middleware`] una vez y la deja
+/// en las extensiones de la petición para los manejadores que aplican un límite propio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientIp(pub IpAddr);
+
+/// Resuelve la dirección IP a la que se aplican los límites de tasa.
+///
+/// Con `trusted_proxy_hops == 0` vale la dirección del socket y `X-Forwarded-For` se ignora: sin un
+/// proxy de confianza delante, esa cabecera la escribe quien hace la petición.
+///
+/// Con `trusted_proxy_hops == n` (n ≥ 1) vale el n-ésimo valor de `X-Forwarded-For` contando desde
+/// la derecha. Cada proxy añade al final la dirección desde la que recibió la petición, así que los
+/// `n` últimos valores los han escrito los proxies de confianza y los anteriores los pudo enviar el
+/// cliente. Si la cabecera tiene menos de `n` valores, o ese valor no es una dirección IP, vale la
+/// dirección del socket (la del proxy): una cabecera manipulada no da al cliente una clave propia.
+///
+/// `peer` es `None` cuando el servidor se monta sin `ConnectInfo` (pruebas con `oneshot`); en ese
+/// caso todas las peticiones cuentan como `127.0.0.1`.
+pub fn resolve_client_ip(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxy_hops: usize,
+) -> IpAddr {
+    let socket_ip = peer
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .to_canonical();
+    if trusted_proxy_hops == 0 {
+        return socket_ip;
+    }
+    // Una línea de cabecera ilegible cuenta como un valor que no es una IP, para no desplazar
+    // la posición de los valores que sí escribieron los proxies.
+    let forwarded: Vec<&str> = headers
+        .get_all(FORWARDED_FOR_HEADER)
+        .iter()
+        .map(|value| value.to_str().unwrap_or(""))
+        .flat_map(|line| line.split(','))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local")
+        .collect();
+    forwarded
+        .len()
+        .checked_sub(trusted_proxy_hops)
+        .and_then(|index| forwarded.get(index))
+        .and_then(|value| value.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .unwrap_or(socket_ip)
 }
 
 /// Devuelve `429` si esta IP ha superado el límite de subidas por minuto.
-fn upload_rate_limited(state: &RelayAppState, headers: &HeaderMap) -> Option<Response> {
+fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
     if state
         .upload_rate_limiter
-        .check_allowed(client_ip_key(headers))
+        .check_allowed(&client_ip.0.to_string())
     {
         None
     } else {
@@ -468,11 +513,19 @@ fn mailbox_storage_key(box_id: &str) -> String {
 
 async fn rate_limit_middleware(
     State(state): State<RelayAppState>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if !state.rate_limiter.check_allowed(client_ip_key(&headers)) {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let client_ip = ClientIp(resolve_client_ip(
+        peer,
+        request.headers(),
+        state.trusted_proxy_hops,
+    ));
+    if !state.rate_limiter.check_allowed(&client_ip.0.to_string()) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_exceeded",
@@ -480,6 +533,7 @@ async fn rate_limit_middleware(
         );
     }
 
+    request.extensions_mut().insert(client_ip);
     next.run(request).await
 }
 
@@ -493,11 +547,11 @@ async fn handle_healthz() -> impl IntoResponse {
 
 async fn handle_post_share(
     State(state): State<RelayAppState>,
-    headers: HeaderMap,
+    Extension(client_ip): Extension<ClientIp>,
     Query(query): Query<ShareUploadQuery>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, &headers) {
+    if let Some(limited) = upload_rate_limited(&state, client_ip) {
         return limited;
     }
     // Un blob válido XChaCha20-Poly1305 contiene como mínimo nonce (24B) + tag (16B) + payload
@@ -654,10 +708,10 @@ async fn handle_delete_share(
 
 async fn handle_register_mailbox(
     State(state): State<RelayAppState>,
-    headers: HeaderMap,
+    Extension(client_ip): Extension<ClientIp>,
     Json(req): Json<RegisterMailboxRequest>,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, &headers) {
+    if let Some(limited) = upload_rate_limited(&state, client_ip) {
         return limited;
     }
     if !is_safe_identifier(&req.box_id) {
@@ -754,10 +808,10 @@ async fn handle_get_mailbox_pubkey(
 async fn handle_post_mailbox_item(
     State(state): State<RelayAppState>,
     AxumPath(box_id): AxumPath<String>,
-    headers: HeaderMap,
+    Extension(client_ip): Extension<ClientIp>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, &headers) {
+    if let Some(limited) = upload_rate_limited(&state, client_ip) {
         return limited;
     }
     if !is_safe_identifier(&box_id) {
@@ -953,10 +1007,10 @@ enum PrintUploadOutcome {
 async fn handle_put_print_file(
     State(state): State<RelayAppState>,
     AxumPath((order_id, file_name)): AxumPath<(String, String)>,
-    headers: HeaderMap,
+    Extension(client_ip): Extension<ClientIp>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, &headers) {
+    if let Some(limited) = upload_rate_limited(&state, client_ip) {
         return limited;
     }
     if !is_safe_identifier(&order_id) {
@@ -1145,6 +1199,67 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(30));
         assert!(limiter.check_allowed("203.0.113.1"));
+    }
+
+    #[test]
+    fn client_ip_comes_from_the_socket_unless_proxies_are_trusted() {
+        let peer: IpAddr = "198.51.100.7".parse().expect("ip");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            FORWARDED_FOR_HEADER,
+            "203.0.113.1, 203.0.113.9, 10.0.0.9"
+                .parse()
+                .expect("valor de cabecera"),
+        );
+
+        // Sin proxy de confianza la cabecera no cuenta.
+        assert_eq!(resolve_client_ip(Some(peer), &headers, 0), peer);
+        assert_eq!(
+            resolve_client_ip(None, &headers, 0),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+
+        // Con n proxies de confianza vale el n-ésimo valor desde la derecha.
+        let expect = |hops: usize, ip: &str| {
+            assert_eq!(
+                resolve_client_ip(Some(peer), &headers, hops),
+                ip.parse::<IpAddr>().expect("ip")
+            );
+        };
+        expect(1, "10.0.0.9");
+        expect(2, "203.0.113.9");
+        expect(3, "203.0.113.1");
+        // La cabecera tiene menos valores que proxies declarados: vale el socket.
+        expect(4, "198.51.100.7");
+
+        // Varias líneas de cabecera se leen como una sola lista, en orden.
+        let mut split = HeaderMap::new();
+        split.append(
+            FORWARDED_FOR_HEADER,
+            "203.0.113.1".parse().expect("valor de cabecera"),
+        );
+        split.append(
+            FORWARDED_FOR_HEADER,
+            "203.0.113.9".parse().expect("valor de cabecera"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(peer), &split, 1),
+            "203.0.113.9".parse::<IpAddr>().expect("ip")
+        );
+
+        // Un valor que no es una dirección IP no se usa como clave.
+        let mut garbage = HeaderMap::new();
+        garbage.insert(
+            FORWARDED_FOR_HEADER,
+            "203.0.113.1, no-es-una-ip"
+                .parse()
+                .expect("valor de cabecera"),
+        );
+        assert_eq!(resolve_client_ip(Some(peer), &garbage, 1), peer);
+
+        // Una IPv4 recibida por un socket IPv6 de doble pila se normaliza a IPv4.
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().expect("ip");
+        assert_eq!(resolve_client_ip(Some(mapped), &HeaderMap::new(), 0), peer);
     }
 
     #[test]

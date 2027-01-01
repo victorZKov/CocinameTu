@@ -573,6 +573,9 @@ async fn rate_limited_response_carries_security_headers() {
     let state = RelayAppState {
         rate_limiter: Arc::new(IpRateLimiter::new(1, Duration::from_secs(60))),
         max_blob_bytes: 128,
+        // Las peticiones de esta prueba se distinguen por `X-Forwarded-For`, que solo cuenta
+        // cuando el servidor declara un proxy de confianza delante.
+        trusted_proxy_hops: 1,
         ..RelayAppState::new_in_memory()
     };
     let app = build_relay_router(state);

@@ -26,6 +26,8 @@ const DEFAULT_PUBLIC_BASE_URL: &str = "https://cocinametu.es";
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 20;
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Tope de `RELAY_TRUSTED_PROXY_HOPS`: una cadena más larga indica un error de configuración.
+const MAX_TRUSTED_PROXY_HOPS: usize = 8;
 
 /// Configuración del relay leída de variables de entorno.
 struct RelayConfig {
@@ -39,6 +41,7 @@ struct RelayConfig {
     print_checkout_merchant_id: Option<String>,
     public_base_url: String,
     shutdown_timeout: Duration,
+    trusted_proxy_hops: usize,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -103,6 +106,13 @@ fn load_config() -> Result<RelayConfig, String> {
         validate_static_dir(dir)?;
     }
 
+    let trusted_proxy_hops = parse_env::<usize>("RELAY_TRUSTED_PROXY_HOPS")?.unwrap_or(0);
+    if trusted_proxy_hops > MAX_TRUSTED_PROXY_HOPS {
+        return Err(format!(
+            "RELAY_TRUSTED_PROXY_HOPS debe estar entre 0 y {MAX_TRUSTED_PROXY_HOPS} (recibido {trusted_proxy_hops})"
+        ));
+    }
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
@@ -115,6 +125,7 @@ fn load_config() -> Result<RelayConfig, String> {
         public_base_url: non_empty_env("RELAY_PUBLIC_BASE_URL")
             .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
         shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
+        trusted_proxy_hops,
     })
 }
 
@@ -229,6 +240,7 @@ async fn main() -> ExitCode {
             Duration::from_secs(60),
         )),
         print_file_max_bytes: config.print_file_max_bytes,
+        trusted_proxy_hops: config.trusted_proxy_hops,
     };
 
     let app = build_relay_router(state);
@@ -246,9 +258,21 @@ async fn main() -> ExitCode {
         bound_addr,
         config.share_ttl_seconds / 86_400
     );
+    if config.trusted_proxy_hops == 0 {
+        println!(
+            "Límites de tasa por dirección del socket (RELAY_TRUSTED_PROXY_HOPS=0): X-Forwarded-For se ignora"
+        );
+    } else {
+        println!(
+            "Límites de tasa por X-Forwarded-For: se confía en {} proxy(s) inverso(s) delante del servidor",
+            config.trusted_proxy_hops
+        );
+    }
 
+    // `ConnectInfo` da a los manejadores la dirección del socket, que es la base de los límites de tasa.
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let mut serve_fut = std::pin::pin!(axum::serve(listener, app)
+    let mut serve_fut = std::pin::pin!(axum::serve(listener, service)
         .with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
         })
