@@ -41,14 +41,19 @@
   let cookingDoc = $derived(card ? { ...card.doc, steps } : null);
   let pageLink = $derived(`${window.location.origin}/s/${shareId}${fragmentHash}`);
 
+  let scaleSeq = 0;
+
   async function scaleTo(people: number): Promise<void> {
     const doc = card?.doc;
     if (!doc) return;
+    const request = ++scaleSeq;
     const next = await backend.scaleRecipe(doc, people);
-    if (card?.doc.id === doc.id) scaled = next;
+    if (request !== scaleSeq || card?.doc.id !== doc.id) return;
+    scaled = next;
   }
 
   function choose(index: number): void {
+    scaleSeq += 1;
     selected = index;
     scaled = null;
     const doc = pack?.recipes[index]?.doc;

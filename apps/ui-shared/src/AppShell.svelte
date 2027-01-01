@@ -83,7 +83,12 @@
   function show(next: AppView): void {
     const changed = !('id' in next) || !('id' in view) || next.id !== view.id;
     view = next;
-    if ('id' in next && changed) void loadRecipe(next.id);
+    if ('id' in next && changed) {
+      void loadRecipe(next.id);
+    } else if (!('id' in next)) {
+      recipeLoadSeq += 1;
+      servingsScaleSeq += 1;
+    }
     if (next.name !== 'cook' && next.name !== 'add') window.scrollTo(0, 0);
   }
 
@@ -210,7 +215,12 @@
     toastTimer = setTimeout(() => (toast = null), 6000);
   }
 
+  let recipeLoadSeq = 0;
+  let servingsScaleSeq = 0;
+
   async function loadRecipe(id: string): Promise<void> {
+    const loadReq = ++recipeLoadSeq;
+    const scaleReq = ++servingsScaleSeq;
     scaled = null;
     nutrition = null;
     goal = null;
@@ -221,9 +231,26 @@
       backend.scaleRecipe(item.doc, item.doc.servings_base),
       backend.analyzeNutrition(item.doc),
     ]);
-    if (!('id' in view) || view.id !== id) return;
-    scaled = nextScaled;
+    if (loadReq !== recipeLoadSeq || !('id' in view) || view.id !== id) return;
+    if (scaleReq === servingsScaleSeq) scaled = nextScaled;
     nutrition = nextNutrition;
+  }
+
+  async function changeServings(servings: number): Promise<void> {
+    const item = current;
+    if (!item) return;
+    const loadReq = recipeLoadSeq;
+    const scaleReq = ++servingsScaleSeq;
+    const next = await backend.scaleRecipe(item.doc, servings);
+    if (
+      loadReq !== recipeLoadSeq ||
+      scaleReq !== servingsScaleSeq ||
+      !('id' in view) ||
+      view.id !== item.doc.id
+    ) {
+      return;
+    }
+    scaled = next;
   }
 
   async function attempt(fallback: string, action: () => Promise<void>): Promise<void> {
@@ -399,10 +426,7 @@
             {suggestions}
             {savingVariant}
             onBack={back}
-            onServingsChange={(servings) => {
-              const doc = current?.doc;
-              if (doc) void backend.scaleRecipe(doc, servings).then((next) => (scaled = next));
-            }}
+            onServingsChange={(servings) => void changeServings(servings)}
             onSelectGoal={pickGoal}
             onSaveVariant={saveVariant}
             onPhoto={putPhoto}
