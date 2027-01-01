@@ -1,5 +1,7 @@
 <script lang="ts">
   import { AppShell } from '@recetario/ui-shared';
+  import SiteFooter from './components/SiteFooter.svelte';
+  import SiteHeader from './components/SiteHeader.svelte';
   import WebSettings from './components/WebSettings.svelte';
   import LegalView from './routes/LegalView.svelte';
   import PublicLandingView from './routes/PublicLandingView.svelte';
@@ -9,7 +11,7 @@
   import { WasmPwaBackend } from './wasmBackend.js';
 
   type Route =
-    | { kind: 'landing' | 'app' | 'technical' | 'mailbox' | 'privacy' | 'legal' }
+    | { kind: 'landing' | 'app' | 'technical' | 'mailbox' | 'privacy' | 'legal' | 'invalid' }
     | { kind: 'share'; shareId: string; fragmentHash: string };
 
   const backend = new WasmPwaBackend();
@@ -22,7 +24,17 @@
     privacy: 'Privacidad · CocinameTu',
     legal: 'Aviso legal · CocinameTu',
     share: 'Te han enviado una receta · CocinameTu',
+    invalid: 'Enlace no válido · CocinameTu',
   };
+
+  function safeDecodeSegment(segment: string): string | null {
+    try {
+      const decoded = decodeURIComponent(segment).trim();
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      return null;
+    }
+  }
 
   function readRoute(): Route {
     const { pathname, hash } = window.location;
@@ -33,9 +45,16 @@
     if (page === '/aviso-legal') return { kind: 'legal' };
     const share = /^\/s\/([^/]+)\/?$/.exec(pathname);
     if (share?.[1]) {
-      return { kind: 'share', shareId: decodeURIComponent(share[1]), fragmentHash: hash };
+      const shareId = safeDecodeSegment(share[1]);
+      if (!shareId) return { kind: 'invalid' };
+      return { kind: 'share', shareId, fragmentHash: hash };
     }
-    if (/^\/m\/[^/]+\/?$/.test(pathname)) return { kind: 'mailbox' };
+    const mailbox = /^\/m\/([^/]+)\/?$/.exec(pathname);
+    if (mailbox?.[1]) {
+      const boxId = safeDecodeSegment(mailbox[1]);
+      if (!boxId) return { kind: 'invalid' };
+      return { kind: 'mailbox' };
+    }
     return { kind: 'landing' };
   }
 
@@ -87,6 +106,33 @@
   <TechnicalView onGo={go} />
 {:else if route.kind === 'privacy' || route.kind === 'legal'}
   <LegalView page={route.kind} onGo={go} />
+{:else if route.kind === 'invalid'}
+  <div class="invalid-route">
+    <SiteHeader onGo={go} />
+    <main class="page">
+      <h1>Este enlace no es válido</h1>
+      <p>
+        Parece que el enlace está cortado o incompleto. Pide a quien te lo envió que te lo mande
+        otra vez.
+      </p>
+      <button
+        type="button"
+        class="btn-pill btn-primary-tangerine main-action"
+        onclick={() => go('/')}
+      >
+        Volver al inicio
+      </button>
+    </main>
+    <SiteFooter onGo={go} />
+  </div>
 {:else}
   <PublicLandingView {backend} onGo={go} />
 {/if}
+
+<style>
+  .invalid-route {
+    max-inline-size: 640px;
+    margin-inline: auto;
+    padding-inline: 1.1rem;
+  }
+</style>
