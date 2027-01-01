@@ -7,7 +7,10 @@
   "saturated_fat_g": 1.9,
   "fiber_g": 3.4,
   "sodium_mg": 320.0,
+  "protein_ring_fraction": 0.0933,
+  "carbs_ring_fraction": 0.2118,
+  "fat_ring_fraction": 0.3067,
   "allergens": ["gluten"],
   "dietary_badges": ["vegano"],
-  "confidence_coverage": 0.92
+  "confidence_coverage": 92.0
 }

@@ -31,6 +31,19 @@ pub const MAX_GRAMS_PER_RAMA: f64 = 40.0;
 pub const MAX_GRAMS_PER_REBANADA: f64 = 60.0;
 pub const MAX_GRAMS_PER_LONCHA: f64 = 40.0;
 
+/// Gramos de referencia por ración para normalizar los anillos visuales de macronutrientes.
+pub const PROTEIN_RING_REF_G: f64 = 45.0;
+pub const CARBS_RING_REF_G: f64 = 85.0;
+pub const FAT_RING_REF_G: f64 = 45.0;
+
+fn ring_fraction(grams: f64, reference_grams: f64) -> f64 {
+    if !grams.is_finite() || grams <= 0.0 || !reference_grams.is_finite() || reference_grams <= 0.0
+    {
+        return 0.0;
+    }
+    (grams / reference_grams).clamp(0.0, 1.0)
+}
+
 /// Errores tipados y serializables del motor nutricional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
@@ -798,6 +811,12 @@ pub struct NutritionReport {
     pub servings_base: u8,
     pub per_serving: MacroBreakdown,
     pub total_recipe: MacroBreakdown,
+    /// Fracción normalizada `[0.0, 1.0]` respecto a `PROTEIN_RING_REF_G`.
+    pub protein_ring_fraction: f64,
+    /// Fracción normalizada `[0.0, 1.0]` respecto a `CARBS_RING_REF_G`.
+    pub carbs_ring_fraction: f64,
+    /// Fracción normalizada `[0.0, 1.0]` respecto a `FAT_RING_REF_G`.
+    pub fat_ring_fraction: f64,
     pub allergens: Vec<String>,
     pub dietary_flags: Vec<String>,
     pub resolved_ingredients: usize,
@@ -967,10 +986,17 @@ pub fn analyze_recipe_nutrition(
         }
     }
 
+    let protein_ring_fraction = ring_fraction(per_serving.protein_g, PROTEIN_RING_REF_G);
+    let carbs_ring_fraction = ring_fraction(per_serving.carbs_g, CARBS_RING_REF_G);
+    let fat_ring_fraction = ring_fraction(per_serving.fat_g, FAT_RING_REF_G);
+
     Ok(NutritionReport {
         servings_base: recipe.servings_base,
         per_serving,
         total_recipe: total_rounded,
+        protein_ring_fraction,
+        carbs_ring_fraction,
+        fat_ring_fraction,
         allergens,
         dietary_flags,
         resolved_ingredients: numerator,
@@ -1556,5 +1582,117 @@ mod tests {
         let ids: Vec<&str> = all.iter().map(|e| e.food_id.as_str()).collect();
         assert!(ids.contains(&"coliflor"), "ids: {:?}", ids);
         assert!(ids.contains(&"pan"), "ids: {:?}", ids);
+    }
+
+    #[test]
+    fn nutrition_ring_fractions_cover_zero_half_and_above_reference() {
+        use recetario_domain::{FlavorProfile, FlavorWeights};
+
+        let catalog = FoodCatalogIndex::new(vec![
+            FoodCatalogEntry {
+                food_id: "agua_pura".to_string(),
+                name_es: "Agua pura".to_string(),
+                aliases_es: vec![],
+                density_g_per_ml: 1.0,
+                avg_unit_weight_g: None,
+                culinary_role: CulinaryRole::Liquid,
+                flavor_contribution: FlavorWeights::default(),
+                kcal_100g: 0.0,
+                protein_g: 0.0,
+                carbs_g: 0.0,
+                sugars_g: 0.0,
+                fat_g: 0.0,
+                saturated_fat_g: 0.0,
+                fiber_g: 0.0,
+                sodium_mg: 0.0,
+                allergens: vec![],
+                source: "test".to_string(),
+                source_ref: "test:0".to_string(),
+            },
+            FoodCatalogEntry {
+                food_id: "mezcla_mitad".to_string(),
+                name_es: "Mezcla mitad".to_string(),
+                aliases_es: vec![],
+                density_g_per_ml: 1.0,
+                avg_unit_weight_g: None,
+                culinary_role: CulinaryRole::Protein,
+                flavor_contribution: FlavorWeights::default(),
+                kcal_100g: 462.5,
+                protein_g: PROTEIN_RING_REF_G / 2.0,
+                carbs_g: CARBS_RING_REF_G / 2.0,
+                sugars_g: 0.0,
+                fat_g: FAT_RING_REF_G / 2.0,
+                saturated_fat_g: 0.0,
+                fiber_g: 0.0,
+                sodium_mg: 0.0,
+                allergens: vec![],
+                source: "test".to_string(),
+                source_ref: "test:half".to_string(),
+            },
+            FoodCatalogEntry {
+                food_id: "mezcla_exceso".to_string(),
+                name_es: "Mezcla exceso".to_string(),
+                aliases_es: vec![],
+                density_g_per_ml: 1.0,
+                avg_unit_weight_g: None,
+                culinary_role: CulinaryRole::Protein,
+                flavor_contribution: FlavorWeights::default(),
+                kcal_100g: 900.0,
+                protein_g: PROTEIN_RING_REF_G * 2.0,
+                carbs_g: CARBS_RING_REF_G * 1.5,
+                sugars_g: 0.0,
+                fat_g: FAT_RING_REF_G * 3.0,
+                saturated_fat_g: 0.0,
+                fiber_g: 0.0,
+                sodium_mg: 0.0,
+                allergens: vec![],
+                source: "test".to_string(),
+                source_ref: "test:over".to_string(),
+            },
+        ]);
+
+        let make_doc = |food_id: &str| RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Test anillo".to_string(),
+            author_note: None,
+            servings_base: 1,
+            prep_minutes: 5,
+            cook_minutes: 0,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Drink,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![IngredientItem {
+                id: new_uuid_v7(),
+                display_text: format!("100 g de {food_id}"),
+                canonical_food_id: Some(food_id.to_string()),
+                quantity_value: Some(100.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: Some(100.0),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            }],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Servir.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+
+        let zero = analyze_recipe_nutrition(&make_doc("agua_pura"), &catalog).expect("zero ok");
+        assert_eq!(zero.protein_ring_fraction, 0.0);
+        assert_eq!(zero.carbs_ring_fraction, 0.0);
+        assert_eq!(zero.fat_ring_fraction, 0.0);
+
+        let half = analyze_recipe_nutrition(&make_doc("mezcla_mitad"), &catalog).expect("half ok");
+        assert!((half.protein_ring_fraction - 0.5).abs() < 1e-9);
+        assert!((half.carbs_ring_fraction - 0.5).abs() < 1e-9);
+        assert!((half.fat_ring_fraction - 0.5).abs() < 1e-9);
+
+        let over = analyze_recipe_nutrition(&make_doc("mezcla_exceso"), &catalog).expect("over ok");
+        assert_eq!(over.protein_ring_fraction, 1.0);
+        assert_eq!(over.carbs_ring_fraction, 1.0);
+        assert_eq!(over.fat_ring_fraction, 1.0);
     }
 }

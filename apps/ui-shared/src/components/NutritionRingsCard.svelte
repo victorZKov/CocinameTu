@@ -1,5 +1,11 @@
 <script lang="ts">
   import type { NutritionPerServingView } from '../types.js';
+  import {
+    RING_CIRCUMFERENCE,
+    RING_RADIUS,
+    ringDashOffset,
+    roundCoveragePercent,
+  } from '../nutritionRing.js';
 
   interface Props {
     nutrition: NutritionPerServingView | null;
@@ -29,14 +35,6 @@
     vegan: 'Vegana',
     vegetarian: 'Vegetariana',
   };
-
-  const RADIUS = 32;
-  const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
-
-  function dashOffset(grams: number, refMaxGrams: number): number {
-    const ratio = Math.max(0.06, Math.min(1, grams / refMaxGrams));
-    return CIRCUMFERENCE * (1 - ratio);
-  }
 </script>
 
 <section class="bento-card nutrition-bento" aria-labelledby="nutrition-rings-heading">
@@ -57,17 +55,17 @@
           role="img"
           aria-label="Proteína: {nutrition.protein_g.toFixed(1)} gramos por persona"
         >
-          <circle cx="42" cy="42" r={RADIUS} stroke="#FFF1F4" stroke-width="8" fill="none" />
+          <circle cx="42" cy="42" r={RING_RADIUS} stroke="#FFF1F4" stroke-width="8" fill="none" />
           <circle
             cx="42"
             cy="42"
-            r={RADIUS}
+            r={RING_RADIUS}
             stroke="var(--color-berry)"
             stroke-width="8"
             stroke-linecap="round"
             fill="none"
-            stroke-dasharray={CIRCUMFERENCE}
-            stroke-dashoffset={dashOffset(nutrition.protein_g, 45)}
+            stroke-dasharray={RING_CIRCUMFERENCE}
+            stroke-dashoffset={ringDashOffset(nutrition.protein_ring_fraction)}
             transform="rotate(-90 42 42)"
           />
           <text x="42" y="46" text-anchor="middle" class="ring-val">
@@ -85,17 +83,17 @@
           role="img"
           aria-label="Carbohidratos: {nutrition.carbs_g.toFixed(1)} gramos por persona"
         >
-          <circle cx="42" cy="42" r={RADIUS} stroke="#EBF9F3" stroke-width="8" fill="none" />
+          <circle cx="42" cy="42" r={RING_RADIUS} stroke="#EBF9F3" stroke-width="8" fill="none" />
           <circle
             cx="42"
             cy="42"
-            r={RADIUS}
+            r={RING_RADIUS}
             stroke="var(--color-mint)"
             stroke-width="8"
             stroke-linecap="round"
             fill="none"
-            stroke-dasharray={CIRCUMFERENCE}
-            stroke-dashoffset={dashOffset(nutrition.carbs_g, 85)}
+            stroke-dasharray={RING_CIRCUMFERENCE}
+            stroke-dashoffset={ringDashOffset(nutrition.carbs_ring_fraction)}
             transform="rotate(-90 42 42)"
           />
           <text x="42" y="46" text-anchor="middle" class="ring-val">
@@ -113,17 +111,17 @@
           role="img"
           aria-label="Grasas: {nutrition.fat_g.toFixed(1)} gramos por persona"
         >
-          <circle cx="42" cy="42" r={RADIUS} stroke="#FFF2EB" stroke-width="8" fill="none" />
+          <circle cx="42" cy="42" r={RING_RADIUS} stroke="#FFF2EB" stroke-width="8" fill="none" />
           <circle
             cx="42"
             cy="42"
-            r={RADIUS}
+            r={RING_RADIUS}
             stroke="var(--color-tangerine)"
             stroke-width="8"
             stroke-linecap="round"
             fill="none"
-            stroke-dasharray={CIRCUMFERENCE}
-            stroke-dashoffset={dashOffset(nutrition.fat_g, 45)}
+            stroke-dasharray={RING_CIRCUMFERENCE}
+            stroke-dashoffset={ringDashOffset(nutrition.fat_ring_fraction)}
             transform="rotate(-90 42 42)"
           />
           <text x="42" y="46" text-anchor="middle" class="ring-val">
@@ -142,11 +140,7 @@
         <span class="badge-pill badge-berry">Contiene {allergenLabels[allergen] ?? allergen}</span>
       {/each}
       <span class="coverage-tag">
-        Calculado con el {Math.round(
-          nutrition.confidence_coverage <= 1
-            ? nutrition.confidence_coverage * 100
-            : nutrition.confidence_coverage,
-        )} % de los ingredientes
+        Calculado con el {roundCoveragePercent(nutrition.confidence_coverage)} % de los ingredientes
       </span>
     </div>
     <p class="nutri-disclaimer">
