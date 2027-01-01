@@ -44,6 +44,7 @@ import initWasm, {
   wasm_analyze_nutrition,
   wasm_apply_import,
   wasm_begin_qr_web_session,
+  wasm_build_recipe_card_json,
   wasm_build_variant_recipe,
   wasm_build_written_recipe,
   wasm_classify_import_text,
@@ -68,7 +69,6 @@ import initWasm, {
   wasm_seal_share_link,
   wasm_share_pack_cards,
   wasm_suggest_variants,
-  wasm_validate_recipe_json,
   wasm_written_recipe_fields,
 } from './wasm-pkg/wasm_web.js';
 
@@ -330,19 +330,8 @@ export class WasmPwaBackend implements RecetarioBackend {
     }
   }
 
-  private buildCardFromValidatedJson(docJson: string): RecipeCardItem {
-    const doc = JSON.parse(docJson) as RecipeDocV1;
-    const summary = JSON.parse(wasm_validate_recipe_json(docJson)) as { slug: string };
-    const nutri = JSON.parse(wasm_analyze_nutrition(docJson, CATALOG_JSON)) as RawNutritionReport;
-    return {
-      doc,
-      slug: summary.slug,
-      total_minutes: doc.prep_minutes + doc.cook_minutes,
-      dietary_flags: nutri.dietary_flags,
-      times_cooked: 0,
-      family_rating: null,
-      cover_data_url: null,
-    };
+  private buildRecipeCard(docJson: string): RecipeCardItem {
+    return JSON.parse(wasm_build_recipe_card_json(docJson, CATALOG_JSON)) as RecipeCardItem;
   }
 
   async startQrWebSession(
@@ -466,7 +455,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       this.recipes = this.recipes.filter((r) => !deletedSet.has(r.doc.id));
 
       for (const up of delta.upserted_recipes) {
-        const card = this.buildCardFromValidatedJson(JSON.stringify(up.recipe));
+        const card = this.buildRecipeCard(JSON.stringify(up.recipe));
         const idx = this.recipes.findIndex((r) => r.doc.id === card.doc.id);
         if (idx >= 0) this.recipes[idx] = card;
         else this.recipes = [card, ...this.recipes];
@@ -562,7 +551,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     } catch (err) {
       throw wasmFailure(err, 'No se ha podido guardar. Revisa el nombre, los ingredientes y los pasos.');
     }
-    const built = this.buildCardFromValidatedJson(docJson);
+    const built = this.buildRecipeCard(docJson);
     let card = built;
     if (previous) {
       card = {
@@ -617,7 +606,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
     await this.ensureOpened();
     const docJson = wasm_parse_ocr_recipe(rawOcrText, CATALOG_JSON);
-    const card = this.buildCardFromValidatedJson(docJson);
+    const card = this.buildRecipeCard(docJson);
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
     await this.pushSyncDeltaIfLinked([card.doc]);
@@ -697,7 +686,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       goal,
       JSON.stringify(notes),
     );
-    const card = this.buildCardFromValidatedJson(variantJson);
+    const card = this.buildRecipeCard(variantJson);
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
     await this.pushSyncDeltaIfLinked([card.doc]);

@@ -199,12 +199,12 @@ pub struct WasmImportApplied {
 // AYUDAS INTERNAS
 // ============================================================================
 
-fn catalog_index(catalog_json: &str) -> Result<FoodCatalogIndex, WasmWebError> {
+pub(crate) fn catalog_index(catalog_json: &str) -> Result<FoodCatalogIndex, WasmWebError> {
     let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
     Ok(FoodCatalogIndex::new(entries))
 }
 
-fn build_card(
+pub(crate) fn build_card(
     doc: &RecipeDocV1,
     cover_data_url: Option<String>,
     shared_by: Option<String>,
