@@ -75,6 +75,7 @@ CocinameTu/
 ### Requisitos
 - **Rust** `1.89+` (`rustup target add wasm32-unknown-unknown`, `rustfmt`, `clippy`). No requiere instalar SQLite ni `wasm-bindgen-cli` global en el sistema.
 - **Node.js** `22+` y **pnpm** `10+`.
+- **Linux (solo para compilar el binario gráfico de escritorio `--features desktop-wry` / CI):** cabeceras de desarrollo de WebKitGTK 4.1 y GTK 3 (`sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev patchelf`).
 
 ### 1. Verificación Completa del Núcleo Rust y Frontend
 

@@ -77,3 +77,6 @@ jobs:
 
       - name: Build WebAssembly PWA and Tauri frontend bundles
         run: pnpm build
+
+      - name: Lint desktop Tauri binary entrypoint (desktop-wry)
+        run: cargo clippy --locked -p recetario-tauri-app --features desktop-wry --all-targets -- -D warnings
