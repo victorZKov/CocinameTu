@@ -18,6 +18,12 @@
   let error = $state('');
   let persistenceSeq = 0;
 
+  $effect(() => {
+    return backend.subscribeState((state) => {
+      keep = state.persistenceMode === 'remember_encrypted';
+    });
+  });
+
   function setKeep(next: boolean): void {
     const request = ++persistenceSeq;
     const previous = keep;

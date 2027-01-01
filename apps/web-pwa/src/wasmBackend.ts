@@ -264,11 +264,18 @@ interface RawSubstitutionSuggestion {
   fact_summary_es: string;
 }
 
+/** Estado observable del almacenamiento local de la PWA. */
+export interface WebVaultState {
+  persistenceMode: WebPersistenceMode;
+  recipeCount: number;
+}
+
 export class WasmPwaBackend implements RecetarioBackend {
   readonly runtimeKind = 'wasm-pwa' as const;
   readonly canImportLinks = false;
   readonly canMakeBook = false;
   private recipes: RecipeCardItem[] = [];
+  private stateListeners = new Set<(state: WebVaultState) => void>();
   /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
   /** Enlaces creados en esta sesión, el más reciente primero. No se guardan al cerrar la página. */
@@ -303,6 +310,27 @@ export class WasmPwaBackend implements RecetarioBackend {
     return this.persistenceMode;
   }
 
+  getVaultState(): WebVaultState {
+    return {
+      persistenceMode: this.persistenceMode,
+      recipeCount: this.recipes.length,
+    };
+  }
+
+  subscribeState(listener: (state: WebVaultState) => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private notifyState(): void {
+    const snapshot = this.getVaultState();
+    for (const listener of this.stateListeners) {
+      listener(snapshot);
+    }
+  }
+
   getLinkedSessionInfo(): { channelId: string | null; deviceLabel: string | null; lastSeq: number } {
     return {
       channelId: this.linkedChannelId,
@@ -317,6 +345,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     if (nextMode === 'ephemeral_ram') await wipeSavedRecipes();
     savePersistenceMode(nextMode);
     await this.persistIfConfigured();
+    this.notifyState();
   }
 
   private async ensureOpened(): Promise<void> {
@@ -341,6 +370,7 @@ export class WasmPwaBackend implements RecetarioBackend {
               this.linkedChannelId = restored.channel_id;
               this.linkedDeviceLabel = restored.device_label;
             }
+            this.notifyState();
             return;
           }
         } catch {
@@ -348,6 +378,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         }
       }
     }
+    this.notifyState();
   }
 
   private async persistIfConfigured(): Promise<void> {
@@ -497,6 +528,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
     if (applied > 0) {
       await this.persistIfConfigured();
+      this.notifyState();
     }
     return { appliedDeltas: applied, revoked: false };
   }
@@ -548,6 +580,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.initialized = false;
     await wipeDeviceStorage();
     this.persistenceMode = readSavedPersistenceMode();
+    this.notifyState();
   }
 
   async listRecipes(): Promise<RecipeCardItem[]> {
@@ -598,6 +631,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       this.recipes = [card, ...this.recipes];
     }
     await this.persistIfConfigured();
+    this.notifyState();
     await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
@@ -606,6 +640,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.ensureOpened();
     this.recipes = this.recipes.filter((r) => r.doc.id !== recipeId);
     await this.persistIfConfigured();
+    this.notifyState();
     await this.pushSyncDeltaIfLinked([], [recipeId]);
   }
 
@@ -641,6 +676,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     const card = this.buildRecipeCard(docJson);
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
+    this.notifyState();
     await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
@@ -656,6 +692,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     const card = this.buildRecipeCard(docJson);
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
+    this.notifyState();
     await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
@@ -743,6 +780,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
+    this.notifyState();
     await this.pushSyncDeltaIfLinked([card.doc]);
     return card;
   }
@@ -758,6 +796,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       return r;
     });
     await this.persistIfConfigured();
+    this.notifyState();
     if (!updated) {
       throw new Error('No encontramos esa receta.');
     }
@@ -1311,6 +1350,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
     if (saved.length > 0) {
       await this.persistIfConfigured();
+      this.notifyState();
       await this.pushSyncDeltaIfLinked(saved.map((card) => card.doc));
     }
     return {
