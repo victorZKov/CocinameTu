@@ -23,6 +23,7 @@ use recetario_domain::{
 use recetario_heuristic_nlp::{
     build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
 };
+use recetario_importer::{import_recipe_from_html, ImporterError};
 use recetario_nutrition::{
     analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex, NutritionError,
 };
@@ -45,6 +46,14 @@ pub enum WasmWebError {
 
     #[error("error del parser heurístico OCR: {0}")]
     Heuristic(#[from] HeuristicNlpError),
+
+    #[error("error importando receta desde HTML: {0}")]
+    Importer(#[from] ImporterError),
+
+    #[error(
+        "en la versión web no se pueden descargar enlaces http/https; pega el código HTML de la receta o usa la app instalada"
+    )]
+    WebUrlImportUnsupported,
 
     #[error("JSON inválido en frontera Wasm: {0}")]
     Json(String),
@@ -225,6 +234,22 @@ pub fn parse_ocr_recipe_json_core(
     let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
     let index = FoodCatalogIndex::new(entries);
     let doc = parse_ocr_recipe(raw_ocr_text, &index)?;
+    Ok(serde_json::to_string(&doc)?)
+}
+
+/// Importa una receta estructurada `RecipeDocV1` desde HTML crudo con `schema.org/Recipe` (JSON-LD).
+/// Rechaza URLs `http://` o `https://` porque el navegador no puede descargar páginas de otros
+/// orígenes; en la versión web hay que pegar el código HTML o usar la app instalada.
+pub fn import_recipe_from_html_core(
+    raw_html: &str,
+    catalog_json: &str,
+) -> Result<String, WasmWebError> {
+    let lower = raw_html.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(WasmWebError::WebUrlImportUnsupported);
+    }
+    let catalog = sharing::catalog_index(catalog_json)?;
+    let doc = import_recipe_from_html(raw_html, &catalog)?;
     Ok(serde_json::to_string(&doc)?)
 }
 
@@ -727,6 +752,11 @@ pub fn wasm_parse_ocr_recipe(raw_ocr_text: &str, catalog_json: &str) -> Result<S
 }
 
 #[wasm_bindgen]
+pub fn wasm_import_recipe_from_html(raw_html: &str, catalog_json: &str) -> Result<String, JsValue> {
+    import_recipe_from_html_core(raw_html, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
 pub fn wasm_build_written_recipe(
     fields_json: &str,
     previous_json: &str,
@@ -1096,5 +1126,57 @@ mod tests {
         doc.title.clear();
         let invalid_json = serde_json::to_string(&doc).expect("invalid json");
         assert!(build_recipe_card_json_core(&invalid_json, &catalog_json).is_err());
+    }
+
+    #[test]
+    fn import_recipe_from_html_parses_json_ld_and_rejects_empty_html_and_urls() {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+        let valid_html = r#"<!doctype html>
+<html>
+<head>
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "Recipe",
+      "name": "Tortilla de patatas casera",
+      "recipeYield": "4 raciones",
+      "prepTime": "PT15M",
+      "cookTime": "PT20M",
+      "recipeIngredient": ["500 g de patata", "4 huevos", "1 cebolla"],
+      "recipeInstructions": [
+        {"@type": "HowToStep", "text": "Pochar las patatas con la cebolla 15 minutos."},
+        {"@type": "HowToStep", "text": "Mezclar con los huevos batidos y cuajar 5 minutos."}
+      ]
+    }
+  </script>
+</head>
+<body><h1>Tortilla</h1></body>
+</html>"#;
+
+        let doc_json =
+            import_recipe_from_html_core(valid_html, &catalog_json).expect("valid json-ld");
+        let doc: RecipeDocV1 = serde_json::from_str(&doc_json).expect("doc json");
+        assert_eq!(doc.title, "Tortilla de patatas casera");
+        assert_eq!(doc.servings_base, 4);
+        assert_eq!(doc.ingredients.len(), 3);
+        assert_eq!(doc.steps.len(), 2);
+
+        let no_recipe_html = "<html><body><h1>Tortilla</h1><p>Sin receta JSON-LD</p></body></html>";
+        assert!(matches!(
+            import_recipe_from_html_core(no_recipe_html, &catalog_json),
+            Err(WasmWebError::Importer(ImporterError::RecipeSchemaNotFound))
+        ));
+
+        for url in [
+            "https://www.example.org/recetas/tortilla-de-patatas",
+            "http://example.org/receta",
+            "  HTTPS://example.com/paella  ",
+        ] {
+            let err = import_recipe_from_html_core(url, &catalog_json)
+                .expect_err("la URL debe rechazarse con mensaje claro en web");
+            assert_eq!(err, WasmWebError::WebUrlImportUnsupported);
+            assert!(err.to_string().contains("HTML"));
+            assert!(err.to_string().contains("app instalada"));
+        }
     }
 }

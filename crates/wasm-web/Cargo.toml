@@ -13,6 +13,7 @@ base64.workspace = true
 recetario-crypto.workspace = true
 recetario-domain.workspace = true
 recetario-heuristic-nlp.workspace = true
+recetario-importer.workspace = true
 recetario-nutrition.workspace = true
 serde.workspace = true
 serde_json.workspace = true
