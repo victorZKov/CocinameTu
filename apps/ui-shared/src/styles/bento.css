@@ -110,6 +110,19 @@ dialog.bento-dialog::backdrop {
   min-block-size: 100dvh;
 }
 
+/* En el iPhone la página ocupa también la zona de la hora y la batería. Esta franja tapa lo
+   que pasa por debajo al desplazarse, para que la hora se lea siempre. */
+.app-shell::before {
+  content: '';
+  position: fixed;
+  z-index: 25;
+  inset-block-start: 0;
+  inset-inline: 0;
+  block-size: env(safe-area-inset-top, 0px);
+  background: var(--bg-canvas);
+  pointer-events: none;
+}
+
 .app-main {
   container: bento-stage / inline-size;
   inline-size: 100%;
