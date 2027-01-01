@@ -196,6 +196,11 @@ impl Database {
         &self.conn
     }
 
+    /// Referencia mutable a la conexión subyacente (p. ej. para copia en línea `rusqlite::backup`).
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     fn configure_and_migrate(&mut self) -> Result<(), DbError> {
         register_vector_functions(&self.conn)?;
 
