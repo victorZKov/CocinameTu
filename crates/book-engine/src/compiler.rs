@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use recetario_domain::{normalize_search_text, Difficulty, DishCategory};
@@ -249,6 +249,17 @@ pub fn compile_book_pdfs(
     recipes: &[CuratableRecipe],
     assistant: Option<&dyn recetario_domain::OnDeviceAssistant>,
 ) -> Result<CompiledBookBundle, BookEngineError> {
+    compile_book_pdfs_with_food_names(project, recipes, assistant, None)
+}
+
+/// Compila en memoria `interior.pdf` y `cover.pdf` aceptando un mapa opcional de `canonical_food_id -> nombre legible`
+/// para mostrar las entradas del índice de ingredientes con ortografía y tildes correctas.
+pub fn compile_book_pdfs_with_food_names(
+    project: &BookProjectSpec,
+    recipes: &[CuratableRecipe],
+    assistant: Option<&dyn recetario_domain::OnDeviceAssistant>,
+    food_names: Option<&HashMap<String, String>>,
+) -> Result<CompiledBookBundle, BookEngineError> {
     project.validate()?;
     for r in recipes {
         r.doc.validate()?;
@@ -287,9 +298,8 @@ pub fn compile_book_pdfs(
     let mut min_dpi: Option<f64> = None;
     let mut virtual_files: Vec<(String, Vec<u8>)> = Vec::new();
 
-    // Índice alfabético por ingrediente: clave normalizada -> (etiqueta legible, lista de recetas)
-    let mut ingredient_map: BTreeMap<String, (String, Vec<TypstIngredientRecipeRef>)> =
-        BTreeMap::new();
+    // Índice alfabético por ingrediente agrupado por `canonical_food_id` (o texto normalizado si falta)
+    let mut ingredient_acc = IngredientIndexAccumulator::new();
 
     let mut typst_chapters = Vec::with_capacity(curated_plan.outline.chapters.len());
     let mut running_number = 0usize;
@@ -328,23 +338,12 @@ pub fn compile_book_pdfs(
             };
 
             // Registrar cada ingrediente en el índice alfabético final
-            for ing in &doc.ingredients {
-                let label =
-                    humanize_ingredient_label(ing.canonical_food_id.as_deref(), &ing.display_text);
-                let sort_key = normalize_search_text(&label);
-                if sort_key.is_empty() {
-                    continue;
-                }
-                let slot = ingredient_map
-                    .entry(sort_key)
-                    .or_insert_with(|| (label, Vec::new()));
-                if !slot.1.iter().any(|r| r.number == running_number) {
-                    slot.1.push(TypstIngredientRecipeRef {
-                        number: running_number,
-                        title: doc.title.clone(),
-                    });
-                }
-            }
+            ingredient_acc.record_recipe_ingredients(
+                running_number,
+                &doc.title,
+                &doc.ingredients,
+                food_names,
+            );
 
             let typst_steps = doc
                 .steps
@@ -396,13 +395,7 @@ pub fn compile_book_pdfs(
         }
     }
 
-    let ingredient_index: Vec<TypstIngredientIndexEntry> = ingredient_map
-        .into_values()
-        .map(|(ingredient, recipes)| TypstIngredientIndexEntry {
-            ingredient,
-            recipes,
-        })
-        .collect();
+    let ingredient_index = ingredient_acc.into_sorted_entries();
 
     let interior_dims = InteriorDimensions {
         trim_width_mm: trim_w,
@@ -541,15 +534,92 @@ fn category_label_es(c: DishCategory) -> &'static str {
     }
 }
 
-fn humanize_ingredient_label(canonical_food_id: Option<&str>, display_text: &str) -> String {
-    if let Some(id) = canonical_food_id {
-        let cleaned = id.trim().replace('_', " ");
-        if !cleaned.is_empty() {
-            return capitalize_first(&cleaned);
+struct IngredientIndexAccumulator {
+    by_key: HashMap<String, (String, Vec<TypstIngredientRecipeRef>)>,
+}
+
+impl IngredientIndexAccumulator {
+    fn new() -> Self {
+        Self {
+            by_key: HashMap::new(),
         }
     }
 
-    // Extraer el núcleo del ingrediente cuando no hay canonical_food_id (ej. "250 g de almendra molida" -> "Almendra molida")
+    fn record_recipe_ingredients(
+        &mut self,
+        running_number: usize,
+        recipe_title: &str,
+        ingredients: &[recetario_domain::IngredientItem],
+        food_names: Option<&HashMap<String, String>>,
+    ) {
+        for ing in ingredients {
+            let label = humanize_ingredient_label(
+                ing.canonical_food_id.as_deref(),
+                &ing.display_text,
+                food_names,
+            );
+            let norm_label = normalize_search_text(&label);
+            if norm_label.is_empty() {
+                continue;
+            }
+
+            let group_key = ing
+                .canonical_food_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("id:{}", id.to_ascii_lowercase()))
+                .unwrap_or_else(|| format!("txt:{norm_label}"));
+
+            let slot = self
+                .by_key
+                .entry(group_key)
+                .or_insert_with(|| (label, Vec::new()));
+            if !slot.1.iter().any(|r| r.number == running_number) {
+                slot.1.push(TypstIngredientRecipeRef {
+                    number: running_number,
+                    title: recipe_title.to_string(),
+                });
+            }
+        }
+    }
+
+    fn into_sorted_entries(self) -> Vec<TypstIngredientIndexEntry> {
+        let mut entries: Vec<TypstIngredientIndexEntry> = self
+            .by_key
+            .into_values()
+            .map(|(ingredient, recipes)| TypstIngredientIndexEntry {
+                ingredient,
+                recipes,
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            normalize_search_text(&a.ingredient)
+                .cmp(&normalize_search_text(&b.ingredient))
+                .then_with(|| a.ingredient.cmp(&b.ingredient))
+        });
+        entries
+    }
+}
+
+fn humanize_ingredient_label(
+    canonical_food_id: Option<&str>,
+    display_text: &str,
+    food_names: Option<&HashMap<String, String>>,
+) -> String {
+    if let Some(id) = canonical_food_id {
+        let id_trimmed = id.trim();
+        if !id_trimmed.is_empty() {
+            if let Some(name) = food_names.and_then(|map| map.get(id_trimmed)) {
+                let name_trimmed = name.trim();
+                if !name_trimmed.is_empty() {
+                    return capitalize_first(name_trimmed);
+                }
+            }
+        }
+    }
+
+    // Extraer el núcleo del ingrediente del texto antes que el identificador ASCII (ej. "250 g de jamón serrano" -> "Jamón serrano")
     let trimmed = display_text.trim();
     if let Some((_, tail)) = trimmed.split_once(" de ") {
         let base = tail.split(',').next().unwrap_or(tail).trim();
@@ -557,7 +627,18 @@ fn humanize_ingredient_label(canonical_food_id: Option<&str>, display_text: &str
             return capitalize_first(base);
         }
     }
-    capitalize_first(trimmed)
+    if !trimmed.is_empty() {
+        return capitalize_first(trimmed);
+    }
+
+    if let Some(id) = canonical_food_id {
+        let cleaned = id.trim().replace('_', " ");
+        if !cleaned.is_empty() {
+            return capitalize_first(&cleaned);
+        }
+    }
+
+    String::new()
 }
 
 fn capitalize_first(s: &str) -> String {
@@ -565,5 +646,149 @@ fn capitalize_first(s: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_domain::{
+        new_uuid_v7, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode, StepItem,
+        RECIPE_SCHEMA_VERSION_V1,
+    };
+
+    fn make_recipe(title: &str, ingredients: Vec<IngredientItem>) -> CuratableRecipe {
+        CuratableRecipe {
+            doc: RecipeDocV1 {
+                schema_version: RECIPE_SCHEMA_VERSION_V1,
+                id: new_uuid_v7(),
+                title: title.to_string(),
+                author_note: None,
+                servings_base: 4,
+                prep_minutes: 10,
+                cook_minutes: 15,
+                difficulty: Difficulty::Easy,
+                category: DishCategory::Main,
+                flavors: FlavorProfile::default(),
+                ingredients,
+                steps: vec![StepItem {
+                    step_number: 1,
+                    instruction: "Cocinar y servir.".to_string(),
+                    timer_seconds: None,
+                    temperature_celsius: None,
+                }],
+            },
+            family_rating: Some(5),
+            times_cooked: 3,
+            family_author: None,
+            cover_photo: None,
+        }
+    }
+
+    fn make_ing(food_id: Option<&str>, display_text: &str) -> IngredientItem {
+        IngredientItem {
+            id: new_uuid_v7(),
+            canonical_food_id: food_id.map(str::to_string),
+            display_text: display_text.to_string(),
+            quantity_value: Some(100.0),
+            quantity_unit: Some("g".to_string()),
+            normalized_grams: Some(100.0),
+            scaling_mode: ScalingMode::Linear,
+            optional: false,
+        }
+    }
+
+    #[test]
+    fn ingredient_index_labels_keep_spanish_accents() {
+        let mut food_names = HashMap::new();
+        food_names.insert("limon".to_string(), "Limón".to_string());
+        food_names.insert(
+            "jamon_serrano".to_string(),
+            "Jamón serrano o ibérico".to_string(),
+        );
+
+        let recipes = vec![
+            make_recipe(
+                "Pollo al limón",
+                vec![
+                    make_ing(Some("limon"), "1 limón"),
+                    make_ing(Some("jamon_serrano"), "250 g de jamón serrano"),
+                ],
+            ),
+            make_recipe(
+                "Guisantes con jamón",
+                vec![make_ing(
+                    Some("jamon_serrano"),
+                    "100 g de jamón serrano en tacos",
+                )],
+            ),
+        ];
+
+        // 1. Con mapa de catálogo: conserva tildes y nombres canónicos sin ASCII sin tildes
+        let mut acc_with_map = IngredientIndexAccumulator::new();
+        for (idx, r) in recipes.iter().enumerate() {
+            acc_with_map.record_recipe_ingredients(
+                idx + 1,
+                &r.doc.title,
+                &r.doc.ingredients,
+                Some(&food_names),
+            );
+        }
+        let index_with_map = acc_with_map.into_sorted_entries();
+        let labels_with_map: Vec<&str> = index_with_map
+            .iter()
+            .map(|e| e.ingredient.as_str())
+            .collect();
+        assert!(labels_with_map.contains(&"Limón"));
+        assert!(labels_with_map.contains(&"Jamón serrano o ibérico"));
+        assert!(!labels_with_map.contains(&"Limon"));
+        assert!(!labels_with_map.contains(&"Jamon serrano"));
+
+        // Ambas recetas con `jamon_serrano` comparten una sola entrada en el índice
+        let jamon_entry = index_with_map
+            .iter()
+            .find(|e| e.ingredient == "Jamón serrano o ibérico")
+            .expect("jamon entry");
+        assert_eq!(jamon_entry.recipes.len(), 2);
+
+        // 2. Sin mapa: "250 g de jamón serrano" produce "Jamón serrano" y agrupa por identificador
+        assert_eq!(
+            humanize_ingredient_label(Some("jamon_serrano"), "250 g de jamón serrano", None),
+            "Jamón serrano"
+        );
+        let mut acc_without_map = IngredientIndexAccumulator::new();
+        for (idx, r) in recipes.iter().enumerate() {
+            acc_without_map.record_recipe_ingredients(
+                idx + 1,
+                &r.doc.title,
+                &r.doc.ingredients,
+                None,
+            );
+        }
+        let index_without_map = acc_without_map.into_sorted_entries();
+        assert_eq!(
+            index_without_map
+                .iter()
+                .filter(|e| e.ingredient.to_lowercase().contains("jamón"))
+                .count(),
+            1,
+            "dos ingredientes con el mismo identificador deben compartir entrada aunque tengan textos distintos"
+        );
+        let jamon_no_map = index_without_map
+            .iter()
+            .find(|e| e.ingredient == "Jamón serrano")
+            .expect("jamon sin mapa");
+        assert_eq!(jamon_no_map.recipes.len(), 2);
+
+        // 3. La compilación completa con mapa también produce PDFs válidos
+        let bundle = compile_book_pdfs_with_food_names(
+            &BookProjectSpec::default(),
+            &recipes,
+            None,
+            Some(&food_names),
+        )
+        .expect("compile book with food names");
+        assert!(bundle.interior_pdf.starts_with(b"%PDF-1."));
+        assert!(bundle.cover_pdf.starts_with(b"%PDF-1."));
     }
 }
