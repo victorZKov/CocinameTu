@@ -1,6 +1,7 @@
 // Las páginas se piden siempre a la red, para que quien vuelve vea la última versión. Los archivos
 // de `/assets/` llevan un resumen en el nombre y no cambian: esos sí salen de la copia guardada.
-const CACHE_NAME = 'cocinametu-offline-v3';
+const CACHE_NAME = 'cocinametu-offline-__SW_BUILD_HASH__';
+const PRECACHE_URLS = /* __SW_PRECACHE_URLS__ */ ['/', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -8,7 +9,7 @@ self.addEventListener('install', (event) => {
       .open(CACHE_NAME)
       .then((cache) =>
         cache.addAll(
-          ['/', '/manifest.webmanifest'].map((path) => new Request(path, { cache: 'reload' })),
+          PRECACHE_URLS.map((path) => new Request(path, { cache: 'reload' })),
         ),
       ),
   );
