@@ -291,6 +291,95 @@ struct VerifiedSnapshotPayload {
     is_encrypted: bool,
 }
 
+/// Archivos auxiliares de SQLite que una copia no necesita. Si el tar los trae, se saltan.
+const IGNORED_SQLITE_SIDECAR_ENTRIES: [&str; 3] = [
+    "recetario.sqlite-wal",
+    "recetario.sqlite-journal",
+    "recetario.sqlite-shm",
+];
+
+/// Entradas de un snapshot leídas del tar, todavía sin verificar contra el manifiesto.
+struct SnapshotEntries {
+    manifest: Option<SnapshotManifest>,
+    sqlite: Option<Vec<u8>>,
+    blobs: BTreeMap<String, Vec<u8>>,
+}
+
+/// Lee las entradas del tar de un snapshot.
+///
+/// - Solo admite archivos regulares. Cualquier otro tipo de entrada se rechaza: enlaces,
+///   directorios y, en particular, las entradas dispersas de GNU, que ocupan unos bytes en el
+///   archivo y al leerlas devuelven su tamaño declarado relleno de ceros.
+/// - Solo lee el contenido de `manifest.json`, `recetario.sqlite` y `media/blobs/<hash>`. Los
+///   archivos auxiliares de SQLite (`recetario.sqlite-wal`, `-journal` y `-shm`) se saltan sin
+///   leerlos. Cualquier otra ruta se rechaza.
+/// - Entre todas las entradas leídas no puede haber más de `max_total_bytes`.
+fn read_snapshot_entries(
+    tar_bytes: Vec<u8>,
+    max_total_bytes: usize,
+) -> Result<SnapshotEntries, BackupError> {
+    let mut archive = Archive::new(Cursor::new(tar_bytes));
+    let mut entries = SnapshotEntries {
+        manifest: None,
+        sqlite: None,
+        blobs: BTreeMap::new(),
+    };
+    let mut remaining_bytes = max_total_bytes;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let rel_path_str = {
+            let p = entry.path()?;
+            validate_safe_relative_path(&p)?
+        };
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() {
+            return Err(BackupError::InvalidArchive(format!(
+                "la entrada '{rel_path_str}' es de un tipo no admitido ({entry_type:?}); solo se admiten archivos regulares"
+            )));
+        }
+
+        let is_manifest = rel_path_str == "manifest.json";
+        let is_sqlite = rel_path_str == "recetario.sqlite";
+        let blob_hash = rel_path_str.strip_prefix("media/blobs/");
+        if !is_manifest && !is_sqlite && blob_hash.is_none() {
+            if IGNORED_SQLITE_SIDECAR_ENTRIES.contains(&rel_path_str.as_str()) {
+                // La restauración no usa estos archivos: no se leen ni se escriben.
+                continue;
+            }
+            return Err(BackupError::InvalidArchive(format!(
+                "la entrada '{rel_path_str}' no pertenece a una copia de seguridad"
+            )));
+        }
+
+        let allowed = u64::try_from(remaining_bytes).unwrap_or(u64::MAX);
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take(allowed.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if buf.len() > remaining_bytes {
+            return Err(BackupError::SnapshotTooLarge {
+                actual: max_total_bytes
+                    .saturating_sub(remaining_bytes)
+                    .saturating_add(buf.len()),
+                max: max_total_bytes,
+            });
+        }
+        remaining_bytes -= buf.len();
+
+        if is_manifest {
+            entries.manifest = Some(serde_json::from_slice(&buf)?);
+        } else if is_sqlite {
+            entries.sqlite = Some(buf);
+        } else if let Some(hash) = blob_hash {
+            entries.blobs.insert(hash.to_string(), buf);
+        }
+    }
+
+    Ok(entries)
+}
+
 fn parse_and_verify_snapshot(
     raw_archive_bytes: &[u8],
     passphrase: Option<&str>,
@@ -312,28 +401,11 @@ fn parse_and_verify_snapshot(
 
     let tar_bytes = decompress_zstd_bounded(&tar_zst_bytes, max_uncompressed_bytes)?;
 
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
-    let mut manifest_opt: Option<SnapshotManifest> = None;
-    let mut sqlite_opt: Option<Vec<u8>> = None;
-    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-
-    for entry_res in archive.entries()? {
-        let mut entry = entry_res?;
-        let rel_path_str = {
-            let p = entry.path()?;
-            validate_safe_relative_path(&p)?
-        };
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
-
-        if rel_path_str == "manifest.json" {
-            manifest_opt = Some(serde_json::from_slice(&buf)?);
-        } else if rel_path_str == "recetario.sqlite" {
-            sqlite_opt = Some(buf);
-        } else if let Some(blob_hash) = rel_path_str.strip_prefix("media/blobs/") {
-            blobs.insert(blob_hash.to_string(), buf);
-        }
-    }
+    let SnapshotEntries {
+        manifest: manifest_opt,
+        sqlite: sqlite_opt,
+        blobs,
+    } = read_snapshot_entries(tar_bytes, max_uncompressed_bytes)?;
 
     let manifest = manifest_opt
         .ok_or_else(|| BackupError::InvalidArchive("falta manifest.json".to_string()))?;
@@ -1648,6 +1720,195 @@ mod tests {
         assert_eq!(titles, ["Guiso sin WAL externo"]);
 
         fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Tar con una única entrada GNU dispersa: 0 bytes almacenados, `real_size` bytes al leerla.
+    fn gnu_sparse_tar(real_size: u64) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        let name = b"media/blobs/x";
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000644\0"); // modo
+        h[108..116].copy_from_slice(b"0000000\0"); // uid
+        h[116..124].copy_from_slice(b"0000000\0"); // gid
+        h[124..136].copy_from_slice(b"00000000000\0"); // tamaño almacenado = 0
+        h[136..148].copy_from_slice(b"00000000000\0"); // mtime
+        h[148..156].copy_from_slice(b"        "); // suma de control provisional
+        h[156] = b'S'; // tipo GNU sparse
+        h[257..265].copy_from_slice(b"ustar  \0"); // marca GNU
+        h[386..398].copy_from_slice(format!("{real_size:011o}\0").as_bytes()); // sparse[0].offset
+        h[398..410].copy_from_slice(b"00000000000\0"); // sparse[0].numbytes = 0
+        h[483..495].copy_from_slice(format!("{real_size:011o}\0").as_bytes()); // realsize
+        let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut out = h.to_vec();
+        out.extend_from_slice(&[0u8; 1024]); // fin de archivo tar
+        out
+    }
+
+    /// Tar de un snapshot válido con una receta, sin comprimir.
+    fn valid_snapshot_tar(title: &str) -> Vec<u8> {
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(title)))
+            .expect("save recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+        decompress_zstd_bounded(&snap, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES).expect("unzstd")
+    }
+
+    /// Copia las entradas de `tar_bytes` a un tar nuevo y deja que `extra` añada más al final.
+    fn tar_with_extra_entries(
+        tar_bytes: &[u8],
+        extra: impl FnOnce(&mut Builder<&mut Vec<u8>>),
+    ) -> Vec<u8> {
+        let mut archive = Archive::new(Cursor::new(tar_bytes));
+        let mut out = Vec::new();
+        {
+            let mut builder = Builder::new(&mut out);
+            for entry_res in archive.entries().expect("entries") {
+                let mut entry = entry_res.expect("entry");
+                let path = entry.path().expect("path").into_owned();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read entry");
+                append_tar_entry(&mut builder, &path.to_string_lossy(), &data)
+                    .expect("copy tar entry");
+            }
+            extra(&mut builder);
+            builder.finish().expect("finish tar");
+        }
+        out
+    }
+
+    fn restore_tar_into_temp_dir(label: &str, tar_bytes: &[u8]) -> Result<(), BackupError> {
+        let dir = std::env::temp_dir().join(format!("cry10-{label}-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir dir");
+        let snap = compress_zstd(tar_bytes).expect("zstd");
+        let res = restore_snapshot_bytes_atomic(
+            &snap,
+            dir.join("recetario.sqlite"),
+            dir.join("media"),
+            None,
+        )
+        .map(|_| ());
+        fs::remove_dir_all(&dir).expect("cleanup");
+        res
+    }
+
+    #[test]
+    fn restore_rejects_gnu_sparse_entry() {
+        // 1536 bytes de tar que declaran una entrada de 520 MiB rellena de ceros.
+        let tar_bytes = gnu_sparse_tar(520 * 1024 * 1024);
+        assert_eq!(tar_bytes.len(), 1536);
+
+        let started = std::time::Instant::now();
+        let err = restore_tar_into_temp_dir("sparse", &tar_bytes)
+            .expect_err("a sparse entry must be rejected");
+        let elapsed = started.elapsed();
+
+        match err {
+            BackupError::InvalidArchive(msg) => assert!(
+                msg.contains("tipo no admitido") && msg.contains("GNUSparse"),
+                "the error must name the rejected entry type: {msg}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the entry must be rejected without reading it; took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_unexpected_entry_type() {
+        let base = valid_snapshot_tar("Potaje de vigilia");
+        restore_tar_into_temp_dir("tipo-base", &base).expect("the unmodified tar restores");
+
+        let with_symlink = tar_with_extra_entries(&base, |builder| {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            builder
+                .append_link(&mut header, "media/blobs/enlace", "/etc/passwd")
+                .expect("append symlink");
+        });
+        let with_directory = tar_with_extra_entries(&base, |builder| {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "media/blobs/carpeta", std::io::empty())
+                .expect("append directory");
+        });
+
+        for (label, tar_bytes, type_name) in [
+            ("enlace", with_symlink, "Symlink"),
+            ("carpeta", with_directory, "Directory"),
+        ] {
+            let err = restore_tar_into_temp_dir(label, &tar_bytes)
+                .expect_err("a non-regular entry must be rejected");
+            match err {
+                BackupError::InvalidArchive(msg) => assert!(
+                    msg.contains("tipo no admitido") && msg.contains(type_name),
+                    "{label}: the error must name the rejected entry type: {msg}"
+                ),
+                other => panic!("{label}: unexpected error: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn restore_rejects_entry_with_unexpected_path() {
+        let base = valid_snapshot_tar("Cocido montañés");
+        let with_unknown = tar_with_extra_entries(&base, |builder| {
+            append_tar_entry(builder, "notas.txt", b"contenido ajeno a la copia")
+                .expect("append unknown entry");
+        });
+
+        let err = restore_tar_into_temp_dir("ruta", &with_unknown)
+            .expect_err("an entry outside the backup layout must be rejected");
+        match err {
+            BackupError::InvalidArchive(msg) => assert!(
+                msg.contains("notas.txt"),
+                "the error must name the rejected path: {msg}"
+            ),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restore_rejects_entries_exceeding_total_limit() {
+        let tar_bytes = valid_snapshot_tar("Marmitako");
+        let mut content_len = 0_usize;
+        let mut archive = Archive::new(Cursor::new(tar_bytes.as_slice()));
+        for entry_res in archive.entries().expect("entries") {
+            let mut entry = entry_res.expect("entry");
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read entry");
+            content_len += data.len();
+        }
+        assert!(content_len > 0);
+
+        let entries = read_snapshot_entries(tar_bytes.clone(), content_len)
+            .expect("entries that add up to the limit are accepted");
+        assert!(entries.manifest.is_some());
+        assert!(entries.sqlite.is_some());
+
+        let err = match read_snapshot_entries(tar_bytes, content_len - 1) {
+            Ok(_) => panic!("entries that add up to more than the limit must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                BackupError::SnapshotTooLarge { actual, max }
+                    if actual == content_len && max == content_len - 1
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]

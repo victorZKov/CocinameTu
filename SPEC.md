@@ -311,6 +311,7 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
   * Antes de enviar una receta desde la app o `wasm-web`, el cliente descarga `GET /v1/mailbox/{box_id}/pubkey`, **verifica obligatoriamente su hash `BLAKE3` contra el `#fragment`**, encapsula una clave efímera de 256 bits con `X-Wing`, cifra la receta comprimida con `XChaCha20-Poly1305` vinculada a `box_id` como AAD y la deposita en `POST /v1/mailbox/{box_id}/items`.
 * **Copias de Seguridad Soberanas (`.tar.zst` + `Argon2id`):**
   * Snapshot atómico y consistente de SQLite + carpeta `media/` deduplicada por hash (`BLAKE3`/`SHA-256`), opcionalmente cifrado localmente con clave derivada vía **`Argon2id`** + `XChaCha20-Poly1305` (256 bits), exportable a archivo local (**iCloud Drive** / **Google Drive**), o servidor propio **WebDAV** (NAS doméstico / Nextcloud).
+  * Al restaurar, el `.tar` descomprimido no puede superar 512 MiB y solo se admiten entradas de tipo archivo regular con ruta `manifest.json`, `recetario.sqlite` o `media/blobs/<hash>`. Los archivos auxiliares de SQLite (`recetario.sqlite-wal`, `-journal`, `-shm`) se saltan sin leerlos. Cualquier otra entrada (enlace, directorio, entrada dispersa de GNU u otra ruta) hace que la restauración se rechace sin modificar los datos existentes.
 
 ### 6.5. Confección e Impresión de Libros de Recetas (`crates/book-engine`)
 1. **Selección y Curaduría Local:**
