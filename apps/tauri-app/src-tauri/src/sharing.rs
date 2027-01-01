@@ -5,7 +5,9 @@
 //! bloqueado, soltar el bloqueo, hacer la petición HTTP y volver a bloquear para guardar el resultado.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -253,27 +255,247 @@ pub(crate) fn web_page_url(text: &str) -> Option<String> {
     }
 }
 
+/// Máximo de redirecciones al descargar una página web de receta.
+const MAX_WEB_REDIRECTS: usize = 5;
+
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
+    let is_benchmark = octets[0] == 198 && (octets[1] & 0b1111_1110) == 18;
+    let is_this_network = octets[0] == 0;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_benchmark
+        || is_this_network
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+    {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_disallowed_ipv4(v4);
+    }
+    false
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
+}
+
+fn parse_host_ip(host: &str) -> Option<IpAddr> {
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        return Some(IpAddr::V4(v4));
+    }
+    let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+    let without_zone = inner.split('%').next().unwrap_or(inner);
+    without_zone.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+}
+
+fn is_test_loopback_http(url: &reqwest::Url) -> bool {
+    url.scheme() == "http"
+        && matches!(
+            url.host_str().and_then(parse_host_ip),
+            Some(IpAddr::V4(v4)) if v4 == Ipv4Addr::LOCALHOST
+        )
+}
+
+fn validate_web_page_url(
+    url: &reqwest::Url,
+    allow_local_http_for_tests: bool,
+) -> Result<(), TauriBoundaryError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(sharing_error(
+            "unsafe_url",
+            "Esa dirección web no es válida. Copia la dirección completa e inténtalo de nuevo.",
+        ));
+    }
+
+    if allow_local_http_for_tests && is_test_loopback_http(url) {
+        return Ok(());
+    }
+
+    if url.scheme() != "https" {
+        return Err(sharing_error(
+            "unsafe_url",
+            "Solo se pueden descargar recetas desde direcciones seguras (https://).",
+        ));
+    }
+
+    let Some(host) = url.host_str() else {
+        return Err(sharing_error(
+            "unsafe_url",
+            "Esa dirección web no es válida. Copia la dirección completa e inténtalo de nuevo.",
+        ));
+    };
+
+    if let Some(ip) = parse_host_ip(host) {
+        if is_disallowed_ip(ip) {
+            return Err(sharing_error(
+                "private_url",
+                "Por seguridad no se pueden abrir direcciones privadas o de tu propia red local.",
+            ));
+        }
+        return Ok(());
+    }
+
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+        || normalized == "local"
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+    {
+        return Err(sharing_error(
+            "private_url",
+            "Por seguridad no se pueden abrir direcciones privadas o de tu propia red local.",
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_remote_addr_allowed(
+    remote: Option<SocketAddr>,
+    allow_local_http_for_tests: bool,
+) -> Result<(), TauriBoundaryError> {
+    if allow_local_http_for_tests {
+        return Ok(());
+    }
+    if let Some(addr) = remote {
+        if is_disallowed_ip(addr.ip()) {
+            return Err(sharing_error(
+                "private_url",
+                "Por seguridad no se ha podido abrir esa página porque apunta a una dirección privada o local.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Descarga la página de una receta. La petición sale del propio dispositivo, sin intermediarios.
 pub(crate) async fn download_web_page(url: &str) -> Result<String, TauriBoundaryError> {
-    let response = http_client()?
-        .get(url)
+    download_web_page_with_options(url, false).await
+}
+
+pub(crate) async fn download_web_page_with_options(
+    url: &str,
+    allow_local_http_for_tests: bool,
+) -> Result<String, TauriBoundaryError> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        sharing_error(
+            "invalid_url",
+            "Esa dirección web no es válida. Copia la dirección completa e inténtalo de nuevo.",
+        )
+    })?;
+    validate_web_page_url(&parsed, allow_local_http_for_tests)?;
+
+    let redirect_rejection: Arc<Mutex<Option<TauriBoundaryError>>> = Arc::new(Mutex::new(None));
+    let redirect_slot = Arc::clone(&redirect_rejection);
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > MAX_WEB_REDIRECTS {
+            let err = sharing_error(
+                "too_many_redirects",
+                "Esa página hace demasiadas redirecciones y no se ha podido abrir.",
+            );
+            if let Ok(mut guard) = redirect_slot.lock() {
+                *guard = Some(err.clone());
+            }
+            return attempt.error(err);
+        }
+        if let Err(err) = validate_web_page_url(attempt.url(), allow_local_http_for_tests) {
+            let blocked = match err {
+                TauriBoundaryError::Sharing { code, .. } if code == "private_url" => sharing_error(
+                    "private_url",
+                    "La página intentó redirigir a una dirección privada o local y se ha bloqueado por seguridad.",
+                ),
+                _ => sharing_error(
+                    "unsafe_url",
+                    "La página intentó redirigir a una dirección no segura (sin https://) y se ha bloqueado.",
+                ),
+            };
+            if let Ok(mut guard) = redirect_slot.lock() {
+                *guard = Some(blocked.clone());
+            }
+            return attempt.error(blocked);
+        }
+        attempt.follow()
+    });
+
+    // Sin `cookies` en Cargo.toml y con redirecciones validadas salto a salto.
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+
+    let response = match client
+        .get(parsed)
         .header("user-agent", "Mozilla/5.0 (compatible; CocinameTu)")
         .header("accept", "text/html")
         .send()
         .await
-        .map_err(|_| {
-            sharing_error(
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            if let Ok(mut guard) = redirect_rejection.lock() {
+                if let Some(err) = guard.take() {
+                    return Err(err);
+                }
+            }
+            return Err(sharing_error(
                 "page_unreachable",
                 "No se ha podido abrir esa página. Comprueba la dirección y la conexión a internet.",
-            )
-        })?;
+            ));
+        }
+    };
+
+    check_remote_addr_allowed(response.remote_addr(), allow_local_http_for_tests)?;
+
     if !response.status().is_success() {
         return Err(sharing_error(
             "page_rejected",
             "Esa página no nos deja leer la receta. Puedes hacerle una foto o escribirla.",
         ));
     }
-    let body = read_body_bounded(response, MAX_WEB_PAGE_BYTES).await?;
+
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_WEB_PAGE_BYTES as u64)
+    {
+        return Err(sharing_error(
+            "too_large",
+            "Esa página es demasiado grande para poder leer la receta.",
+        ));
+    }
+
+    let body = read_body_bounded(response, MAX_WEB_PAGE_BYTES)
+        .await
+        .map_err(|err| match err {
+            TauriBoundaryError::Sharing { code, .. } if code == "too_large" => sharing_error(
+                "too_large",
+                "Esa página es demasiado grande para poder leer la receta.",
+            ),
+            other => other,
+        })?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -1148,5 +1370,254 @@ mod tests {
         ] {
             assert_eq!(parse_mailbox_invite(rejected), None, "{rejected}");
         }
+    }
+
+    #[test]
+    fn web_page_url_validation_allows_public_https_and_blocks_unsafe_or_private_targets() {
+        for allowed in [
+            "https://recetas.example.org/lentejas",
+            "https://1.1.1.1/receta",
+            "https://[2606:4700:4700::1111]/receta",
+        ] {
+            let parsed = reqwest::Url::parse(allowed).expect("valid url");
+            assert!(
+                validate_web_page_url(&parsed, false).is_ok(),
+                "should allow {allowed}"
+            );
+        }
+
+        for rejected in [
+            "http://recetas.example.org/lentejas",
+            "http://127.0.0.1:8080/lentejas",
+            "ftp://recetas.example.org/lentejas",
+            "https://user:pass@recetas.example.org/lentejas",
+            "https://localhost/lentejas",
+            "https://sub.localhost./lentejas",
+            "https://127.0.0.1/lentejas",
+            "https://127.10.0.1/lentejas",
+            "https://10.0.0.1/lentejas",
+            "https://172.16.0.1/lentejas",
+            "https://192.168.1.10/lentejas",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0.0.0.0/lentejas",
+            "https://100.64.0.1/lentejas",
+            "https://[::1]/lentejas",
+            "https://[::]/lentejas",
+            "https://[fe80::1]/lentejas",
+            "https://[fc00::1]/lentejas",
+            "https://[fd12:3456:789a::1]/lentejas",
+            "https://[::ffff:127.0.0.1]/lentejas",
+            "https://[::ffff:10.0.0.1]/lentejas",
+            "https://[::ffff:169.254.169.254]/lentejas",
+            "https://2130706433/lentejas",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ] {
+            let parsed = reqwest::Url::parse(rejected).expect("parseable url");
+            assert!(
+                validate_web_page_url(&parsed, false).is_err(),
+                "should reject {rejected}"
+            );
+        }
+
+        // En producción también se rechaza si la IP conectada tras resolver DNS es privada o loopback.
+        let loopback_addr: SocketAddr = "127.0.0.1:443".parse().expect("socket addr");
+        let private_addr: SocketAddr = "10.0.0.1:443".parse().expect("socket addr");
+        let metadata_addr: SocketAddr = "169.254.169.254:443".parse().expect("socket addr");
+        let public_addr: SocketAddr = "93.184.216.34:443".parse().expect("socket addr");
+        assert!(check_remote_addr_allowed(Some(loopback_addr), false).is_err());
+        assert!(check_remote_addr_allowed(Some(private_addr), false).is_err());
+        assert!(check_remote_addr_allowed(Some(metadata_addr), false).is_err());
+        assert!(check_remote_addr_allowed(Some(public_addr), false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn web_page_download_imports_recipe_and_blocks_unsafe_redirects_and_oversized_bodies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::extract::Path as AxumPath;
+        use axum::http::header::LOCATION;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use axum::Router;
+
+        let recipe_html = r#"<!doctype html><html><head><script type="application/ld+json">{
+            "@context": "https://schema.org",
+            "@type": "Recipe",
+            "name": "Garbanzos con espinacas",
+            "recipeYield": "4",
+            "prepTime": "PT15M",
+            "cookTime": "PT25M",
+            "recipeIngredient": ["400 g de garbanzos cocidos", "200 g de espinacas frescas"],
+            "recipeInstructions": ["Sofreír las espinacas y mezclar con los garbanzos 10 minutos."]
+        }</script></head><body></body></html>"#;
+
+        let prod_hits = Arc::new(AtomicUsize::new(0));
+        let prod_hits_handler = Arc::clone(&prod_hits);
+        let recipe_html_ok = recipe_html.to_string();
+        let recipe_html_hop = recipe_html.to_string();
+
+        let app = Router::new()
+            .route(
+                "/recipe",
+                get(move || {
+                    prod_hits_handler.fetch_add(1, Ordering::SeqCst);
+                    let body = recipe_html_ok.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            )
+            .route(
+                "/hop-ok/{n}",
+                get(|AxumPath(n): AxumPath<usize>| async move {
+                    let next = if n <= 1 {
+                        "/recipe".to_string()
+                    } else {
+                        format!("/hop-ok/{}", n - 1)
+                    };
+                    (StatusCode::FOUND, [(LOCATION, next)], "").into_response()
+                }),
+            )
+            .route(
+                "/redir-http",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "http://recetas.example.org/lentejas")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/redir-loopback-https",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "https://127.0.0.1/secreto")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/redir-private",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "https://10.0.0.1/interno")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/redir-metadata",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(LOCATION, "https://169.254.169.254/latest/meta-data")],
+                        "",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/too-big",
+                get(|| async {
+                    let big = "a".repeat(MAX_WEB_PAGE_BYTES + 1024);
+                    (StatusCode::OK, big)
+                }),
+            )
+            .route(
+                "/ok-direct",
+                get(move || {
+                    let body = recipe_html_hop.clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+
+        // 1. URL válida en el servidor de pruebas devuelve la receta importada.
+        let downloaded = download_web_page_with_options(&format!("http://{addr}/recipe"), true)
+            .await
+            .expect("download valid recipe page");
+        let card = state.import_from_html(&downloaded).expect("import html");
+        assert_eq!(card.doc.title, "Garbanzos con espinacas");
+
+        // Hasta 5 redirecciones válidas se siguen sin problema; 6 redirecciones se rechazan.
+        let via_redirects =
+            download_web_page_with_options(&format!("http://{addr}/hop-ok/5"), true)
+                .await
+                .expect("5 hops allowed");
+        assert!(via_redirects.contains("Garbanzos con espinacas"));
+        let too_many_hops =
+            download_web_page_with_options(&format!("http://{addr}/hop-ok/6"), true)
+                .await
+                .expect_err("6 hops must fail");
+        assert!(matches!(
+            too_many_hops,
+            TauriBoundaryError::Sharing { ref code, ref message }
+                if code == "too_many_redirects" && !message.is_empty()
+        ));
+
+        // 2. En modo producción (allow_local_http_for_tests = false), http:// se rechaza sin contactar.
+        let hits_before_prod = prod_hits.load(Ordering::SeqCst);
+        let prod_http_err = download_web_page(&format!("http://{addr}/recipe"))
+            .await
+            .expect_err("http:// rejected in production");
+        assert_eq!(prod_hits.load(Ordering::SeqCst), hits_before_prod);
+        assert!(matches!(
+            prod_http_err,
+            TauriBoundaryError::Sharing { ref code, ref message }
+                if code == "unsafe_url" && message.contains("https://")
+        ));
+
+        // Redirecciones a http:// externo, 127.0.0.1 (https), 10.0.0.1 y 169.254.169.254 se rechazan.
+        for (path, expected_code) in [
+            ("/redir-http", "unsafe_url"),
+            ("/redir-loopback-https", "private_url"),
+            ("/redir-private", "private_url"),
+            ("/redir-metadata", "private_url"),
+        ] {
+            let err = download_web_page_with_options(&format!("http://{addr}{path}"), true)
+                .await
+                .expect_err(&format!("{path} must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    TauriBoundaryError::Sharing { ref code, ref message }
+                        if code == expected_code && !message.is_empty()
+                ),
+                "unexpected error for {path}: {err:?}"
+            );
+        }
+
+        // 3. Cuerpo mayor que MAX_WEB_PAGE_BYTES se rechaza con error claro para el usuario.
+        let too_big_err = download_web_page_with_options(&format!("http://{addr}/too-big"), true)
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(matches!(
+            too_big_err,
+            TauriBoundaryError::Sharing { ref code, ref message }
+                if code == "too_large" && !message.is_empty()
+        ));
+
+        // 4. Pegar HTML directo sigue funcionando sin red.
+        assert_eq!(web_page_url(recipe_html), None);
+        let pasted = state
+            .import_from_html(recipe_html)
+            .expect("pasted raw HTML still imports");
+        assert_eq!(pasted.doc.title, "Garbanzos con espinacas");
+
+        server.abort();
     }
 }
