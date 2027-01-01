@@ -1,5 +1,6 @@
 use crate::native_bridge::{
     map_mobile_error_string, map_native_capability, NativeCapabilityResponse,
+    NativeStructuredRecipe,
 };
 use recetario_domain::{
     BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant, RecipeDocV1,
@@ -69,9 +70,11 @@ impl<R: Runtime> OnDeviceAssistant for MobileNativeAssistant<R> {
         if clean_ocr_text.chars().count() > MAX_LOCAL_AI_OCR_CHARS {
             return Err(LocalAiError::ContextWindowExceeded);
         }
-        self.0
+        let native: NativeStructuredRecipe = self
+            .0
             .run_mobile_plugin("structureOcrRecipe", StructureOcrArgs { clean_ocr_text })
-            .map_err(|e| map_mobile_error_string(&e.to_string()))
+            .map_err(|e| map_mobile_error_string(&e.to_string()))?;
+        native.into_recipe_doc()
     }
 
     fn polish_improvement_tips(
