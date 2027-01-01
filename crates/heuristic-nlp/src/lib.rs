@@ -280,7 +280,7 @@ pub fn parse_ocr_recipe(
                         raw_ingredient_lines.extend(split_inline_ingredients(&trailing));
                     }
                     ParseSection::Steps => {
-                        raw_step_lines.extend(split_step_chunks(&trailing, pat));
+                        raw_step_lines.push(trailing);
                     }
                     ParseSection::Header => {}
                 }
@@ -314,22 +314,22 @@ pub fn parse_ocr_recipe(
                     || (starts_with_cooking_verb(line) && line.split_whitespace().count() >= 6)
                 {
                     section = ParseSection::Steps;
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
                 } else {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 }
             }
             ParseSection::Steps => {
-                raw_step_lines.extend(split_step_chunks(line, pat));
+                raw_step_lines.push(line.to_string());
             }
             ParseSection::Header => {
                 if looks_like_numbered_step(line, pat) || starts_with_cooking_verb(line) {
                     section = ParseSection::Steps;
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
                 } else if looks_like_clear_ingredient(line, catalog, pat) {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 } else if line.split_whitespace().count() >= 7 {
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
                 } else {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 }
@@ -350,7 +350,8 @@ pub fn parse_ocr_recipe(
         ingredients = rescue_ingredients_from_prose(&cleaned_text, catalog);
     }
 
-    let steps = build_steps(&raw_step_lines, pat);
+    let merged_step_lines = merge_step_continuation_lines(&raw_step_lines, pat);
+    let steps = build_steps(&merged_step_lines, pat);
 
     if ingredients.is_empty() && steps.is_empty() {
         return Err(HeuristicNlpError::UnparseableRecipe);
@@ -1192,6 +1193,60 @@ fn strip_leading_preposition(s: &str) -> String {
         }
     }
     current.to_string()
+}
+
+/// Une líneas de continuación de un mismo paso partido por saltos de línea OCR/PDF y divide pasos en línea.
+fn merge_step_continuation_lines(raw_lines: &[String], pat: &CompiledPatterns) -> Vec<String> {
+    if raw_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let has_numbered = raw_lines
+        .iter()
+        .any(|line| looks_like_numbered_step(strip_leading_bullet(line), pat));
+
+    let mut merged: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for raw in raw_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if has_numbered {
+            let stripped = strip_leading_bullet(trimmed);
+            if looks_like_numbered_step(stripped, pat) || merged.is_empty() {
+                merged.push(trimmed.to_string());
+            } else if let Some(prev) = merged.last_mut() {
+                prev.push(' ');
+                prev.push_str(trimmed);
+            }
+        } else {
+            let should_join = merged.last().is_some_and(|prev| {
+                let prev_trimmed = prev.trim_end();
+                let ends_sentence = prev_trimmed
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | ':'));
+                let has_bullet = strip_leading_bullet(trimmed).len() < trimmed.len();
+                let starts_lower = trimmed.chars().next().is_some_and(char::is_lowercase);
+                !ends_sentence && !has_bullet && starts_lower
+            });
+            if should_join {
+                if let Some(prev) = merged.last_mut() {
+                    prev.push(' ');
+                    prev.push_str(trimmed);
+                }
+            } else {
+                merged.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(merged.len());
+    for line in &merged {
+        out.extend(split_step_chunks(line, pat));
+    }
+    out
 }
 
 /// Divide líneas de preparación que puedan contener pasos numerados en línea ("1. Pelar... 2. Hornear...").

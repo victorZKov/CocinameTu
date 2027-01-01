@@ -863,3 +863,48 @@ fn short_titles_with_servings_in_spanish_recipes_suite() {
         assert!(doc.validate().is_ok());
     }
 }
+
+#[test]
+fn wrapped_numbered_steps_are_joined() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Tortilla de patatas\nIngredientes:\n- 600 g de patatas\n- 5 huevos\n- 1 cebolla\nPreparación:\n1. Pelar las patatas y cortarlas en\nrodajas finas. Freír en abundante\naceite durante 20 minutos.\n2. Batir los huevos y mezclar con\nlas patatas escurridas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 2);
+    assert_eq!(
+        doc.steps[0].instruction,
+        "Pelar las patatas y cortarlas en rodajas finas. Freír en abundante aceite durante 20 minutos."
+    );
+    assert_eq!(doc.steps[0].timer_seconds, Some(1200));
+    assert_eq!(
+        doc.steps[1].instruction,
+        "Batir los huevos y mezclar con las patatas escurridas."
+    );
+}
+
+#[test]
+fn unnumbered_steps_one_per_line_are_not_merged() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Sopa rápida\nIngredientes:\n- 1 l de caldo\n- 2 huevos\nPreparación:\nPoner el caldo a hervir durante 10 minutos.\nBatir los huevos en un cuenco.\nVerter los huevos al caldo y remover 2 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 3);
+    assert_eq!(doc.steps[0].timer_seconds, Some(600));
+    assert_eq!(doc.steps[2].timer_seconds, Some(120));
+
+    let wrapped = parse_ocr_recipe(
+        "Sopa envuelta\nIngredientes:\n- 1 l de caldo\n- 2 huevos\nPreparación:\nPoner el caldo a hervir en una\ncazuela durante 10 minutos.\nBatir los huevos en un cuenco.",
+        &catalog,
+    )
+    .expect("receta envuelta");
+    assert_eq!(wrapped.steps.len(), 2);
+    assert_eq!(
+        wrapped.steps[0].instruction,
+        "Poner el caldo a hervir en una cazuela durante 10 minutos."
+    );
+    assert_eq!(wrapped.steps[0].timer_seconds, Some(600));
+}
