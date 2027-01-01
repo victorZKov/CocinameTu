@@ -1,17 +1,180 @@
-use recetario_crypto::decode_base64url;
-use recetario_relay_server::{
-    build_relay_router, CreateQrSessionRequest, ListSyncDeltasResponse, QrPairedNotification,
-    RelayAppState,
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use recetario_crypto::{decode_base64url, SharedRecipeBundle, SyncDeltaPayloadV1};
+use recetario_db::ImportConflict;
+use recetario_domain::{
+    new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
+    StepItem,
 };
-use recetario_tauri_app_lib::TauriCoreState;
+use recetario_relay_server::{
+    build_relay_router, CreateQrSessionRequest, ListSyncDeltasResponse, PostSyncDeltaResponse,
+    QrPairedNotification, RelayAppState,
+};
+use recetario_tauri_app_lib::{
+    ImportChoiceDto, ImportDecisionDto, LinkedBrowserDto, TauriBoundaryError, TauriCoreState,
+    MAX_SYNC_PULL_BYTES,
+};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
 use wasm_web::{
     begin_qr_web_session_core, complete_qr_web_session_core, destroy_web_session_core,
-    open_active_sync_delta_core, WasmQrSessionStarted,
+    open_active_sync_delta_core, seal_active_sync_delta_core, WasmQrSessionStarted,
 };
+
+static WASM_SESSION_GUARD: AsyncMutex<()> = AsyncMutex::const_new(());
+
+fn sample_web_recipe(id: String, title: &str, extra_ingredient: &str) -> RecipeDocV1 {
+    RecipeDocV1 {
+        schema_version: 1,
+        id,
+        title: title.to_string(),
+        author_note: Some("Creada desde el navegador vinculado".to_string()),
+        servings_base: 4,
+        prep_minutes: 10,
+        cook_minutes: 20,
+        difficulty: Difficulty::Easy,
+        category: DishCategory::Main,
+        flavors: FlavorProfile {
+            sweet: 1,
+            salty: 3,
+            sour: 1,
+            bitter: 0,
+            umami: 3,
+            spicy: 0,
+        },
+        ingredients: vec![
+            IngredientItem {
+                id: new_uuid_v7(),
+                display_text: "400 g de tomate maduro".to_string(),
+                canonical_food_id: Some("tomate".to_string()),
+                quantity_value: Some(400.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: Some(400.0),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            },
+            IngredientItem {
+                id: new_uuid_v7(),
+                display_text: extra_ingredient.to_string(),
+                canonical_food_id: None,
+                quantity_value: None,
+                quantity_unit: None,
+                normalized_grams: None,
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            },
+        ],
+        steps: vec![StepItem {
+            step_number: 1,
+            instruction: "Cocinar a fuego medio durante 20 minutos.".to_string(),
+            timer_seconds: Some(1200),
+            temperature_celsius: None,
+        }],
+    }
+}
+
+async fn pair_mobile_and_web_live(
+    mobile: &TauriCoreState,
+    base_url: &str,
+    session_id: &str,
+) -> LinkedBrowserDto {
+    destroy_web_session_core();
+    let http = reqwest::Client::new();
+    let started: WasmQrSessionStarted =
+        serde_json::from_str(&begin_qr_web_session_core(session_id).expect("sesión QR Wasm"))
+            .expect("parsear WasmQrSessionStarted");
+
+    let reg_resp = http
+        .post(format!("{base_url}/v1/qr/session"))
+        .json(&CreateQrSessionRequest {
+            session_id: Some(started.session_id.clone()),
+            xwing_pubkey_b64: started.xwing_pubkey_b64.clone(),
+        })
+        .send()
+        .await
+        .expect("POST /v1/qr/session");
+    assert!(reg_resp.status().is_success());
+
+    let sse_url = format!("{base_url}/v1/qr/session/{}/stream", started.session_id);
+    let sse_client = http.clone();
+    let sse_task = tokio::spawn(async move {
+        sse_client
+            .get(sse_url)
+            .send()
+            .await
+            .expect("abrir SSE")
+            .text()
+            .await
+            .expect("leer cuerpo SSE")
+    });
+    tokio::task::yield_now().await;
+
+    mobile
+        .set_biometric_approval(true)
+        .expect("aprobar biometría");
+    let linked = mobile
+        .pair_web_qr_via_relay(base_url, &started.qr_uri, "Firefox Sobremesa")
+        .await
+        .expect("emparejar navegador QR vía relay");
+
+    let sse_text = sse_task.await.expect("SSE recibido");
+    let data_line = sse_text
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("data SSE");
+    let notif: QrPairedNotification = serde_json::from_str(data_line).expect("JSON SSE");
+    let handshake = decode_base64url(&notif.sealed_handshake_b64).expect("handshake b64");
+    complete_qr_web_session_core(&handshake).expect("handshake Wasm completado");
+
+    linked
+}
+
+async fn push_web_delta(
+    base_url: &str,
+    channel_id: &str,
+    seq: u64,
+    recipes: Vec<RecipeDocV1>,
+) -> PostSyncDeltaResponse {
+    let payload = SyncDeltaPayloadV1 {
+        sequence: seq,
+        exported_at_unix: 1_735_700_000 + i64::try_from(seq).unwrap_or(0),
+        upserted_recipes: recipes
+            .into_iter()
+            .map(|recipe| SharedRecipeBundle {
+                recipe,
+                cover_webp: None,
+            })
+            .collect(),
+        deleted_recipe_ids: Vec::new(),
+    };
+    let json = serde_json::to_string(&payload).expect("serializar delta");
+    let opaque = seal_active_sync_delta_core(&json).expect("sellar delta en wasm");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base_url}/v1/sync/{channel_id}"))
+        .header("content-type", "application/octet-stream")
+        .body(opaque)
+        .send()
+        .await
+        .expect("POST /v1/sync");
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    resp.json::<PostSyncDeltaResponse>()
+        .await
+        .expect("parsear PostSyncDeltaResponse")
+}
 
 #[tokio::test]
 async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
     destroy_web_session_core();
 
     // Levantar relay ciego en puerto efímero real
@@ -131,4 +294,361 @@ async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
 
     destroy_web_session_core();
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn web_created_recipe_reaches_mobile_database() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("cry22-web-to-mobile-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let mobile = TauriCoreState::open_at_path(db_path.clone(), None).expect("open mobile db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry22-new-01").await;
+
+    let web_recipe = sample_web_recipe(
+        new_uuid_v7(),
+        "Salmorejo cordobés desde la web",
+        "100 g de pan de telera",
+    );
+    push_web_delta(&base_url, &linked.channel_id, 2, vec![web_recipe.clone()]).await;
+
+    // Simular reinicio del móvil para verificar que las claves del canal sobreviven en SQLite.
+    drop(mobile);
+    let reopened = TauriCoreState::open_at_path(db_path.clone(), None).expect("reopen mobile db");
+    let pull = reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("pull deltas");
+    assert_eq!(pull.saved_new, 1);
+    assert_eq!(pull.conflicts_count, 0);
+
+    let db = recetario_db::Database::open(&db_path).expect("open raw sqlite");
+    let active = db.list_active_recipes().expect("list_active_recipes");
+    assert!(
+        active
+            .iter()
+            .any(|r| r.doc.id == web_recipe.id && r.doc.title == web_recipe.title),
+        "la receta creada en la web debe aparecer en list_active_recipes() del móvil"
+    );
+
+    destroy_web_session_core();
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn identical_recipe_from_web_is_not_duplicated() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile seeded");
+    let existing = mobile.list_recipes().expect("list").remove(0).doc;
+    let count_before = mobile.list_recipes().expect("count").len();
+
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry22-ident-01").await;
+    push_web_delta(&base_url, &linked.channel_id, 2, vec![existing]).await;
+
+    let pull = mobile
+        .pull_linked_browsers_sync()
+        .await
+        .expect("pull identical delta");
+    assert_eq!(pull.saved_new, 0);
+    assert_eq!(pull.already_present, 1);
+    assert_eq!(pull.conflicts_count, 0);
+    assert_eq!(
+        mobile.list_recipes().expect("count after").len(),
+        count_before
+    );
+
+    destroy_web_session_core();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn conflicting_web_edit_requires_resolution() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile seeded");
+    let local_card = mobile.list_recipes().expect("list").remove(0);
+    let original_ingredients_len = local_card.doc.ingredients.len();
+    let count_before = mobile.list_recipes().expect("count").len();
+
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry22-conflict-01").await;
+
+    let mut web_edited = local_card.doc.clone();
+    web_edited.author_note = Some("Versión editada en el ordenador".to_string());
+    web_edited.ingredients.push(IngredientItem {
+        id: new_uuid_v7(),
+        display_text: "1 hoja de laurel añadida en la web".to_string(),
+        canonical_food_id: None,
+        quantity_value: None,
+        quantity_unit: None,
+        normalized_grams: None,
+        scaling_mode: ScalingMode::Linear,
+        optional: false,
+    });
+    push_web_delta(&base_url, &linked.channel_id, 2, vec![web_edited]).await;
+
+    let pull = mobile
+        .pull_linked_browsers_sync()
+        .await
+        .expect("pull conflicting delta");
+    assert_eq!(pull.saved_new, 0);
+    assert_eq!(pull.conflicts_count, 1);
+    assert_eq!(pull.import_previews.len(), 1);
+    let preview = &pull.import_previews[0];
+    assert_eq!(preview.recipes.len(), 1);
+    assert!(matches!(
+        preview.recipes[0].conflict,
+        ImportConflict::Changed { .. }
+    ));
+
+    // Sin decisión del usuario, la receta local sigue intacta y no se ha añadido ninguna.
+    let current = mobile
+        .list_recipes()
+        .expect("list after pull")
+        .into_iter()
+        .find(|r| r.doc.id == local_card.doc.id)
+        .expect("local recipe preserved");
+    assert_eq!(current.doc.ingredients.len(), original_ingredients_len);
+    assert_eq!(current.doc.author_note, local_card.doc.author_note);
+    assert_eq!(mobile.list_recipes().expect("count").len(), count_before);
+
+    // Con decisión explícita del usuario sí se aplica (p. ej. guardar como variante familiar).
+    let applied = mobile
+        .apply_import(
+            &preview.import_token,
+            &[ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::SaveAsFamilyVariant,
+            }],
+        )
+        .expect("resolve conflict");
+    assert_eq!(applied.saved_as_variant, 1);
+    assert_eq!(
+        mobile.list_recipes().expect("count after resolve").len(),
+        count_before + 1
+    );
+
+    destroy_web_session_core();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn already_processed_deltas_are_not_requested_again() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let captured_sync_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_sync_queries);
+
+    let spy_app = build_relay_router(RelayAppState::new_in_memory()).layer(middleware::from_fn(
+        move |req: Request, next: Next| {
+            let captured = Arc::clone(&captured_clone);
+            async move {
+                if req.method() == reqwest::Method::GET && req.uri().path().starts_with("/v1/sync/")
+                {
+                    if let Ok(mut guard) = captured.lock() {
+                        guard.push(req.uri().to_string());
+                    }
+                }
+                next.run(req).await
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, spy_app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("cry22-after-seq-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let mobile = TauriCoreState::open_at_path(db_path.clone(), None).expect("open db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry22-seq-01").await;
+
+    let r2 = sample_web_recipe(new_uuid_v7(), "Caldo gallego web", "200 g de grelos");
+    push_web_delta(&base_url, &linked.channel_id, 2, vec![r2.clone()]).await;
+
+    // Primera ejecución: pide after_seq=1 (el snapshot inicial fue seq=1) y procesa seq=2.
+    let first_pull = mobile
+        .pull_linked_browsers_sync()
+        .await
+        .expect("first pull");
+    assert_eq!(first_pull.saved_new, 1);
+
+    // Reiniciar estado sobre la misma base SQLite para verificar que last_pulled_seq=2 persiste.
+    drop(mobile);
+    let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen db");
+
+    // Segunda ejecución: debe pedir after_seq=2 y no repetir seq=2.
+    let second_pull = reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("second pull");
+    assert_eq!(second_pull.saved_new, 0);
+    assert_eq!(second_pull.already_present, 0);
+
+    // Tercera ejecución tras otro envío web: pide after_seq=2, aplica seq=3 y avanza a 3.
+    let r3 = sample_web_recipe(new_uuid_v7(), "Marmitako web", "300 g de bonito");
+    push_web_delta(&base_url, &linked.channel_id, 3, vec![r3]).await;
+    let third_pull = reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("third pull");
+    assert_eq!(third_pull.saved_new, 1);
+
+    let fourth_pull = reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("fourth pull");
+    assert_eq!(fourth_pull.saved_new, 0);
+
+    let queries = captured_sync_queries.lock().expect("lock").clone();
+    assert_eq!(
+        queries,
+        vec![
+            format!("/v1/sync/{}?after_seq=1", linked.channel_id),
+            format!("/v1/sync/{}?after_seq=2", linked.channel_id),
+            format!("/v1/sync/{}?after_seq=2", linked.channel_id),
+            format!("/v1/sync/{}?after_seq=3", linked.channel_id),
+        ]
+    );
+
+    destroy_web_session_core();
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn sync_pull_respects_timeout_and_size_limit() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay_state = RelayAppState::new_in_memory();
+
+    // 1. Relay que no responde a tiempo en GET /v1/sync/{channel_id}
+    let slow_sync_router = Router::new().route(
+        "/v1/sync/{channel_id}",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            (StatusCode::OK, "{}")
+        }),
+    );
+    let pairing_router = build_relay_router(relay_state.clone())
+        .route("/slow/{channel_id}", get(|| async { StatusCode::OK }));
+    let _ = pairing_router;
+
+    // Montar servidor de emparejamiento real primero para obtener un canal válido en el móvil.
+    let listener_pair = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let pair_url = format!("http://{}", listener_pair.local_addr().expect("addr"));
+    let pair_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener_pair, build_relay_router(relay_state)).await;
+    });
+
+    // Servidor lento en otro puerto, usando `prepare_web_qr_approval` sobre ese base_url.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+    let slow_url = format!("http://{}", slow_listener.local_addr().expect("slow addr"));
+    let slow_handle = tokio::spawn(async move {
+        let _ = axum::serve(slow_listener, slow_sync_router).await;
+    });
+
+    // Servidor con cuerpo mayor que MAX_SYNC_PULL_BYTES.
+    let oversized_router = Router::new().route(
+        "/v1/sync/{channel_id}",
+        get(|| async {
+            let big = vec![b'a'; MAX_SYNC_PULL_BYTES + 4096];
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::from(big))
+                .expect("build oversized response")
+        }),
+    );
+    let big_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind big");
+    let big_url = format!("http://{}", big_listener.local_addr().expect("big addr"));
+    let big_handle = tokio::spawn(async move {
+        let _ = axum::serve(big_listener, oversized_router).await;
+    });
+
+    // Caso A: Timeout legible
+    {
+        destroy_web_session_core();
+        let started: WasmQrSessionStarted = serde_json::from_str(
+            &begin_qr_web_session_core("qrs-cry22-timeout-01").expect("session"),
+        )
+        .expect("parse");
+        let pk = decode_base64url(&started.xwing_pubkey_b64).expect("pk");
+
+        let mobile_slow = TauriCoreState::new_in_memory_seeded().expect("mobile");
+        mobile_slow
+            .prepare_web_qr_approval(&started.qr_uri, &pk, &slow_url, "Navegador lento")
+            .expect("prepare");
+
+        let err = mobile_slow
+            .pull_linked_browsers_sync_with_limits(Duration::from_millis(120), MAX_SYNC_PULL_BYTES)
+            .await
+            .expect_err("slow relay must fail with timeout");
+        match err {
+            TauriBoundaryError::Sharing { code, message } => {
+                assert_eq!(code, "sync_timeout");
+                assert!(!message.trim().is_empty());
+            }
+            other => panic!("se esperaba Sharing(sync_timeout), recibido: {other:?}"),
+        }
+    }
+
+    // Caso B: Respuesta mayor que el tope de tamaño MAX_SYNC_PULL_BYTES
+    {
+        destroy_web_session_core();
+        let started: WasmQrSessionStarted = serde_json::from_str(
+            &begin_qr_web_session_core("qrs-cry22-oversize-01").expect("session"),
+        )
+        .expect("parse");
+        let pk = decode_base64url(&started.xwing_pubkey_b64).expect("pk");
+
+        let mobile_big = TauriCoreState::new_in_memory_seeded().expect("mobile");
+        mobile_big
+            .prepare_web_qr_approval(&started.qr_uri, &pk, &big_url, "Navegador gigante")
+            .expect("prepare");
+
+        let err = mobile_big
+            .pull_linked_browsers_sync()
+            .await
+            .expect_err("oversized body must be rejected");
+        match err {
+            TauriBoundaryError::Sharing { code, message } => {
+                assert_eq!(code, "too_large");
+                assert!(!message.trim().is_empty());
+            }
+            other => panic!("se esperaba Sharing(too_large), recibido: {other:?}"),
+        }
+    }
+
+    let _ = pair_url;
+    destroy_web_session_core();
+    pair_handle.abort();
+    slow_handle.abort();
+    big_handle.abort();
 }

@@ -61,6 +61,20 @@ pub struct ShareLinkRecord {
     pub expires_at: i64,
 }
 
+/// Navegador web vinculado por QR (`SPEC.md` §10) persistido en SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedBrowserRow {
+    pub channel_id: String,
+    pub device_label: String,
+    pub relay_base_url: String,
+    pub sync_key_b64: String,
+    pub revoke_secret_b64: String,
+    pub paired_at_unix: i64,
+    pub last_synced_seq: u64,
+    pub last_pulled_seq: u64,
+    pub revoked: bool,
+}
+
 impl Database {
     /// Compara una receta entrante con el recetario local (`SHARING_SPEC.md` §5.3).
     ///
@@ -490,6 +504,152 @@ impl Database {
             "DELETE FROM share_links WHERE expires_at <= ?1",
             params![now_unix],
         )?)
+    }
+
+    /// Guarda o actualiza un navegador web vinculado en SQLite.
+    pub fn upsert_linked_browser(&mut self, row: &LinkedBrowserRow) -> Result<(), DbError> {
+        let last_synced_seq =
+            i64::try_from(row.last_synced_seq).map_err(|e| DbError::NumericConversion {
+                column: "last_synced_seq".to_string(),
+                detail: e.to_string(),
+            })?;
+        let last_pulled_seq =
+            i64::try_from(row.last_pulled_seq).map_err(|e| DbError::NumericConversion {
+                column: "last_pulled_seq".to_string(),
+                detail: e.to_string(),
+            })?;
+        self.conn.execute(
+            "INSERT INTO linked_browsers (
+                channel_id, device_label, relay_base_url, sync_key_b64, revoke_secret_b64,
+                paired_at_unix, last_synced_seq, last_pulled_seq, revoked
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                device_label = excluded.device_label,
+                relay_base_url = excluded.relay_base_url,
+                sync_key_b64 = excluded.sync_key_b64,
+                revoke_secret_b64 = excluded.revoke_secret_b64,
+                paired_at_unix = excluded.paired_at_unix,
+                last_synced_seq = excluded.last_synced_seq,
+                last_pulled_seq = excluded.last_pulled_seq,
+                revoked = excluded.revoked",
+            params![
+                row.channel_id,
+                row.device_label,
+                row.relay_base_url,
+                row.sync_key_b64,
+                row.revoke_secret_b64,
+                row.paired_at_unix,
+                last_synced_seq,
+                last_pulled_seq,
+                i64::from(u8::from(row.revoked)),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lista todos los navegadores vinculados ordenados por fecha de emparejamiento.
+    pub fn list_linked_browsers(&self) -> Result<Vec<LinkedBrowserRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT channel_id, device_label, relay_base_url, sync_key_b64, revoke_secret_b64,
+                    paired_at_unix, last_synced_seq, last_pulled_seq, revoked
+             FROM linked_browsers
+             ORDER BY paired_at_unix ASC, channel_id ASC",
+        )?;
+        let raw_rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (
+            channel_id,
+            device_label,
+            relay_base_url,
+            sync_key_b64,
+            revoke_secret_b64,
+            paired_at_unix,
+            last_synced_i64,
+            last_pulled_i64,
+            revoked_i64,
+        ) in raw_rows
+        {
+            out.push(LinkedBrowserRow {
+                channel_id,
+                device_label,
+                relay_base_url,
+                sync_key_b64,
+                revoke_secret_b64,
+                paired_at_unix,
+                last_synced_seq: u64::try_from(last_synced_i64).map_err(|e| {
+                    DbError::NumericConversion {
+                        column: "last_synced_seq".to_string(),
+                        detail: e.to_string(),
+                    }
+                })?,
+                last_pulled_seq: u64::try_from(last_pulled_i64).map_err(|e| {
+                    DbError::NumericConversion {
+                        column: "last_pulled_seq".to_string(),
+                        detail: e.to_string(),
+                    }
+                })?,
+                revoked: revoked_i64 != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Actualiza el último `seq` descargado desde un navegador vinculado.
+    pub fn update_linked_browser_pulled_seq(
+        &mut self,
+        channel_id: &str,
+        last_pulled_seq: u64,
+    ) -> Result<(), DbError> {
+        let seq_i64 = i64::try_from(last_pulled_seq).map_err(|e| DbError::NumericConversion {
+            column: "last_pulled_seq".to_string(),
+            detail: e.to_string(),
+        })?;
+        self.conn.execute(
+            "UPDATE linked_browsers SET last_pulled_seq = ?2 WHERE channel_id = ?1",
+            params![channel_id, seq_i64],
+        )?;
+        Ok(())
+    }
+
+    /// Actualiza el último `seq` publicado hacia un navegador vinculado.
+    pub fn update_linked_browser_synced_seq(
+        &mut self,
+        channel_id: &str,
+        last_synced_seq: u64,
+    ) -> Result<(), DbError> {
+        let seq_i64 = i64::try_from(last_synced_seq).map_err(|e| DbError::NumericConversion {
+            column: "last_synced_seq".to_string(),
+            detail: e.to_string(),
+        })?;
+        self.conn.execute(
+            "UPDATE linked_browsers SET last_synced_seq = ?2 WHERE channel_id = ?1",
+            params![channel_id, seq_i64],
+        )?;
+        Ok(())
+    }
+
+    /// Marca como revocado un navegador vinculado en SQLite.
+    pub fn mark_linked_browser_revoked(&mut self, channel_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE linked_browsers SET revoked = 1 WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
+        Ok(())
     }
 
     /// Recetas activas que pueden ser la misma que `incoming`: mismo `id`, mismo `slug`, o variante
@@ -1182,5 +1342,50 @@ mod tests {
             .expect("retry succeeds atomically");
         assert_eq!(outcomes.len(), 3);
         assert_eq!(db.list_active_recipes().expect("list").len(), 4);
+    }
+
+    #[test]
+    fn linked_browsers_survive_reopen_and_track_pulled_seq() {
+        let dir = std::env::temp_dir().join(format!("linked-browsers-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+
+        {
+            let mut db = Database::open(&path).expect("open db");
+            let row = LinkedBrowserRow {
+                channel_id: "ch-test-01".to_string(),
+                device_label: "Firefox Casa".to_string(),
+                relay_base_url: "https://cocinametu.es".to_string(),
+                sync_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                revoke_secret_b64: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+                paired_at_unix: 1_735_640_000,
+                last_synced_seq: 1,
+                last_pulled_seq: 1,
+                revoked: false,
+            };
+            db.upsert_linked_browser(&row).expect("upsert");
+            db.update_linked_browser_pulled_seq("ch-test-01", 7)
+                .expect("update pulled seq");
+        }
+
+        {
+            let mut reopened = Database::open(&path).expect("reopen");
+            let list = reopened.list_linked_browsers().expect("list");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].channel_id, "ch-test-01");
+            assert_eq!(list[0].device_label, "Firefox Casa");
+            assert_eq!(list[0].last_pulled_seq, 7);
+            assert!(!list[0].revoked);
+
+            reopened
+                .mark_linked_browser_revoked("ch-test-01")
+                .expect("revoke");
+        }
+
+        let reopened2 = Database::open(&path).expect("reopen 2");
+        let list2 = reopened2.list_linked_browsers().expect("list 2");
+        assert!(list2[0].revoked);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

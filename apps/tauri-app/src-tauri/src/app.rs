@@ -407,6 +407,7 @@ pub fn try_run() -> tauri::Result<()> {
             cmd_pair_web_qr,
             commands::cmd_list_linked_browsers,
             commands::cmd_revoke_linked_browser,
+            commands::cmd_pull_linked_browsers_sync,
         ])
         .run(tauri::generate_context!())
 }

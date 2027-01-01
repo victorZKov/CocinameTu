@@ -5,6 +5,7 @@
 //! bloqueado, soltar el bloqueo, hacer la petición HTTP y volver a bloquear para guardar el resultado.
 
 use std::collections::HashMap;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,10 +13,11 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use recetario_crypto::{
-    cover_data_url_from_bytes, decode_offline_recipe_qr, encode_offline_recipe_qr,
-    export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1, parse_share_link,
-    seal_share_bundle_v1, verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError,
-    ParsedShareLink, SharedPackView, SharedRecipeView, MAX_OFFLINE_QR_BYTES, OFFLINE_QR_PREFIX,
+    cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr,
+    encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1,
+    open_sync_delta, parse_share_link, seal_share_bundle_v1, verify_and_seal_for_mailbox,
+    Argon2BackupParams, CryptoError, ParsedShareLink, SharedPackView, SharedRecipeBundle,
+    SharedRecipeView, MAX_OFFLINE_QR_BYTES, OFFLINE_QR_PREFIX,
 };
 use recetario_db::{
     Database, DbError, ImportConflict, ImportOutcome, ImportResolution, ShareLinkRecord,
@@ -23,18 +25,19 @@ use recetario_db::{
 };
 use recetario_domain::{
     new_uuid_v7, sanitize_public_hint_title, slugify, ExtractionEngine, RecipeDocV1, ShareBundleV1,
-    SourceType,
+    SharedRecipeEntry, SourceType,
 };
 use recetario_nutrition::analyze_recipe_nutrition;
 use recetario_relay_server::{
-    current_unix_seconds, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
+    current_unix_seconds, ListSyncDeltasResponse, RegisterMailboxRequest, ShareUploadResponse,
+    DELETE_SECRET_HEADER,
 };
 use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    index_recipe_embedding, map_stored_to_card, prepare_save_input, CoreInner, RecipeCardDto,
-    TauriBoundaryError, TauriCoreState, BASE64_STD,
+    cover_path, index_recipe_embedding, map_stored_to_card, prepare_save_input, store_cover,
+    CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState, BASE64_STD,
 };
 
 /// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
@@ -43,6 +46,8 @@ pub const DEFAULT_RELAY_BASE_URL: &str = "https://cocinametu.es";
 const MAX_WEB_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Tamaño máximo de un envío, igual al límite de subida del servidor (`SHARING_SPEC.md` §4).
 pub const MAX_SHARE_BLOB_BYTES: usize = 5 * 1024 * 1024;
+/// Límite máximo de respuesta JSON al descargar deltas pendientes de un canal `/v1/sync/{channel_id}`.
+pub const MAX_SYNC_PULL_BYTES: usize = 24 * 1024 * 1024;
 /// Importaciones abiertas a la vez pendientes de confirmar; al superarlo se descarta la más antigua.
 const MAX_PENDING_IMPORTS: usize = 4;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -163,6 +168,17 @@ pub struct ImportResultDto {
     pub skipped: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncPullResultDto {
+    pub saved_new: u32,
+    pub already_present: u32,
+    pub deleted: u32,
+    pub conflicts_count: u32,
+    pub import_previews: Vec<ImportPreviewDto>,
+    pub revoked_channels: Vec<String>,
+    pub updated_recipes: Vec<RecipeCardDto>,
+}
+
 /// Paquete abierto y pendiente de que el usuario decida qué guardar.
 pub(crate) struct PendingImport {
     token: String,
@@ -182,7 +198,7 @@ struct PreparedShareUpload {
     delete_hash_b64: String,
 }
 
-fn sharing_error(code: &str, message: &str) -> TauriBoundaryError {
+pub(crate) fn sharing_error(code: &str, message: &str) -> TauriBoundaryError {
     TauriBoundaryError::Sharing {
         code: code.to_string(),
         message: message.to_string(),
@@ -193,15 +209,21 @@ fn offline_error() -> TauriBoundaryError {
     sharing_error("offline", MSG_OFFLINE)
 }
 
-fn http_client() -> Result<reqwest::Client, TauriBoundaryError> {
+pub(crate) fn http_client() -> Result<reqwest::Client, TauriBoundaryError> {
+    http_client_with_timeout(HTTP_TIMEOUT)
+}
+
+pub(crate) fn http_client_with_timeout(
+    timeout: Duration,
+) -> Result<reqwest::Client, TauriBoundaryError> {
     reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
+        .timeout(timeout)
         .build()
         .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
 }
 
 /// Solo se piden datos a servidores `https://`, o `http://` en la propia máquina (pruebas locales).
-fn is_allowed_server_origin(origin: &str) -> bool {
+pub(crate) fn is_allowed_server_origin(origin: &str) -> bool {
     let (host, loopback_only) = if let Some(host) = origin.strip_prefix("https://") {
         (host, false)
     } else if let Some(host) = origin.strip_prefix("http://") {
@@ -225,7 +247,7 @@ fn is_allowed_server_origin(origin: &str) -> bool {
 }
 
 /// Lee el cuerpo de una respuesta sin aceptar más de `max_bytes`.
-async fn read_body_bounded(
+pub(crate) async fn read_body_bounded(
     mut response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TauriBoundaryError> {
@@ -1336,6 +1358,290 @@ impl TauriCoreState {
             return Err(offline_error());
         }
         Ok((box_id, envelope_len))
+    }
+
+    /// Descarga y aplica los deltas cifrados enviados desde los navegadores web vinculados.
+    ///
+    /// Las recetas nuevas se guardan, las idénticas se omiten sin duplicar y las que entran en
+    /// conflicto con una receta local pasan al flujo de vista previa (`register_import_preview`)
+    /// sin sobrescribir nunca en silencio.
+    pub async fn pull_linked_browsers_sync(&self) -> Result<SyncPullResultDto, TauriBoundaryError> {
+        self.pull_linked_browsers_sync_with_limits(HTTP_TIMEOUT, MAX_SYNC_PULL_BYTES)
+            .await
+    }
+
+    pub async fn pull_linked_browsers_sync_with_limits(
+        &self,
+        timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Result<SyncPullResultDto, TauriBoundaryError> {
+        let targets: Vec<_> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard
+                .linked_browsers
+                .iter()
+                .filter(|b| !b.info.revoked && !b.info.relay_base_url.trim().is_empty())
+                .map(|b| {
+                    (
+                        b.info.channel_id.clone(),
+                        b.info.device_label.clone(),
+                        b.info.relay_base_url.trim_end_matches('/').to_string(),
+                        b.sync_key.clone(),
+                        b.last_pulled_seq,
+                    )
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return Ok(SyncPullResultDto::default());
+        }
+
+        let client = http_client_with_timeout(timeout)?;
+        let mut result = SyncPullResultDto::default();
+
+        for (channel_id, device_label, base_url, sync_key, after_seq) in targets {
+            if !is_allowed_server_origin(&base_url) {
+                return Err(sharing_error(
+                    "invalid_server",
+                    "La dirección del servidor vinculado no es segura.",
+                ));
+            }
+            let url = format!("{base_url}/v1/sync/{channel_id}?after_seq={after_seq}");
+            let response = client.get(&url).send().await.map_err(|err| {
+                if err.is_timeout() {
+                    sharing_error(
+                        "sync_timeout",
+                        "El servidor tardó demasiado en responder al comprobar los cambios del ordenador.",
+                    )
+                } else {
+                    sharing_error(
+                        "sync_unreachable",
+                        "No se pudieron comprobar los cambios del ordenador. Comprueba tu conexión a internet.",
+                    )
+                }
+            })?;
+
+            match response.status().as_u16() {
+                200 => {}
+                410 => {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+                    if let Some(rec) = guard
+                        .linked_browsers
+                        .iter_mut()
+                        .find(|b| b.info.channel_id == channel_id)
+                    {
+                        rec.info.revoked = true;
+                    }
+                    guard
+                        .db
+                        .mark_linked_browser_revoked(&channel_id)
+                        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                    result.revoked_channels.push(channel_id);
+                    continue;
+                }
+                404 => continue,
+                _ => {
+                    return Err(sharing_error(
+                        "sync_server_error",
+                        "El servidor no pudo entregar los cambios del ordenador. Inténtalo de nuevo más tarde.",
+                    ));
+                }
+            }
+
+            if response
+                .content_length()
+                .is_some_and(|len| len > max_response_bytes as u64)
+            {
+                return Err(sharing_error(
+                    "too_large",
+                    "Los cambios del ordenador superan el tamaño máximo permitido.",
+                ));
+            }
+
+            let body = read_body_bounded(response, max_response_bytes)
+                .await
+                .map_err(|err| match err {
+                    TauriBoundaryError::Sharing { code, .. } if code == "too_large" => {
+                        sharing_error(
+                            "too_large",
+                            "Los cambios del ordenador superan el tamaño máximo permitido.",
+                        )
+                    }
+                    other => other,
+                })?;
+
+            let mut listed: ListSyncDeltasResponse =
+                serde_json::from_slice(&body).map_err(|_| {
+                    sharing_error(
+                        "sync_invalid_response",
+                        "La respuesta del servidor de sincronización no es válida.",
+                    )
+                })?;
+            listed.deltas.sort_by_key(|d| d.seq);
+
+            let mut decrypted = Vec::new();
+            let mut max_seq = after_seq;
+            for wire in listed.deltas {
+                if wire.seq <= after_seq {
+                    continue;
+                }
+                let raw_blob = decode_base64url(&wire.blob_b64).map_err(|_| {
+                    sharing_error(
+                        "sync_invalid_blob",
+                        "Se recibió un bloque de sincronización dañado desde el servidor.",
+                    )
+                })?;
+                let payload = open_sync_delta(&channel_id, &sync_key, &raw_blob).map_err(|e| {
+                    TauriBoundaryError::CryptoOrBackup(format!(
+                        "no se pudo descifrar el delta {0} del canal {channel_id}: {e}",
+                        wire.seq
+                    ))
+                })?;
+                max_seq = max_seq.max(wire.seq);
+                decrypted.push(payload);
+            }
+
+            if decrypted.is_empty() {
+                continue;
+            }
+
+            let mut conflicting_entries: Vec<SharedRecipeEntry> = Vec::new();
+            {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+                let still_active = guard
+                    .linked_browsers
+                    .iter()
+                    .any(|b| b.info.channel_id == channel_id && !b.info.revoked);
+                if !still_active {
+                    continue;
+                }
+
+                let CoreInner {
+                    ref mut db,
+                    ref catalog_index,
+                    ref embedder,
+                    ref mut cover_images,
+                    ref media_dir,
+                    ref mut linked_browsers,
+                    ..
+                } = *guard;
+
+                for delta in decrypted {
+                    for del_id in delta.deleted_recipe_ids {
+                        let removed = db
+                            .soft_delete_recipe(&del_id, None)
+                            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                        if removed {
+                            cover_images.remove(&del_id);
+                            if let Some(path) = cover_path(media_dir.as_deref(), &del_id) {
+                                let _ = fs::remove_file(path);
+                            }
+                            result.deleted = result.deleted.saturating_add(1);
+                        }
+                    }
+
+                    for SharedRecipeBundle { recipe, cover_webp } in delta.upserted_recipes {
+                        recipe
+                            .validate()
+                            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
+                        match db
+                            .detect_import_conflict(&recipe)
+                            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+                        {
+                            ImportConflict::New => {
+                                let input = prepare_save_input(
+                                    catalog_index,
+                                    recipe,
+                                    SourceType::Shared,
+                                    ExtractionEngine::RustHeuristic,
+                                )?;
+                                let outcome = db
+                                    .import_shared_recipe(&input, None)
+                                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                                match outcome {
+                                    ImportOutcome::SavedNew(stored) => {
+                                        index_recipe_embedding(db, embedder, &stored)?;
+                                        if let Some(cover) = cover_webp
+                                            .as_deref()
+                                            .and_then(cover_data_url_from_bytes)
+                                        {
+                                            store_cover(
+                                                media_dir.as_deref(),
+                                                &stored.doc.id,
+                                                &cover,
+                                            );
+                                            cover_images.insert(stored.doc.id.clone(), cover);
+                                        }
+                                        result.saved_new = result.saved_new.saturating_add(1);
+                                        result
+                                            .updated_recipes
+                                            .push(map_stored_to_card(stored, cover_images));
+                                    }
+                                    ImportOutcome::SkippedIdentical { .. } => {
+                                        result.already_present =
+                                            result.already_present.saturating_add(1);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            ImportConflict::Identical { .. } => {
+                                result.already_present = result.already_present.saturating_add(1);
+                            }
+                            ImportConflict::Changed { .. } => {
+                                let entry = SharedRecipeEntry {
+                                    doc: recipe,
+                                    cover_webp,
+                                };
+                                if let Some(pos) = conflicting_entries
+                                    .iter()
+                                    .position(|existing| existing.doc.id == entry.doc.id)
+                                {
+                                    conflicting_entries[pos] = entry;
+                                } else {
+                                    conflicting_entries.push(entry);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(rec) = linked_browsers
+                    .iter_mut()
+                    .find(|b| b.info.channel_id == channel_id)
+                {
+                    rec.last_pulled_seq = max_seq;
+                }
+                db.update_linked_browser_pulled_seq(&channel_id, max_seq)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            }
+
+            if !conflicting_entries.is_empty() {
+                let conflict_bundle = ShareBundleV1 {
+                    bundle_version: 1,
+                    bundle_title: Some(format!("Cambios desde {device_label}")),
+                    shared_by: None,
+                    exported_at: current_unix_seconds(),
+                    recipes: conflicting_entries,
+                };
+                let preview = self.register_import_preview(conflict_bundle)?;
+                result.conflicts_count = result
+                    .conflicts_count
+                    .saturating_add(u32::try_from(preview.recipes.len()).unwrap_or(u32::MAX));
+                result.import_previews.push(preview);
+            }
+        }
+
+        Ok(result)
     }
 }
 
