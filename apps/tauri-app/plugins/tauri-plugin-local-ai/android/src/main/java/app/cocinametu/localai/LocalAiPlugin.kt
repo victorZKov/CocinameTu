@@ -31,8 +31,9 @@ class OrganizeBookArgs {
 
 /**
  * Puente Android hacia ML Kit GenAI / Google AICore (Gemini Nano 100 % local en dispositivo).
- * Respeta el ahorro de batería / estado térmico del sistema devolviendo `battery_quota_exceeded`
- * para activar inmediatamente el fallback determinista en Rust (`crates/heuristic-nlp`).
+ * Estado actual: stub pendiente de integrar el SDK de ML Kit GenAI; `capability` declara siempre
+ * `available: false` con motivo `not_implemented` para activar de inmediato el fallback
+ * determinista en Rust (`crates/heuristic-nlp`).
  */
 @TauriPlugin
 class LocalAiPlugin(private val activity: Activity) : Plugin(activity) {
@@ -42,18 +43,8 @@ class LocalAiPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun capability(invoke: Invoke) {
         val ret = JSObject()
-        if (!isAiCoreInstalled()) {
-            ret.put("available", false)
-            ret.put("reason", "Google AICore (Gemini Nano local) no instalado en este dispositivo")
-            invoke.resolve(ret)
-            return
-        }
-        if (isThermalOrBatteryConstrained()) {
-            ret.put("available", true) // El servicio existe, pero informará cuota de batería al invocar si persiste ahorro extremo
-            invoke.resolve(ret)
-            return
-        }
-        ret.put("available", true)
+        ret.put("available", false)
+        ret.put("reason", "not_implemented")
         invoke.resolve(ret)
     }
 

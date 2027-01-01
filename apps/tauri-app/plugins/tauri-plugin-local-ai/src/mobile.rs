@@ -1,3 +1,6 @@
+use crate::native_bridge::{
+    map_mobile_error_string, map_native_capability, NativeCapabilityResponse,
+};
 use recetario_domain::{
     BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant, RecipeDocV1,
     MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
@@ -11,13 +14,6 @@ const PLUGIN_IDENTIFIER: &str = "app.cocinametu.localai";
 
 #[cfg(target_os = "ios")]
 tauri::ios_plugin_binding!(init_plugin_local_ai);
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NativeCapabilityResponse {
-    available: bool,
-    reason: Option<String>,
-}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,20 +51,16 @@ impl<R: Runtime> MobileNativeAssistant<R> {
 
 impl<R: Runtime> OnDeviceAssistant for MobileNativeAssistant<R> {
     fn capability(&self) -> LocalAiCapability {
+        #[cfg(target_os = "ios")]
+        let platform_cap = LocalAiCapability::AppleFoundationModels;
+        #[cfg(target_os = "android")]
+        let platform_cap = LocalAiCapability::AndroidGeminiNano;
+
         match self
             .0
             .run_mobile_plugin::<NativeCapabilityResponse>("capability", ())
         {
-            Ok(resp) if resp.available => {
-                #[cfg(target_os = "ios")]
-                return LocalAiCapability::AppleFoundationModels;
-                #[cfg(target_os = "android")]
-                return LocalAiCapability::AndroidGeminiNano;
-            }
-            Ok(resp) => LocalAiCapability::Unavailable(
-                resp.reason
-                    .unwrap_or_else(|| "modelo local del sistema no disponible".to_string()),
-            ),
+            Ok(resp) => map_native_capability(resp, platform_cap),
             Err(err) => LocalAiCapability::Unavailable(err.to_string()),
         }
     }
@@ -117,26 +109,6 @@ impl<R: Runtime> OnDeviceAssistant for MobileNativeAssistant<R> {
                 },
             )
             .map_err(|e| map_mobile_error_string(&e.to_string()))
-    }
-}
-
-pub fn map_mobile_error_string(raw: &str) -> LocalAiError {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("battery_quota_exceeded")
-        || lower.contains("quota")
-        || lower.contains("battery")
-        || lower.contains("thermal")
-    {
-        LocalAiError::BatteryQuotaExceeded
-    } else if lower.contains("context_window_exceeded")
-        || lower.contains("context")
-        || lower.contains("token")
-    {
-        LocalAiError::ContextWindowExceeded
-    } else if lower.contains("not_supported") || lower.contains("unavailable") {
-        LocalAiError::NotSupported
-    } else {
-        LocalAiError::SchemaValidationFailed(raw.to_string())
     }
 }
 
