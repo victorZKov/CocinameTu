@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use recetario_crypto::{
-    cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr, encode_base64url,
-    encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle, open_share_bundle_v1,
-    open_sync_delta, parse_share_link, seal_share_bundle_v1, seal_sync_delta,
+    accept_sync_delta, cover_data_url_from_bytes, decode_base64url, decode_offline_recipe_qr,
+    encode_base64url, encode_offline_recipe_qr, export_cocina_bundle, import_cocina_bundle,
+    open_share_bundle_v1, parse_share_link, seal_share_bundle_v1, seal_sync_delta,
     verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, MailboxKeypair, ParsedShareLink,
-    SharedPackView, SharedRecipeBundle, SharedRecipeView, SyncDeltaPayloadV1, MAX_OFFLINE_QR_BYTES,
-    OFFLINE_QR_PREFIX,
+    SharedPackView, SharedRecipeBundle, SharedRecipeView, SyncDeltaPayloadV1, SyncSender,
+    MAX_OFFLINE_QR_BYTES, OFFLINE_QR_PREFIX,
 };
 use recetario_db::{
     Database, DbError, ImportConflict, ImportOutcome, ImportResolution, PendingSyncOp,
@@ -185,6 +185,8 @@ pub struct SyncPullResultDto {
     pub import_previews: Vec<ImportPreviewDto>,
     pub revoked_channels: Vec<String>,
     pub updated_recipes: Vec<RecipeCardDto>,
+    /// Deltas del navegador que faltan en la secuencia recibida: puede haberse omitido un cambio.
+    pub skipped_deltas: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1818,6 +1820,7 @@ impl TauriCoreState {
             base_url: String,
             next_seq: u64,
             sync_token: zeroize::Zeroizing<String>,
+            counter: u64,
             sealed_blob: Vec<u8>,
             ack_items: Vec<(String, i64)>,
             upserted_count: u32,
@@ -1880,8 +1883,12 @@ impl TauriCoreState {
                 let upserted_count = u32::try_from(upserted_recipes.len()).unwrap_or(u32::MAX);
                 let deleted_count = u32::try_from(deleted_recipe_ids.len()).unwrap_or(u32::MAX);
                 let next_seq = rec.info.last_synced_seq.saturating_add(1);
+                let counter = db
+                    .reserve_sync_send_counter(channel_id)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
                 let delta = SyncDeltaPayloadV1 {
-                    sequence: next_seq,
+                    sender: SyncSender::Mobile,
+                    sequence: counter,
                     exported_at_unix: current_unix_seconds(),
                     upserted_recipes,
                     deleted_recipe_ids,
@@ -1894,6 +1901,7 @@ impl TauriCoreState {
                     base_url: rec.info.relay_base_url.trim_end_matches('/').to_string(),
                     next_seq,
                     sync_token: rec.sync_key.channel_token_b64(channel_id),
+                    counter,
                     sealed_blob,
                     ack_items,
                     upserted_count,
@@ -1907,6 +1915,16 @@ impl TauriCoreState {
             return Ok(SyncPushResultDto::default());
         }
 
+        // Si la función termina antes de enviar algún delta, su contador se devuelve para que el
+        // navegador no vea un salto por un envío que no ha existido.
+        let mut unsent = UnsentCounters {
+            core: self,
+            reserved: jobs
+                .iter()
+                .map(|job| (job.channel_id.clone(), job.counter))
+                .collect(),
+        };
+
         let client = http_client_with_timeout(timeout)?;
         let mut result = SyncPushResultDto::default();
 
@@ -1918,6 +1936,9 @@ impl TauriCoreState {
                 ));
             }
             let url = format!("{}/v1/sync/{}", job.base_url, job.channel_id);
+            unsent
+                .reserved
+                .retain(|(channel_id, _)| channel_id != &job.channel_id);
             let response = client
                 .post(&url)
                 .header("content-type", "application/octet-stream")
@@ -1925,7 +1946,14 @@ impl TauriCoreState {
                 .body(job.sealed_blob)
                 .send()
                 .await
-                .map_err(|_| {
+                .map_err(|err| {
+                    // Sin conexión la petición no ha salido. En cualquier otro fallo el servidor
+                    // puede haberla recibido y el contador no se reutiliza.
+                    if err.is_connect() {
+                        unsent
+                            .reserved
+                            .push((job.channel_id.clone(), job.counter));
+                    }
                     sharing_error(
                         "sync_unreachable",
                         "No se pudieron enviar los cambios al ordenador. Quedan pendientes para el próximo intento.",
@@ -2131,7 +2159,7 @@ impl TauriCoreState {
                 })?;
             listed.deltas.sort_by_key(|d| d.seq);
 
-            let mut decrypted = Vec::new();
+            let mut blobs = Vec::new();
             let mut max_seq = after_seq;
             for wire in listed.deltas {
                 if wire.seq <= after_seq {
@@ -2143,17 +2171,11 @@ impl TauriCoreState {
                         "Se recibió un bloque de sincronización dañado desde el servidor.",
                     )
                 })?;
-                let payload = open_sync_delta(&channel_id, &sync_key, &raw_blob).map_err(|e| {
-                    TauriBoundaryError::CryptoOrBackup(format!(
-                        "no se pudo descifrar el delta {0} del canal {channel_id}: {e}",
-                        wire.seq
-                    ))
-                })?;
                 max_seq = max_seq.max(wire.seq);
-                decrypted.push(payload);
+                blobs.push((wire.seq, raw_blob));
             }
 
-            if decrypted.is_empty() {
+            if blobs.is_empty() {
                 continue;
             }
 
@@ -2169,6 +2191,39 @@ impl TauriCoreState {
                     .any(|b| b.info.channel_id == channel_id && !b.info.revoked);
                 if !still_active {
                     continue;
+                }
+
+                // El contador se lee y se guarda con el estado bloqueado, para que dos descargas
+                // simultáneas no apliquen el mismo delta.
+                let mut accepted_counter = guard
+                    .db
+                    .sync_accepted_counter(&channel_id)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+                let mut decrypted = Vec::new();
+                for (seq, raw_blob) in blobs {
+                    match accept_sync_delta(
+                        &channel_id,
+                        &sync_key,
+                        SyncSender::Mobile,
+                        &mut accepted_counter,
+                        &raw_blob,
+                    ) {
+                        Ok(accepted) => {
+                            result.skipped_deltas =
+                                result.skipped_deltas.saturating_add(accepted.skipped);
+                            decrypted.push(accepted.payload);
+                        }
+                        // El canal devuelve también los deltas del propio móvil; esos y los
+                        // repetidos se descartan y el cursor avanza.
+                        Err(
+                            CryptoError::SyncDeltaOwnSender | CryptoError::SyncDeltaReplayed { .. },
+                        ) => {}
+                        Err(e) => {
+                            return Err(TauriBoundaryError::CryptoOrBackup(format!(
+                                "no se pudo descifrar el delta {seq} del canal {channel_id}: {e}"
+                            )));
+                        }
+                    }
                 }
 
                 let CoreInner {
@@ -2280,6 +2335,8 @@ impl TauriCoreState {
                 {
                     rec.last_pulled_seq = max_seq;
                 }
+                db.set_sync_accepted_counter(&channel_id, accepted_counter)
+                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
                 db.update_linked_browser_pulled_seq(&channel_id, max_seq)
                     .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
             }
@@ -2301,6 +2358,26 @@ impl TauriCoreState {
         }
 
         Ok(result)
+    }
+}
+
+/// Contadores reservados para deltas que todavía no se han enviado.
+struct UnsentCounters<'a> {
+    core: &'a TauriCoreState,
+    reserved: Vec<(String, u64)>,
+}
+
+impl Drop for UnsentCounters<'_> {
+    fn drop(&mut self) {
+        if self.reserved.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.core.inner.lock() {
+            for (channel_id, counter) in &self.reserved {
+                // Si no se puede devolver, el navegador verá un salto en el contador.
+                let _ = guard.db.release_sync_send_counter(channel_id, *counter);
+            }
+        }
     }
 }
 

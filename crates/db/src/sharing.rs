@@ -689,6 +689,79 @@ impl Database {
         Ok(())
     }
 
+    /// Reserva y guarda el siguiente contador de envío del canal.
+    ///
+    /// El primer valor es 2: el contador 1 lo usa el snapshot inicial que se crea al vincular.
+    pub fn reserve_sync_send_counter(&mut self, channel_id: &str) -> Result<u64, DbError> {
+        let counter: i64 = self.conn.query_row(
+            "INSERT INTO sync_delta_counters (channel_id, last_sent, last_accepted)
+             VALUES (?1, 2, 0)
+             ON CONFLICT(channel_id) DO UPDATE SET last_sent = last_sent + 1
+             RETURNING last_sent",
+            params![channel_id],
+            |row| row.get(0),
+        )?;
+        u64::try_from(counter).map_err(|e| DbError::NumericConversion {
+            column: "last_sent".to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// Devuelve un contador reservado cuyo delta no ha llegado a salir del dispositivo. No hace
+    /// nada si después se ha reservado otro.
+    pub fn release_sync_send_counter(
+        &mut self,
+        channel_id: &str,
+        counter: u64,
+    ) -> Result<(), DbError> {
+        let counter = i64::try_from(counter).map_err(|e| DbError::NumericConversion {
+            column: "last_sent".to_string(),
+            detail: e.to_string(),
+        })?;
+        self.conn.execute(
+            "UPDATE sync_delta_counters SET last_sent = last_sent - 1
+             WHERE channel_id = ?1 AND last_sent = ?2",
+            params![channel_id, counter],
+        )?;
+        Ok(())
+    }
+
+    /// Último contador aceptado del navegador en este canal (0 si no se ha aceptado ninguno).
+    pub fn sync_accepted_counter(&self, channel_id: &str) -> Result<u64, DbError> {
+        let counter: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT last_accepted FROM sync_delta_counters WHERE channel_id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        u64::try_from(counter.unwrap_or(0)).map_err(|e| DbError::NumericConversion {
+            column: "last_accepted".to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// Guarda el último contador aceptado del navegador; nunca lo hace retroceder.
+    pub fn set_sync_accepted_counter(
+        &mut self,
+        channel_id: &str,
+        counter: u64,
+    ) -> Result<(), DbError> {
+        let counter = i64::try_from(counter).map_err(|e| DbError::NumericConversion {
+            column: "last_accepted".to_string(),
+            detail: e.to_string(),
+        })?;
+        self.conn.execute(
+            "INSERT INTO sync_delta_counters (channel_id, last_sent, last_accepted)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                last_accepted = MAX(last_accepted, excluded.last_accepted)",
+            params![channel_id, counter],
+        )?;
+        Ok(())
+    }
+
     /// Marca como revocado un navegador vinculado en SQLite y limpia su cola pendiente.
     pub fn mark_linked_browser_revoked(&mut self, channel_id: &str) -> Result<(), DbError> {
         let tx = self.conn.transaction()?;
@@ -1602,6 +1675,32 @@ mod tests {
         let list2 = reopened2.list_linked_browsers().expect("list 2");
         assert!(list2[0].revoked);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_delta_counters_survive_reopen_and_never_go_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "cocinametu-counters-{}",
+            recetario_domain::new_uuid_v7()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("db.sqlite");
+        {
+            let mut db = Database::open(&path).expect("open");
+            assert_eq!(db.reserve_sync_send_counter("ch").expect("reserva"), 2);
+            assert_eq!(db.reserve_sync_send_counter("ch").expect("reserva"), 3);
+            db.set_sync_accepted_counter("ch", 5).expect("aceptado");
+            db.set_sync_accepted_counter("ch", 4).expect("anterior");
+        }
+        {
+            let mut db = Database::open(&path).expect("reopen");
+            assert_eq!(db.sync_accepted_counter("ch").expect("aceptado"), 5);
+            assert_eq!(db.reserve_sync_send_counter("ch").expect("reserva"), 4);
+            db.release_sync_send_counter("ch", 4).expect("devolver");
+            db.release_sync_send_counter("ch", 2).expect("sin efecto");
+            assert_eq!(db.reserve_sync_send_counter("ch").expect("reserva"), 4);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

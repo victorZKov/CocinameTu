@@ -9,11 +9,11 @@ use std::str::FromStr;
 use std::sync::Mutex;
 
 use recetario_crypto::{
-    blake3_256, decode_base64url, encode_base64url, encode_qr_svg_geometry, open_direct_share,
-    open_recipe_bundle, open_sync_delta, render_qr_code_svg, seal_direct_share_with_key,
+    accept_sync_delta, blake3_256, decode_base64url, encode_base64url, encode_qr_svg_geometry,
+    open_direct_share, open_recipe_bundle, render_qr_code_svg, seal_direct_share_with_key,
     seal_recipe_bundle, seal_sync_delta, verify_and_seal_for_mailbox, CryptoError, HybridSignature,
     HybridVerifyingKey, MailboxKeypair, QrWebEphemeralSession, ShareSymmetricKey,
-    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
+    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender,
 };
 use recetario_domain::{
     extract_explicit_filters, normalize_search_text, recipe_matches_filters, CulinarySubstitution,
@@ -628,6 +628,10 @@ struct ActiveWasmSyncState {
     /// Hash del secreto de revocación recibido en la aprobación. `None` en una sesión restaurada
     /// de una bóveda guardada antes de que la aprobación lo incluyera.
     revoke_token_hash_b64: Option<String>,
+    /// Contador del último delta creado por este navegador.
+    sent_counter: u64,
+    /// Contador del último delta del móvil aceptado.
+    accepted_counter: u64,
 }
 
 static PENDING_QR_SESSION: Mutex<Option<QrWebEphemeralSession>> = Mutex::new(None);
@@ -658,6 +662,27 @@ struct PersistedDeviceVault {
     recipes_json: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revoke_token_hash_b64: Option<String>,
+    #[serde(default)]
+    sent_counter: u64,
+    #[serde(default)]
+    accepted_counter: u64,
+}
+
+/// Contenido de un delta que entrega la interfaz. El emisor y el contador los asigna este crate.
+#[derive(Deserialize)]
+struct SyncDeltaContent {
+    exported_at_unix: i64,
+    upserted_recipes: Vec<SharedRecipeBundle>,
+    deleted_recipe_ids: Vec<String>,
+}
+
+/// Delta aceptado que se devuelve a la interfaz.
+#[derive(Serialize)]
+struct OpenedSyncDelta {
+    #[serde(flatten)]
+    delta: SyncDeltaPayloadV1,
+    /// Deltas del móvil que faltan antes de este: puede haberse omitido un cambio.
+    skipped: u64,
 }
 
 /// Inicia en RAM del navegador una sesión QR efímera `X-Wing` (`1.216` B) y genera el SVG del QR compacto.
@@ -706,37 +731,57 @@ pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, W
             sync_key: verified.sync_key,
             device_label: verified.device_label,
             revoke_token_hash_b64: Some(verified.revoke_token_hash_b64),
+            sent_counter: 0,
+            accepted_counter: 0,
         });
     }
     Ok(serde_json::to_string(&summary)?)
 }
 
-/// Cifra un delta diferencial con la clave `K_sync` activa en RAM de Wasm.
+/// Cifra un delta diferencial con la clave `K_sync` activa en RAM de Wasm, como emisor `web` y con
+/// el siguiente contador del canal.
 pub fn seal_active_sync_delta_core(delta_json: &str) -> Result<Vec<u8>, WasmWebError> {
-    let delta: SyncDeltaPayloadV1 = serde_json::from_str(delta_json)?;
-    let guard = ACTIVE_SYNC_SESSION
+    let content: SyncDeltaContent = serde_json::from_str(delta_json)?;
+    let mut guard = ACTIVE_SYNC_SESSION
         .lock()
         .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
     let active = guard
-        .as_ref()
+        .as_mut()
         .ok_or(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))?;
-    Ok(seal_sync_delta(
-        &active.channel_id,
-        &active.sync_key,
-        &delta,
-    )?)
+    let delta = SyncDeltaPayloadV1 {
+        sender: SyncSender::Web,
+        sequence: active.sent_counter.saturating_add(1),
+        exported_at_unix: content.exported_at_unix,
+        upserted_recipes: content.upserted_recipes,
+        deleted_recipe_ids: content.deleted_recipe_ids,
+    };
+    let sealed = seal_sync_delta(&active.channel_id, &active.sync_key, &delta)?;
+    active.sent_counter = delta.sequence;
+    Ok(sealed)
 }
 
-/// Descifra un delta diferencial opaco recibido desde `/v1/sync/{channel_id}` usando `K_sync` en RAM de Wasm.
+/// Descifra un delta del móvil recibido desde `/v1/sync/{channel_id}` usando `K_sync` en RAM de Wasm.
+///
+/// Devuelve error si el delta es del propio navegador o si su contador no es mayor que el último
+/// aceptado. El campo `skipped` del resultado indica cuántos deltas faltan antes de este.
 pub fn open_active_sync_delta_core(opaque_blob: &[u8]) -> Result<String, WasmWebError> {
-    let guard = ACTIVE_SYNC_SESSION
+    let mut guard = ACTIVE_SYNC_SESSION
         .lock()
         .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
     let active = guard
-        .as_ref()
+        .as_mut()
         .ok_or(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))?;
-    let delta = open_sync_delta(&active.channel_id, &active.sync_key, opaque_blob)?;
-    Ok(serde_json::to_string(&delta)?)
+    let accepted = accept_sync_delta(
+        &active.channel_id,
+        &active.sync_key,
+        SyncSender::Web,
+        &mut active.accepted_counter,
+        opaque_blob,
+    )?;
+    Ok(serde_json::to_string(&OpenedSyncDelta {
+        delta: accepted.payload,
+        skipped: accepted.skipped,
+    })?)
 }
 
 /// Token de canal de la vinculación activa, para la cabecera `X-Sync-Token` de las peticiones a
@@ -778,18 +823,29 @@ pub fn seal_device_vault_core(
     let guard = ACTIVE_SYNC_SESSION
         .lock()
         .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
-    let (channel_id, sync_key_b64, device_label, revoke_token_hash_b64) = match guard.as_ref() {
+    let (
+        channel_id,
+        sync_key_b64,
+        device_label,
+        revoke_token_hash_b64,
+        sent_counter,
+        accepted_counter,
+    ) = match guard.as_ref() {
         Some(a) => (
             a.channel_id.clone(),
             a.sync_key.to_base64url(),
             a.device_label.clone(),
             a.revoke_token_hash_b64.clone(),
+            a.sent_counter,
+            a.accepted_counter,
         ),
         None => (
             "local-standalone".to_string(),
             encode_base64url(&[0_u8; 32]),
             "Sesión Local".to_string(),
             None,
+            0,
+            0,
         ),
     };
     let vault = PersistedDeviceVault {
@@ -798,6 +854,8 @@ pub fn seal_device_vault_core(
         device_label,
         recipes_json: recipes_json.to_string(),
         revoke_token_hash_b64,
+        sent_counter,
+        accepted_counter,
     };
     let key = ShareSymmetricKey::from_bytes(blake3_256(
         format!("cocinametu-opfs-vault-v1:{device_token}").as_bytes(),
@@ -819,11 +877,18 @@ pub fn open_device_vault_core(
     if vault.channel_id != "local-standalone" {
         if let Ok(sync_key) = SyncChannelKey::from_base64url(&vault.sync_key_b64) {
             if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
+                // Reabrir la bóveda del mismo canal no hace retroceder los contadores en RAM.
+                let (sent, accepted) = active
+                    .as_ref()
+                    .filter(|a| a.channel_id == vault.channel_id)
+                    .map_or((0, 0), |a| (a.sent_counter, a.accepted_counter));
                 *active = Some(ActiveWasmSyncState {
                     channel_id: vault.channel_id.clone(),
                     sync_key,
                     device_label: vault.device_label.clone(),
                     revoke_token_hash_b64: vault.revoke_token_hash_b64.clone(),
+                    sent_counter: vault.sent_counter.max(sent),
+                    accepted_counter: vault.accepted_counter.max(accepted),
                 });
             }
         }
@@ -1047,7 +1112,14 @@ pub fn wasm_verify_channel_revocation(revoke_secret_b64: &str) -> bool {
 
 #[wasm_bindgen]
 pub fn wasm_open_active_sync_delta(opaque_blob: &[u8]) -> Result<String, JsValue> {
-    open_active_sync_delta_core(opaque_blob).map_err(|e| to_js_error(&e))
+    match open_active_sync_delta_core(opaque_blob) {
+        // Un delta propio o repetido no es un fallo de la sincronización: se devuelve sin cambios
+        // para que la interfaz avance el cursor y siga con el resto.
+        Err(WasmWebError::Crypto(
+            CryptoError::SyncDeltaOwnSender | CryptoError::SyncDeltaReplayed { .. },
+        )) => Ok(r#"{"rejected":true,"upserted_recipes":[],"deleted_recipe_ids":[]}"#.to_string()),
+        other => other.map_err(|e| to_js_error(&e)),
+    }
 }
 
 #[wasm_bindgen]
@@ -1573,5 +1645,120 @@ mod tests {
         assert_eq!(html_draft.source_type, SourceType::Url);
         assert_eq!(html_draft.extraction_engine, ExtractionEngine::SchemaOrg);
         assert_eq!(html_draft.doc.title, "Ensalada verde");
+    }
+}
+
+#[cfg(test)]
+mod sync_counter_tests {
+    use super::*;
+
+    const CHANNEL: &str = "ch-test";
+    static SESSION_GUARD: Mutex<()> = Mutex::new(());
+
+    fn start_session() -> (std::sync::MutexGuard<'static, ()>, SyncChannelKey) {
+        let guard = SESSION_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        destroy_web_session_core();
+        let key = SyncChannelKey::generate().expect("clave");
+        *ACTIVE_SYNC_SESSION.lock().expect("sesión") = Some(ActiveWasmSyncState {
+            channel_id: CHANNEL.to_string(),
+            sync_key: key.clone(),
+            device_label: "Navegador".to_string(),
+            revoke_token_hash_b64: None,
+            sent_counter: 0,
+            accepted_counter: 0,
+        });
+        (guard, key)
+    }
+
+    fn blob(key: &SyncChannelKey, channel: &str, sender: SyncSender, sequence: u64) -> Vec<u8> {
+        let delta = SyncDeltaPayloadV1 {
+            sender,
+            sequence,
+            exported_at_unix: 1,
+            upserted_recipes: Vec::new(),
+            deleted_recipe_ids: vec!["r-1".to_string()],
+        };
+        seal_sync_delta(channel, key, &delta).expect("sellar")
+    }
+
+    fn skipped(json: &str) -> u64 {
+        serde_json::from_str::<serde_json::Value>(json).expect("json")["skipped"]
+            .as_u64()
+            .expect("skipped")
+    }
+
+    fn is_replay(result: Result<String, WasmWebError>) -> bool {
+        matches!(
+            result,
+            Err(WasmWebError::Crypto(CryptoError::SyncDeltaReplayed { .. }))
+        )
+    }
+
+    #[test]
+    fn open_active_sync_delta_rejects_replayed_delta() {
+        let (_guard, key) = start_session();
+        let first = blob(&key, CHANNEL, SyncSender::Mobile, 1);
+        assert!(open_active_sync_delta_core(&first).is_ok());
+        assert!(is_replay(open_active_sync_delta_core(&first)));
+        destroy_web_session_core();
+    }
+
+    #[test]
+    fn open_active_sync_delta_rejects_out_of_order_delta_and_reports_the_gap() {
+        let (_guard, key) = start_session();
+        let first = blob(&key, CHANNEL, SyncSender::Mobile, 1);
+        let second = blob(&key, CHANNEL, SyncSender::Mobile, 2);
+        let opened = open_active_sync_delta_core(&second).expect("segundo");
+        assert_eq!(skipped(&opened), 1);
+        assert!(is_replay(open_active_sync_delta_core(&first)));
+        let third = blob(&key, CHANNEL, SyncSender::Mobile, 3);
+        assert_eq!(
+            skipped(&open_active_sync_delta_core(&third).expect("tercero")),
+            0
+        );
+        destroy_web_session_core();
+    }
+
+    #[test]
+    fn open_active_sync_delta_rejects_own_sender_and_other_channel() {
+        let (_guard, key) = start_session();
+        let own = seal_active_sync_delta_core(
+            r#"{"exported_at_unix":1,"upserted_recipes":[],"deleted_recipe_ids":["r-1"]}"#,
+        )
+        .expect("sellar delta propio");
+        assert!(matches!(
+            open_active_sync_delta_core(&own),
+            Err(WasmWebError::Crypto(CryptoError::SyncDeltaOwnSender))
+        ));
+        let other = blob(&key, "ch-otro", SyncSender::Mobile, 1);
+        assert!(matches!(
+            open_active_sync_delta_core(&other),
+            Err(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))
+        ));
+        destroy_web_session_core();
+    }
+
+    #[test]
+    fn sequence_state_survives_vault_roundtrip() {
+        let (_guard, key) = start_session();
+        const CONTENT: &str =
+            r#"{"exported_at_unix":1,"upserted_recipes":[],"deleted_recipe_ids":["r-1"]}"#;
+        let from_mobile = blob(&key, CHANNEL, SyncSender::Mobile, 1);
+        open_active_sync_delta_core(&from_mobile).expect("delta del móvil");
+        seal_active_sync_delta_core(CONTENT).expect("primer envío");
+        let vault = seal_device_vault_core("tok", "[]").expect("sellar bóveda");
+
+        destroy_web_session_core();
+        open_device_vault_core("tok", &vault).expect("abrir bóveda");
+
+        assert!(is_replay(open_active_sync_delta_core(&from_mobile)));
+        let next = seal_active_sync_delta_core(CONTENT).expect("segundo envío");
+        let opened =
+            recetario_crypto::qr_pairing::open_sync_delta(CHANNEL, &key, SyncSender::Web, &next)
+                .expect("abrir como móvil");
+        assert_eq!(opened.sequence, 2);
+        destroy_web_session_core();
     }
 }

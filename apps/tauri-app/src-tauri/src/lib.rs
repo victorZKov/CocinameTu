@@ -27,7 +27,7 @@ use recetario_crypto::{
     approve_qr_session_from_mobile, blake3_256, decode_base64url, encode_base64url,
     fill_random_bytes, parse_qr_pairing_uri, seal_sync_delta, verify_and_seal_for_mailbox,
     Argon2BackupParams, CryptoError, HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle,
-    SyncChannelKey, SyncDeltaPayloadV1, XWING_SECRET_SEED_BYTES,
+    SyncChannelKey, SyncDeltaPayloadV1, SyncSender, XWING_SECRET_SEED_BYTES,
 };
 use recetario_db::{
     CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput,
@@ -1753,6 +1753,7 @@ impl TauriCoreState {
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         let now = current_unix_seconds();
         let initial_delta = SyncDeltaPayloadV1 {
+            sender: SyncSender::Mobile,
             sequence: 1,
             exported_at_unix: now,
             upserted_recipes: stored_recipes
@@ -1849,7 +1850,10 @@ impl TauriCoreState {
 
         rec.info.last_synced_seq = rec.info.last_synced_seq.saturating_add(1);
         let delta = SyncDeltaPayloadV1 {
-            sequence: rec.info.last_synced_seq,
+            sender: SyncSender::Mobile,
+            sequence: db
+                .reserve_sync_send_counter(channel_id)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?,
             exported_at_unix: current_unix_seconds(),
             upserted_recipes,
             deleted_recipe_ids,

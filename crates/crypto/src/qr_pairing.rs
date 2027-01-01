@@ -570,9 +570,40 @@ fn secret_matches_blake3_hash(secret_b64: &str, expected_hash_b64: &str) -> bool
     actual == blake3::Hash::from_bytes(exp_arr)
 }
 
+/// Extremo del canal de sincronización que crea un delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncSender {
+    Mobile,
+    Web,
+}
+
+impl SyncSender {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Web => "web",
+        }
+    }
+
+    /// El otro extremo del canal.
+    pub const fn peer(self) -> Self {
+        match self {
+            Self::Mobile => Self::Web,
+            Self::Web => Self::Mobile,
+        }
+    }
+}
+
+fn sync_delta_aad(channel_id: &str, sender: SyncSender) -> String {
+    format!("cocinametu-sync-v2:{channel_id}:{}", sender.as_str())
+}
+
 /// Snapshot o delta diferencial de recetas sincronizado entre móvil y navegador vinculado (`SPEC.md` §10).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncDeltaPayloadV1 {
+    pub sender: SyncSender,
+    /// Contador del emisor en este canal: crece de uno en uno a partir de 1.
     pub sequence: u64,
     pub exported_at_unix: i64,
     pub upserted_recipes: Vec<SharedRecipeBundle>,
@@ -580,7 +611,8 @@ pub struct SyncDeltaPayloadV1 {
 }
 
 /// Comprime (`zstd`), añade huella `BLAKE3` y cifra un delta diferencial con `K_sync` (`XChaCha20-Poly1305`),
-/// produciendo un blob opaco `nonce_24 || ciphertext || tag_16` ilegible para el relay.
+/// produciendo un blob opaco `nonce_24 || ciphertext || tag_16` ilegible para el relay. Los datos
+/// autenticados incluyen el canal y el emisor.
 pub fn seal_sync_delta(
     channel_id: &str,
     key: &SyncChannelKey,
@@ -600,7 +632,7 @@ pub fn seal_sync_delta(
 
     let mut nonce = [0_u8; XCHACHA20_NONCE_BYTES];
     fill_random_bytes(&mut nonce)?;
-    let aad = format!("cocinametu-sync-v1:{channel_id}");
+    let aad = sync_delta_aad(channel_id, delta.sender);
 
     let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(key.as_bytes()));
     let ct = cipher
@@ -620,10 +652,13 @@ pub fn seal_sync_delta(
     Ok(out)
 }
 
-/// Descifra y valida un delta diferencial `SyncDeltaPayloadV1` recibido desde `/v1/sync/{channel_id}`.
+/// Descifra y valida un delta diferencial `SyncDeltaPayloadV1` creado por `sender`.
+///
+/// No comprueba el contador: los receptores usan [`accept_sync_delta`].
 pub fn open_sync_delta(
     channel_id: &str,
     key: &SyncChannelKey,
+    sender: SyncSender,
     opaque_blob: &[u8],
 ) -> Result<SyncDeltaPayloadV1, CryptoError> {
     let min_len = XCHACHA20_NONCE_BYTES + 16 + SYNC_INNER_MAGIC.len() + BLAKE3_HASH_BYTES;
@@ -636,7 +671,7 @@ pub fn open_sync_delta(
     }
 
     let (nonce, ct) = opaque_blob.split_at(XCHACHA20_NONCE_BYTES);
-    let aad = format!("cocinametu-sync-v1:{channel_id}");
+    let aad = sync_delta_aad(channel_id, sender);
     let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(key.as_bytes()));
     let mut inner = cipher
         .decrypt(
@@ -669,6 +704,10 @@ pub fn open_sync_delta(
         serde_json::from_slice(&plain).map_err(|e| CryptoError::Serialization(e.to_string()))?;
     plain.zeroize();
 
+    if delta.sender != sender {
+        return Err(CryptoError::AeadAuthenticationFailed);
+    }
+
     for entry in &delta.upserted_recipes {
         entry
             .recipe
@@ -677,4 +716,109 @@ pub fn open_sync_delta(
     }
 
     Ok(delta)
+}
+
+/// Delta que ha superado las comprobaciones del receptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcceptedSyncDelta {
+    pub payload: SyncDeltaPayloadV1,
+    /// Deltas del emisor que faltan entre el último aceptado y este; 0 si es consecutivo.
+    pub skipped: u64,
+}
+
+/// Abre un delta del otro extremo del canal y aplica las comprobaciones de orden.
+///
+/// Rechaza los deltas creados por el propio receptor y los que no tienen un contador mayor que
+/// `last_accepted`. Solo si acepta el delta actualiza `last_accepted`.
+pub fn accept_sync_delta(
+    channel_id: &str,
+    key: &SyncChannelKey,
+    receiver: SyncSender,
+    last_accepted: &mut u64,
+    opaque_blob: &[u8],
+) -> Result<AcceptedSyncDelta, CryptoError> {
+    let payload = match open_sync_delta(channel_id, key, receiver.peer(), opaque_blob) {
+        Ok(payload) => payload,
+        Err(CryptoError::AeadAuthenticationFailed)
+            if open_sync_delta(channel_id, key, receiver, opaque_blob).is_ok() =>
+        {
+            return Err(CryptoError::SyncDeltaOwnSender);
+        }
+        Err(e) => return Err(e),
+    };
+    if payload.sequence <= *last_accepted {
+        return Err(CryptoError::SyncDeltaReplayed {
+            counter: payload.sequence,
+            last_accepted: *last_accepted,
+        });
+    }
+    let skipped = payload.sequence - *last_accepted - 1;
+    *last_accepted = payload.sequence;
+    Ok(AcceptedSyncDelta { payload, skipped })
+}
+
+#[cfg(test)]
+mod sync_delta_tests {
+    use super::*;
+
+    fn delta(sender: SyncSender, sequence: u64) -> SyncDeltaPayloadV1 {
+        SyncDeltaPayloadV1 {
+            sender,
+            sequence,
+            exported_at_unix: 1,
+            upserted_recipes: Vec::new(),
+            deleted_recipe_ids: vec!["r-1".to_string()],
+        }
+    }
+
+    fn seal(key: &SyncChannelKey, sender: SyncSender, sequence: u64) -> Vec<u8> {
+        seal_sync_delta("ch", key, &delta(sender, sequence)).expect("sellar")
+    }
+
+    #[test]
+    fn sync_delta_aad_binds_sender() {
+        let key = SyncChannelKey::generate().expect("clave");
+        let blob = seal(&key, SyncSender::Mobile, 1);
+        assert_eq!(
+            open_sync_delta("ch", &key, SyncSender::Web, &blob),
+            Err(CryptoError::AeadAuthenticationFailed)
+        );
+        assert!(open_sync_delta("ch", &key, SyncSender::Mobile, &blob).is_ok());
+    }
+
+    #[test]
+    fn sync_delta_rejects_replay_reorder_own_and_other_channel() {
+        let key = SyncChannelKey::generate().expect("clave");
+        for receiver in [SyncSender::Web, SyncSender::Mobile] {
+            let first = seal(&key, receiver.peer(), 1);
+            let second = seal(&key, receiver.peer(), 2);
+            let mut last = 0;
+
+            let accepted = accept_sync_delta("ch", &key, receiver, &mut last, &second)
+                .expect("aceptar el segundo");
+            assert_eq!(accepted.skipped, 1);
+            for old in [&second, &first] {
+                assert!(matches!(
+                    accept_sync_delta("ch", &key, receiver, &mut last, old),
+                    Err(CryptoError::SyncDeltaReplayed { .. })
+                ));
+            }
+
+            let own = seal(&key, receiver, 3);
+            assert_eq!(
+                accept_sync_delta("ch", &key, receiver, &mut last, &own),
+                Err(CryptoError::SyncDeltaOwnSender)
+            );
+
+            let next = seal(&key, receiver.peer(), 3);
+            assert_eq!(
+                accept_sync_delta("otro", &key, receiver, &mut last, &next),
+                Err(CryptoError::AeadAuthenticationFailed)
+            );
+            assert_eq!(last, 2, "un delta rechazado no cambia el contador");
+            let accepted = accept_sync_delta("ch", &key, receiver, &mut last, &next)
+                .expect("aceptar el consecutivo");
+            assert_eq!(accepted.skipped, 0);
+        }
+    }
 }

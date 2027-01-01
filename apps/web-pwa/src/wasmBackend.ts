@@ -668,6 +668,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         sequence: number;
         upserted_recipes: Array<{ recipe: RecipeDocV1 }>;
         deleted_recipe_ids: string[];
+        rejected?: boolean;
       };
 
       const deletedSet = new Set(delta.deleted_recipe_ids);
@@ -680,7 +681,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         else this.recipes = [card, ...this.recipes];
       }
       this.lastSyncedSeq = Math.max(this.lastSyncedSeq, item.seq);
-      applied += 1;
+      applied += delta.rejected ? 0 : 1;
     }
 
     if (applied > 0) {
@@ -696,14 +697,14 @@ export class WasmPwaBackend implements RecetarioBackend {
   ): Promise<void> {
     if (!this.linkedChannelId || upserted.length + deletedIds.length === 0) return;
     try {
-      const nextSeq = this.lastSyncedSeq + 1;
       const deltaPayload = {
-        sequence: nextSeq,
         exported_at_unix: Math.floor(Date.now() / 1000),
         upserted_recipes: upserted.map((recipe) => ({ recipe, cover_webp: null })),
         deleted_recipe_ids: deletedIds,
       };
       const opaque = wasm_seal_active_sync_delta(JSON.stringify(deltaPayload));
+      // Guarda el contador antes de enviar para que no se repita tras recargar la página.
+      await this.persistIfConfigured();
       const copy = new Uint8Array(opaque.byteLength);
       copy.set(opaque);
       const resp = await fetch(`/v1/sync/${encodeURIComponent(this.linkedChannelId)}`, {
@@ -717,10 +718,6 @@ export class WasmPwaBackend implements RecetarioBackend {
       if (resp.status === 410) {
         if (await this.revocationIsProven(resp)) await this.logoutAndWipeLocalData();
         return;
-      }
-      if (resp.ok) {
-        const created = (await resp.json()) as { seq: number };
-        this.lastSyncedSeq = Math.max(this.lastSyncedSeq, created.seq);
       }
     } catch {
       // Operación offline tolerante a fallos de red

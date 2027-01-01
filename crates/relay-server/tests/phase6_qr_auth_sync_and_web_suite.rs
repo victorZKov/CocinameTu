@@ -8,7 +8,7 @@ use axum::http::{Request, StatusCode};
 use recetario_crypto::{
     approve_qr_session_from_mobile, decode_base64url, encode_base64url, parse_qr_pairing_uri,
     seal_sync_delta, CryptoError, HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle,
-    SyncDeltaPayloadV1, XWING_PUBLIC_KEY_BYTES,
+    SyncDeltaPayloadV1, SyncSender, XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
@@ -182,6 +182,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
 
     let secret_recipe = secret_grandma_recipe("Paella Valenciana Secreta de Leña");
     let initial_delta = SyncDeltaPayloadV1 {
+        sender: SyncSender::Mobile,
         sequence: 1,
         exported_at_unix: 1_775_000_000,
         upserted_recipes: vec![SharedRecipeBundle {
@@ -308,6 +309,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     // 6. El navegador publica una nueva receta cifrada hacia el canal y prueba persistencia OPFS + zeroize
     let web_recipe = secret_grandma_recipe("Torrijas Caramelizadas de Semana Santa");
     let web_delta = SyncDeltaPayloadV1 {
+        sender: SyncSender::Web,
         sequence: 2,
         exported_at_unix: 1_775_000_120,
         upserted_recipes: vec![SharedRecipeBundle {

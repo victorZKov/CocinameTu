@@ -32,11 +32,12 @@ use x_wing::{
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use qr_pairing::{
-    approve_qr_session_from_mobile, build_qr_pairing_uri, encode_qr_svg_geometry, open_sync_delta,
-    parse_qr_pairing_uri, render_qr_code_svg, seal_sync_delta, verify_revoke_secret,
-    verify_sync_channel_token, MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret,
-    QrSvgGeometry, QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1,
-    VerifiedWebSyncChannel, QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
+    accept_sync_delta, approve_qr_session_from_mobile, build_qr_pairing_uri,
+    encode_qr_svg_geometry, open_sync_delta, parse_qr_pairing_uri, render_qr_code_svg,
+    seal_sync_delta, verify_revoke_secret, verify_sync_channel_token, AcceptedSyncDelta,
+    MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret, QrSvgGeometry,
+    QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1, SyncSender, VerifiedWebSyncChannel,
+    QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
 };
 pub use recetario_domain::{ShareBundleV1, SharedRecipeEntry, SHARE_BUNDLE_VERSION_V1};
 pub use sharing::{
@@ -154,6 +155,12 @@ pub enum CryptoError {
 
     #[error("error de serialización JSON del paquete cifrado: {0}")]
     Serialization(String),
+
+    #[error("el delta de sincronización lo ha creado este mismo dispositivo")]
+    SyncDeltaOwnSender,
+
+    #[error("delta de sincronización repetido o anterior: contador {counter}, ya aceptado {last_accepted}")]
+    SyncDeltaReplayed { counter: u64, last_accepted: u64 },
 }
 
 pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), CryptoError> {

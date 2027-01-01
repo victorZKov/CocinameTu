@@ -254,6 +254,7 @@ impl Database {
         ensure_app_settings_table(&mut self.conn)?;
         ensure_linked_browsers_table(&mut self.conn)?;
         ensure_pending_sync_outbox_table(&mut self.conn)?;
+        ensure_sync_delta_counters_table(&mut self.conn)?;
         ensure_collaborative_mailboxes_table(&mut self.conn)?;
 
         Ok(())
@@ -1470,6 +1471,19 @@ fn ensure_pending_sync_outbox_table(conn: &mut Connection) -> Result<(), DbError
             updated_at INTEGER NOT NULL,
             revision INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (channel_id, recipe_id)
+        );",
+    )?;
+    Ok(())
+}
+
+/// Contadores de los deltas de cada canal: el último enviado por este dispositivo y el último
+/// aceptado del navegador.
+fn ensure_sync_delta_counters_table(conn: &mut Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_delta_counters (
+            channel_id TEXT PRIMARY KEY,
+            last_sent INTEGER NOT NULL,
+            last_accepted INTEGER NOT NULL
         );",
     )?;
     Ok(())

@@ -9,7 +9,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use recetario_crypto::{decode_base64url, SharedRecipeBundle, SyncDeltaPayloadV1};
+use recetario_crypto::{decode_base64url, SharedRecipeBundle, SyncDeltaPayloadV1, SyncSender};
 use recetario_db::ImportConflict;
 use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
@@ -153,6 +153,7 @@ async fn push_web_delta(
     recipes: Vec<RecipeDocV1>,
 ) -> PostSyncDeltaResponse {
     let payload = SyncDeltaPayloadV1 {
+        sender: SyncSender::Web,
         sequence: seq,
         exported_at_unix: 1_735_700_000 + i64::try_from(seq).unwrap_or(0),
         upserted_recipes: recipes
@@ -857,6 +858,11 @@ async fn delta_contains_only_changes_since_last_push() {
     assert_eq!(d4.len(), 1);
     assert_eq!(d4[0].1.upserted_recipes.len(), 1);
     assert_eq!(d4[0].1.upserted_recipes[0].recipe.id, recipe_c.id);
+    assert_eq!(
+        d4[0].1.sequence,
+        d3[0].1.sequence + 1,
+        "un envío sin conexión no consume contador"
+    );
     assert!(d4[0].1.deleted_recipe_ids.is_empty());
 
     destroy_web_session_core();
@@ -1024,4 +1030,130 @@ async fn pairing_fails_when_the_relay_does_not_answer_in_time() {
 
     destroy_web_session_core();
     server.abort();
+}
+
+fn seal_web_delta(recipe: RecipeDocV1) -> Vec<u8> {
+    let json = serde_json::json!({
+        "exported_at_unix": 1_735_700_000,
+        "upserted_recipes": [{ "recipe": recipe, "cover_webp": null }],
+        "deleted_recipe_ids": [],
+    });
+    seal_active_sync_delta_core(&json.to_string()).expect("sellar delta en wasm")
+}
+
+/// Publica un blob tal cual, como puede hacer el servidor al repetirlo o cambiar el orden.
+async fn post_blob(base_url: &str, channel_id: &str, blob: Vec<u8>) {
+    let resp = reqwest::Client::new()
+        .post(format!("{base_url}/v1/sync/{channel_id}"))
+        .header("content-type", "application/octet-stream")
+        .header("x-sync-token", web_sync_token())
+        .body(blob)
+        .send()
+        .await
+        .expect("POST /v1/sync");
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn mobile_rejects_replayed_and_reordered_web_deltas_after_restart() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    destroy_web_session_core();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("cry03-replay-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let mobile = TauriCoreState::open_at_path(db_path.clone(), None).expect("open db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry03-replay").await;
+
+    let first = seal_web_delta(sample_web_recipe(
+        new_uuid_v7(),
+        "Gazpacho",
+        "1 kg de tomate",
+    ));
+    let second = seal_web_delta(sample_web_recipe(
+        new_uuid_v7(),
+        "Ajoblanco",
+        "100 g de ajo",
+    ));
+
+    // El servidor entrega primero el segundo: se acepta y se informa del salto.
+    post_blob(&base_url, &linked.channel_id, second.clone()).await;
+    let pull = mobile.pull_linked_browsers_sync().await.expect("pull 2");
+    assert_eq!((pull.saved_new, pull.skipped_deltas), (1, 1));
+
+    drop(mobile);
+    let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen db");
+
+    // Después entrega el primero y repite el segundo: se descartan los dos sin error.
+    post_blob(&base_url, &linked.channel_id, first).await;
+    post_blob(&base_url, &linked.channel_id, second).await;
+    let pull = reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("pull repetidos");
+    assert_eq!(
+        (pull.saved_new, pull.already_present, pull.skipped_deltas),
+        (0, 0, 0)
+    );
+
+    destroy_web_session_core();
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mobile_ignores_its_own_deltas_and_keeps_its_counter_after_restart() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    destroy_web_session_core();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("cry03-counter-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let mobile = TauriCoreState::open_at_path(db_path.clone(), None).expect("open db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-cry03-counter").await;
+
+    mobile
+        .save_recipe(
+            sample_web_recipe(new_uuid_v7(), "Cocido", "200 g de garbanzos"),
+            SourceType::Manual,
+        )
+        .expect("save 1");
+    mobile.push_pending_sync_deltas().await.expect("push 1");
+    let pull = mobile.pull_linked_browsers_sync().await.expect("pull");
+    assert_eq!(
+        (pull.saved_new, pull.already_present, pull.skipped_deltas),
+        (0, 0, 0)
+    );
+
+    drop(mobile);
+    let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen db");
+    reopened
+        .save_recipe(
+            sample_web_recipe(new_uuid_v7(), "Potaje", "200 g de alubias"),
+            SourceType::Manual,
+        )
+        .expect("save 2");
+    reopened.push_pending_sync_deltas().await.expect("push 2");
+
+    // El navegador abre el snapshot y los dos envíos en orden, sin saltos.
+    let counters: Vec<u64> = fetch_decrypted_deltas(&base_url, &linked.channel_id, 0)
+        .await
+        .into_iter()
+        .map(|(_, delta)| delta.sequence)
+        .collect();
+    assert_eq!(counters, vec![1, 2, 3]);
+
+    destroy_web_session_core();
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }
