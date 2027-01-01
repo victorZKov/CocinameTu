@@ -48,6 +48,7 @@
   let nutrition = $state.raw<NutritionPerServingView | null>(null);
   let goal = $state<SubstitutionGoal | null>(null);
   let suggestions = $state.raw<VariantSuggestionItem[]>([]);
+  let savingVariant = $state(false);
   let sending = $state(false);
   let receiving = $state(false);
 
@@ -251,12 +252,17 @@
   function saveVariant(): void {
     const item = current;
     const chosen = goal;
-    if (!item || !chosen) return;
+    if (!item || !chosen || savingVariant) return;
+    savingVariant = true;
     void attempt('No se ha podido guardar.', async () => {
-      const created = await backend.saveVariantAsNewRecipe(item.doc, chosen, suggestions);
-      await refresh();
-      go({ name: 'recipe', id: created.doc.id });
-      notify('Guardada como receta nueva');
+      try {
+        const created = await backend.saveVariantAsNewRecipe(item.doc, chosen, suggestions);
+        await refresh();
+        go({ name: 'recipe', id: created.doc.id });
+        notify('Guardada como receta nueva');
+      } finally {
+        savingVariant = false;
+      }
     });
   }
 
@@ -391,6 +397,7 @@
             {nutrition}
             selectedGoal={goal}
             {suggestions}
+            {savingVariant}
             onBack={back}
             onServingsChange={(servings) => {
               const doc = current?.doc;

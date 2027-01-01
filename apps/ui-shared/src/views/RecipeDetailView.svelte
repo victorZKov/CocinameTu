@@ -19,6 +19,7 @@
     nutrition: NutritionPerServingView | null;
     selectedGoal: SubstitutionGoal | null;
     suggestions: VariantSuggestionItem[];
+    savingVariant?: boolean;
     onBack: () => void;
     onServingsChange: (servings: number) => void;
     onSelectGoal: (goal: SubstitutionGoal) => void;
@@ -36,6 +37,7 @@
     nutrition,
     selectedGoal,
     suggestions,
+    savingVariant = false,
     onBack,
     onServingsChange,
     onSelectGoal,
@@ -137,7 +139,13 @@
 
   <details>
     <summary>Hacerla sin gluten, con menos grasa…</summary>
-    <VariantSuggestionDrawer {selectedGoal} {suggestions} {onSelectGoal} {onSaveVariant} />
+    <VariantSuggestionDrawer
+      {selectedGoal}
+      {suggestions}
+      {savingVariant}
+      {onSelectGoal}
+      {onSaveVariant}
+    />
   </details>
   <details>
     <summary>Calorías y alérgenos</summary>
