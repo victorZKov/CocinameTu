@@ -70,6 +70,7 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - Los archivos `.cocina` no se abren con doble clic: hay que usar «Importar recetas».
 - En la web, la lista de enlaces activos se pierde al recargar la página.
 - `docker build` no se ha ejecutado tras los cambios del `Dockerfile`.
+- Decisión pendiente sobre OCR en Android (`APP-27`): el SDK `com.google.mlkit:text-recognition` ejecuta el OCR en el dispositivo pero envía datos de diagnóstico y uso a Google; queda por decidir si se mantiene con su declaración en «Seguridad de los datos» de Google Play o si se sustituye en Android por un motor sin telemetría como `ocrs` en Rust.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
 - [ ] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
