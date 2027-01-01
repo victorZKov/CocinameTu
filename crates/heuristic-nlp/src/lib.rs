@@ -6,8 +6,9 @@
 use std::sync::OnceLock;
 
 use recetario_domain::{
-    new_uuid_v7, normalize_search_text, CulinaryRole, Difficulty, DishCategory, DomainError,
-    FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode, StepItem, RECIPE_SCHEMA_VERSION_V1,
+    fit_phase_minutes_to_total, new_uuid_v7, normalize_search_text, CulinaryRole, Difficulty,
+    DishCategory, DomainError, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode, StepItem,
+    RECIPE_SCHEMA_VERSION_V1,
 };
 use recetario_nutrition::{convert_to_grams, FoodCatalogIndex, MeasureUnit};
 use regex::Regex;
@@ -1946,7 +1947,8 @@ fn estimate_prep_and_cook_minutes(
 
     let base_prep = ingredients.len().saturating_add(steps.len()).clamp(5, 35);
     let prep_minutes = u16::try_from(base_prep).unwrap_or(10);
-    (prep_minutes, cook_minutes)
+    // La suma debe caber en el total que admite `RecipeDocV1::validate`.
+    fit_phase_minutes_to_total(prep_minutes, cook_minutes)
 }
 
 fn infer_difficulty(

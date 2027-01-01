@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 use recetario_domain::{
-    new_uuid_v7, normalize_search_text, DishCategory, DomainError, IngredientItem, RecipeDocV1,
-    StepItem, RECIPE_SCHEMA_VERSION_V1,
+    fit_phase_minutes_to_total, new_uuid_v7, normalize_search_text, DishCategory, DomainError,
+    IngredientItem, RecipeDocV1, StepItem, RECIPE_SCHEMA_VERSION_V1,
 };
 use recetario_heuristic_nlp::{
     infer_category_from_recipe, infer_difficulty_from_recipe, infer_flavors_from_ingredients,
@@ -307,6 +307,9 @@ fn convert_schema_org_recipe(
             prep_minutes = u16::try_from(est).unwrap_or(10);
         }
     }
+    // Una receta cuyos dos tiempos suman más de lo que admite `RecipeDocV1::validate` (curados,
+    // fermentaciones) se importa con el mayor de los dos reducido.
+    let (prep_minutes, cook_minutes) = fit_phase_minutes_to_total(prep_minutes, cook_minutes);
 
     let explicit_category = node
         .get("recipeCategory")
@@ -342,6 +345,7 @@ fn convert_schema_org_recipe(
 }
 
 /// Parsea duraciones ISO-8601 de `schema.org` (`PT25M`, `PT1H30M`, `P0DT0H45M0S`, `PT90S`) a minutos.
+/// Una duración de más de 65.535 minutos (unos 45 días) se devuelve como 65.535.
 pub fn parse_iso8601_duration(raw: &str) -> Option<u16> {
     let rx = importer_regexes().ok()?;
     parse_iso8601_inner(raw, rx)

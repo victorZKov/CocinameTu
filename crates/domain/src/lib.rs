@@ -29,6 +29,9 @@ use uuid::Uuid;
 pub const RECIPE_SCHEMA_VERSION_V1: u8 = 1;
 pub const SHARE_BUNDLE_VERSION_V1: u8 = 1;
 pub const MAX_SERVINGS: u8 = 100;
+/// Máximo que pueden sumar `prep_minutes` y `cook_minutes`: el mayor valor que cabe en el `u16`
+/// con el que se lee la columna `total_minutes`.
+pub const MAX_TOTAL_MINUTES: u16 = u16::MAX;
 pub const MAX_FLAVOR_SCORE: u8 = 5;
 pub const MAX_TEMPERATURE_CELSIUS: u16 = 500;
 pub const MAX_COVER_WEBP_BYTES: usize = 220 * 1024;
@@ -61,6 +64,13 @@ pub enum DomainError {
 
     #[error("las raciones deben estar entre 1 y 100 (recibido: {0})")]
     InvalidServings(u8),
+
+    #[error("la preparación ({prep_minutes} min) y la cocción ({cook_minutes} min) suman más de {max_total} minutos")]
+    TotalMinutesOutOfRange {
+        prep_minutes: u16,
+        cook_minutes: u16,
+        max_total: u16,
+    },
 
     #[error("la puntuación de sabor '{dimension}' ({score}) supera el máximo permitido (5)")]
     FlavorScoreOutOfRange { dimension: String, score: u8 },
@@ -635,6 +645,21 @@ pub struct ScaledRecipe {
     pub notices: Vec<String>,
 }
 
+/// Devuelve los tiempos de preparación y cocción ajustados para que sumen como mucho
+/// [`MAX_TOTAL_MINUTES`]: si la suma lo supera, se reduce el mayor de los dos.
+///
+/// Lo usa el código que deduce los tiempos de una página web o de un texto, y la lectura de bases
+/// guardadas antes de que [`RecipeDocV1::validate`] limitase la suma.
+pub fn fit_phase_minutes_to_total(prep_minutes: u16, cook_minutes: u16) -> (u16, u16) {
+    if u32::from(prep_minutes) + u32::from(cook_minutes) <= u32::from(MAX_TOTAL_MINUTES) {
+        (prep_minutes, cook_minutes)
+    } else if prep_minutes >= cook_minutes {
+        (MAX_TOTAL_MINUTES.saturating_sub(cook_minutes), cook_minutes)
+    } else {
+        (prep_minutes, MAX_TOTAL_MINUTES.saturating_sub(prep_minutes))
+    }
+}
+
 impl RecipeDocV1 {
     /// Valida estrictamente todos los invariantes del documento `RecipeDocV1`.
     pub fn validate(&self) -> Result<(), DomainError> {
@@ -650,6 +675,17 @@ impl RecipeDocV1 {
         }
         if self.servings_base == 0 || self.servings_base > MAX_SERVINGS {
             return Err(DomainError::InvalidServings(self.servings_base));
+        }
+        // `total_minutes` se guarda y se lee como `u16`: una suma mayor dejaría la receta guardada
+        // pero imposible de listar.
+        if u32::from(self.prep_minutes) + u32::from(self.cook_minutes)
+            > u32::from(MAX_TOTAL_MINUTES)
+        {
+            return Err(DomainError::TotalMinutesOutOfRange {
+                prep_minutes: self.prep_minutes,
+                cook_minutes: self.cook_minutes,
+                max_total: MAX_TOTAL_MINUTES,
+            });
         }
         self.flavors.validate()?;
 
@@ -1081,6 +1117,50 @@ mod tests {
         let doc = sample_recipe();
         assert_eq!(doc.validate(), Ok(()));
         assert_eq!(doc.slug(), "tortilla-de-patatas-con-pimenton");
+    }
+
+    #[test]
+    fn validate_rejects_total_minutes_overflow() {
+        let mut too_long = sample_recipe();
+        too_long.prep_minutes = 40_000;
+        too_long.cook_minutes = 40_000;
+        assert_eq!(
+            too_long.validate(),
+            Err(DomainError::TotalMinutesOutOfRange {
+                prep_minutes: 40_000,
+                cook_minutes: 40_000,
+                max_total: MAX_TOTAL_MINUTES,
+            })
+        );
+
+        // El límite es la suma: 65.535 minutos repartidos de cualquier forma son válidos.
+        let mut at_limit = sample_recipe();
+        at_limit.prep_minutes = 65_000;
+        at_limit.cook_minutes = 535;
+        assert_eq!(at_limit.validate(), Ok(()));
+        at_limit.cook_minutes = 536;
+        assert!(matches!(
+            at_limit.validate(),
+            Err(DomainError::TotalMinutesOutOfRange { .. })
+        ));
+    }
+
+    #[test]
+    fn fit_phase_minutes_to_total_reduces_the_larger_value() {
+        assert_eq!(fit_phase_minutes_to_total(15, 30), (15, 30));
+        assert_eq!(fit_phase_minutes_to_total(65_000, 535), (65_000, 535));
+        assert_eq!(fit_phase_minutes_to_total(16, 65_520), (16, 65_519));
+        assert_eq!(fit_phase_minutes_to_total(65_535, 10), (65_525, 10));
+        assert_eq!(fit_phase_minutes_to_total(40_000, 40_000), (25_535, 40_000));
+        assert_eq!(fit_phase_minutes_to_total(65_535, 65_535), (0, 65_535));
+
+        for (prep, cook) in [(40_000, 40_000), (65_535, 1), (1, 65_535), (65_535, 65_535)] {
+            let (fitted_prep, fitted_cook) = fit_phase_minutes_to_total(prep, cook);
+            let mut doc = sample_recipe();
+            doc.prep_minutes = fitted_prep;
+            doc.cook_minutes = fitted_cook;
+            assert_eq!(doc.validate(), Ok(()), "({prep}, {cook})");
+        }
     }
 
     #[test]

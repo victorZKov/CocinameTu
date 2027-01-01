@@ -17,10 +17,10 @@ pub use hybrid_search::{
     DEFAULT_MIN_VECTOR_COSINE_SIMILARITY, DEFAULT_RRF_K, VECTOR_BLOB_BYTES, VECTOR_DIMS,
 };
 use recetario_domain::{
-    new_uuid_v7, normalize_search_text, CulinaryRole, CulinarySubstitution, Difficulty,
-    DishCategory, DomainError, ExtractionEngine, FlavorProfile, FlavorWeights, FoodCatalogEntry,
-    IngredientItem, RecipeDocV1, ScalingMode, SourceType, StepItem, SubstitutionGoal,
-    RECIPE_SCHEMA_VERSION_V1,
+    fit_phase_minutes_to_total, new_uuid_v7, normalize_search_text, CulinaryRole,
+    CulinarySubstitution, Difficulty, DishCategory, DomainError, ExtractionEngine, FlavorProfile,
+    FlavorWeights, FoodCatalogEntry, IngredientItem, RecipeDocV1, ScalingMode, SourceType,
+    StepItem, SubstitutionGoal, MAX_TOTAL_MINUTES, RECIPE_SCHEMA_VERSION_V1,
 };
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
@@ -695,10 +695,11 @@ impl Database {
             column: "cook_minutes".to_string(),
             detail: e.to_string(),
         })?;
-        let total_minutes = u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
-            column: "total_minutes".to_string(),
-            detail: e.to_string(),
-        })?;
+        // Fila guardada antes de que `RecipeDocV1::validate` limitase la suma: se ajustan los dos
+        // tiempos para que el documento cargado sea válido y se pueda escalar, compartir, exportar
+        // y volver a guardar.
+        let (prep_minutes, cook_minutes) = fit_phase_minutes_to_total(prep_minutes, cook_minutes);
+        let total_minutes = total_minutes_from_row(total_i64);
         let times_cooked =
             u32::try_from(times_cooked_i64).map_err(|e| DbError::NumericConversion {
                 column: "times_cooked".to_string(),
@@ -885,11 +886,7 @@ impl Database {
             }
 
             let category = DishCategory::from_str(&cat_str)?;
-            let total_minutes =
-                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
-                    column: "total_minutes".to_string(),
-                    detail: e.to_string(),
-                })?;
+            let total_minutes = total_minutes_from_row(total_i64);
             let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
             let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
             let ing_norm = normalize_search_text(&ing_text);
@@ -1096,11 +1093,7 @@ impl Database {
             let bm25_score: f64 = row.get(7)?;
 
             let category = DishCategory::from_str(&cat_str)?;
-            let total_minutes =
-                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
-                    column: "total_minutes".to_string(),
-                    detail: e.to_string(),
-                })?;
+            let total_minutes = total_minutes_from_row(total_i64);
             let flavors: FlavorProfile = serde_json::from_str(&flavor_json)?;
             let dietary_flags: Vec<String> = serde_json::from_str(&dietary_json)?;
             let ing_norm = normalize_search_text(&ing_text);
@@ -1161,11 +1154,7 @@ impl Database {
             let category_str: String = row.get(2)?;
             let total_i64: i64 = row.get(3)?;
             let bm25_score: f64 = row.get(4)?;
-            let total_minutes =
-                u16::try_from(total_i64).map_err(|e| DbError::NumericConversion {
-                    column: "total_minutes".to_string(),
-                    detail: e.to_string(),
-                })?;
+            let total_minutes = total_minutes_from_row(total_i64);
 
             hits.push(FtsSearchHit {
                 recipe_id,
@@ -1247,6 +1236,14 @@ impl Database {
         }
         Ok(steps)
     }
+}
+
+/// Convierte a `u16` el `total_minutes` leído de SQLite. Una base creada antes de que
+/// `RecipeDocV1::validate` limitase la suma de preparación y cocción puede contener filas cuyo total
+/// no cabe en `u16`; se leen como [`MAX_TOTAL_MINUTES`] para que una sola fila no impida listar ni
+/// buscar el resto de recetas.
+fn total_minutes_from_row(total_i64: i64) -> u16 {
+    u16::try_from(total_i64.clamp(0, i64::from(MAX_TOTAL_MINUTES))).unwrap_or(MAX_TOTAL_MINUTES)
 }
 
 fn decode_food_row(row: &rusqlite::Row<'_>) -> Result<FoodCatalogEntry, DbError> {
@@ -1492,6 +1489,79 @@ mod tests {
         assert_eq!(loaded.family_rating, Some(5));
         assert_eq!(loaded.doc.ingredients.len(), 1);
         assert_eq!(loaded.doc.steps.len(), 1);
+    }
+
+    #[test]
+    fn list_and_search_tolerate_legacy_total_minutes_overflow() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let good = sample_doc("Caldo de verduras", None, "2 l de agua");
+        let good_id = good.id.clone();
+        db.save_recipe(&SaveRecipeInput::from_doc(good))
+            .expect("save good recipe");
+        let legacy = sample_doc("Fabada de la tía", None, "500 g de fabes");
+        let legacy_id = legacy.id.clone();
+        db.save_recipe(&SaveRecipeInput::from_doc(legacy))
+            .expect("save legacy recipe");
+
+        // `save_recipe` ya rechaza estos valores: la fila simula una base anterior al límite.
+        db.conn
+            .execute(
+                "UPDATE recipes SET prep_minutes = 40000, cook_minutes = 40000 WHERE id = ?1",
+                params![legacy_id],
+            )
+            .expect("write legacy row");
+
+        let listed = db.list_active_recipes().expect("list with legacy row");
+        assert_eq!(listed.len(), 2);
+
+        let loaded = db
+            .get_recipe(&legacy_id)
+            .expect("query ok")
+            .expect("legacy recipe exists");
+        assert_eq!(loaded.total_minutes, MAX_TOTAL_MINUTES);
+        assert_eq!(loaded.doc.prep_minutes, 25_535);
+        assert_eq!(loaded.doc.cook_minutes, 40_000);
+        assert_eq!(loaded.doc.validate(), Ok(()));
+        // El documento cargado se puede volver a guardar.
+        db.save_recipe(&SaveRecipeInput::from_doc(loaded.doc))
+            .expect("save loaded legacy recipe");
+
+        db.conn
+            .execute(
+                "UPDATE recipes SET prep_minutes = 40000, cook_minutes = 40000 WHERE id = ?1",
+                params![legacy_id],
+            )
+            .expect("write legacy row again");
+        let hits = db.search_recipes_fts("fabada", 10).expect("fts query");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].total_minutes, MAX_TOTAL_MINUTES);
+        assert!(db.get_recipe(&good_id).expect("query ok").is_some());
+    }
+
+    #[test]
+    fn saving_a_recipe_with_total_minutes_overflow_is_rejected() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        db.save_recipe(&SaveRecipeInput::from_doc(sample_doc(
+            "Caldo de verduras",
+            None,
+            "2 l de agua",
+        )))
+        .expect("save good recipe");
+
+        let mut too_long = sample_doc("Fabada de la tía", None, "500 g de fabes");
+        too_long.prep_minutes = 40_000;
+        too_long.cook_minutes = 40_000;
+        let mut shared = SaveRecipeInput::from_doc(too_long.clone());
+        shared.source_type = SourceType::Shared;
+        assert!(matches!(
+            db.import_shared_recipe(&shared, None),
+            Err(DbError::Domain(DomainError::TotalMinutesOutOfRange { .. }))
+        ));
+        assert!(matches!(
+            db.save_recipe(&SaveRecipeInput::from_doc(too_long)),
+            Err(DbError::Domain(DomainError::TotalMinutesOutOfRange { .. }))
+        ));
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
     }
 
     #[test]

@@ -214,7 +214,7 @@ pub struct RecipeDocV1 {
     pub author_note: Option<String>,
     pub servings_base: u8,
     pub prep_minutes: u16,
-    pub cook_minutes: u16,
+    pub cook_minutes: u16, // prep_minutes + cook_minutes <= 65.535; `validate()` rechaza una suma mayor
     pub difficulty: Difficulty,
     pub category: DishCategory,
     pub flavors: FlavorProfile,
