@@ -9,7 +9,9 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use recetario_crypto::{decode_base64url, SharedRecipeBundle, SyncDeltaPayloadV1, SyncSender};
+use recetario_crypto::{
+    decode_base64url, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender,
+};
 use recetario_db::ImportConflict;
 use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
@@ -1300,6 +1302,136 @@ async fn qr_pairing_succeeds_after_biometric_confirmation() {
         .pair_web_qr_via_relay(&base_url, &started.qr_uri, "Navegador")
         .await
         .is_err());
+
+    destroy_web_session_core();
+    server.abort();
+}
+
+/// Relay real que además anota la cabecera `X-Revoke-Secret` de cada `DELETE` que recibe.
+async fn spawn_recording_relay() -> (
+    String,
+    Arc<Mutex<Vec<(String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let deletes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deletes);
+    let router = build_relay_router(RelayAppState::new_in_memory()).layer(middleware::from_fn(
+        move |req: Request, next: Next| {
+            let seen = Arc::clone(&seen);
+            async move {
+                if req.method() == axum::http::Method::DELETE {
+                    let secret = req
+                        .headers()
+                        .get("x-revoke-secret")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock()
+                        .expect("registro de DELETE")
+                        .push((req.uri().path().to_string(), secret));
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (base_url, deletes, server)
+}
+
+/// Registra en el relay una sesión QR como haría el navegador y devuelve el contenido del QR.
+async fn register_web_qr_session(base_url: &str, session_id: &str) -> String {
+    destroy_web_session_core();
+    let started: WasmQrSessionStarted =
+        serde_json::from_str(&begin_qr_web_session_core(session_id).expect("sesión QR Wasm"))
+            .expect("parsear WasmQrSessionStarted");
+    let response = reqwest::Client::new()
+        .post(format!("{base_url}/v1/qr/session"))
+        .json(&CreateQrSessionRequest {
+            session_id: Some(started.session_id.clone()),
+            xwing_pubkey_b64: started.xwing_pubkey_b64.clone(),
+        })
+        .send()
+        .await
+        .expect("POST /v1/qr/session");
+    assert!(response.status().is_success());
+    started.qr_uri
+}
+
+/// Carpeta temporal con la base de datos de una app, que se borra al terminar la prueba.
+struct TempAppDir(std::path::PathBuf);
+
+impl TempAppDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("cocinametu-linked-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("crear carpeta temporal");
+        Self(dir)
+    }
+
+    fn open_app(&self) -> TauriCoreState {
+        TauriCoreState::open_at_path(self.0.join("recetario.sqlite"), None).expect("abrir app")
+    }
+}
+
+impl Drop for TempAppDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn linked_browser_can_be_listed_and_revoked_after_reopening_the_app() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let (base_url, deletes, server) = spawn_recording_relay().await;
+    let app_dir = TempAppDir::new();
+
+    let linked = {
+        let mobile = app_dir.open_app();
+        let qr_uri = register_web_qr_session(&base_url, "qrs-app05-reopen-01").await;
+        mobile
+            .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+            .expect("confirmar vinculación");
+        mobile
+            .pair_web_qr_via_relay(&base_url, &qr_uri, "Firefox Sobremesa")
+            .await
+            .expect("emparejar")
+    };
+    let stored = recetario_db::Database::open(app_dir.0.join("recetario.sqlite"))
+        .expect("abrir base")
+        .list_linked_browsers()
+        .expect("navegadores guardados")
+        .remove(0);
+    let sync_token = SyncChannelKey::from_base64url(&stored.sync_key_b64)
+        .expect("clave de canal")
+        .channel_token_b64(&stored.channel_id);
+
+    let reopened = app_dir.open_app();
+    let listed = reopened.list_linked_browsers().expect("listar");
+    assert_eq!(listed, vec![linked.clone()]);
+
+    let revoked = reopened
+        .revoke_linked_browser_via_relay(&linked.channel_id)
+        .await
+        .expect("revocar");
+    assert!(revoked.revoked);
+
+    assert_eq!(
+        *deletes.lock().expect("registro de DELETE"),
+        vec![(
+            format!("/v1/sync/{}", linked.channel_id),
+            stored.revoke_secret_b64
+        )]
+    );
+    let gone = reqwest::Client::new()
+        .get(format!("{base_url}/v1/sync/{}", linked.channel_id))
+        .header("x-sync-token", sync_token.as_str())
+        .send()
+        .await
+        .expect("GET tras revocar");
+    assert_eq!(gone.status(), reqwest::StatusCode::GONE);
 
     destroy_web_session_core();
     server.abort();

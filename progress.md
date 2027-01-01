@@ -92,6 +92,7 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 Ocultado porque no funcionaba: precio de imprenta y copia en un NAS.
 Buzón familiar colaborativo (`APP-26`): la app nativa persiste en SQLite la semilla privada `X-Wing` de 32 bytes y el `owner_token` de confirmación, protege los buzones ya creados frente a registros repetidos o fallos de red, recoge y descifra los envíos paginados sin bloquear ante sobres ilegibles, y confirma el borrado en el servidor tras guardar o descartar cada receta.
 Sincronización bidireccional con navegadores vinculados (`/v1/sync/{channel_id}`): el móvil publica deltas diferenciales (altas, ediciones, importaciones y borrados con cola persistente en SQLite ante caídas de red) y descarga los cambios hechos en la web sin sobrescribir conflictos en silencio.
+Los navegadores vinculados, con la clave del canal y el secreto de revocación, se guardan en SQLite: después de cerrar la app siguen en la lista y se pueden revocar.
 
 ### Fase 8: Dictado de Recetas por Voz (`SPEC.md` §6.6, `UI_SPEC.md` §7)
 - [x] `SourceType::VoiceDictation`, tipos de transcripción y borrador de dictado recuperable en `crates/domain` y `crates/db`
