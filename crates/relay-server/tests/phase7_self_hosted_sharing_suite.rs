@@ -1272,3 +1272,153 @@ async fn phase7_in_memory_backend_keeps_same_revocation_hint_and_purge_semantics
     );
     upload_share(&app, "", &opaque_blob(1000, 5)).await;
 }
+
+#[tokio::test]
+async fn phase7_orphan_blob_without_index_row_is_removed_by_purge() {
+    let relay = disk_relay("orphan-cleanup", GIB);
+    let live_share = upload_share(&relay.app, "?ttl_seconds=86400", &opaque_blob(300, 1)).await;
+
+    // 1. Blob de enlace huérfano (sin fila en index.sqlite)
+    let orphan_share = relay
+        .data_dir
+        .join("shares")
+        .join("ab")
+        .join("ab000000000000000000000000000001.bin");
+    fs::create_dir_all(orphan_share.parent().expect("dir")).expect("crear shard");
+    fs::write(&orphan_share, vec![0x11_u8; 512]).expect("escribir blob huérfano");
+
+    // 2. Sobre de buzón huérfano + pubkey.bin legítima que NO debe borrarse
+    let box_dir = relay.data_dir.join("mailboxes").join("box-orphan-test");
+    let orphan_item = box_dir.join("items").join("item-orphan-01.bin");
+    fs::create_dir_all(orphan_item.parent().expect("dir")).expect("crear items");
+    fs::write(box_dir.join("pubkey.bin"), [0x22_u8; 1216]).expect("escribir pubkey");
+    fs::write(&orphan_item, [0x33_u8; 256]).expect("escribir sobre huérfano");
+
+    // 3. PDF de imprenta huérfano
+    let orphan_pdf = relay
+        .data_dir
+        .join("print")
+        .join("order-orphan-01")
+        .join("interior.pdf");
+    fs::create_dir_all(orphan_pdf.parent().expect("dir")).expect("crear pedido");
+    fs::write(&orphan_pdf, b"%PDF-1.4\nhuerfano").expect("escribir pdf huérfano");
+    let pdf_len = fs::metadata(&orphan_pdf).expect("meta pdf").len();
+
+    let now = current_unix_seconds();
+    let report = relay
+        .storage
+        .purge_expired(now + 4_000)
+        .expect("purga con conciliación");
+    assert!(report.removed_anything());
+    assert_eq!(report.orphan_files_removed, 3);
+    assert_eq!(report.orphan_bytes_freed, 512 + 256 + pdf_len);
+    assert_eq!(report.failed_removals, 0);
+
+    assert!(!orphan_share.exists());
+    assert!(!orphan_item.exists());
+    assert!(!orphan_pdf.exists());
+    assert!(share_path(&relay.data_dir, &live_share.id).exists());
+    assert!(box_dir.join("pubkey.bin").exists());
+}
+
+#[tokio::test]
+async fn phase7_recent_file_without_row_is_kept() {
+    let relay = disk_relay("orphan-recent", GIB);
+
+    let recent_share = relay
+        .data_dir
+        .join("shares")
+        .join("cd")
+        .join("cd000000000000000000000000000002.bin");
+    fs::create_dir_all(recent_share.parent().expect("dir")).expect("crear shard");
+    fs::write(&recent_share, [0x44_u8; 400]).expect("escribir blob reciente");
+
+    let recent_item = relay
+        .data_dir
+        .join("mailboxes")
+        .join("box-recent")
+        .join("items")
+        .join("item-recent.bin");
+    fs::create_dir_all(recent_item.parent().expect("dir")).expect("crear items");
+    fs::write(&recent_item, [0x55_u8; 200]).expect("escribir sobre reciente");
+
+    let recent_pdf = relay
+        .data_dir
+        .join("print")
+        .join("order-recent")
+        .join("cover.pdf");
+    fs::create_dir_all(recent_pdf.parent().expect("dir")).expect("crear pedido");
+    fs::write(&recent_pdf, b"%PDF-1.4\nreciente").expect("escribir pdf reciente");
+
+    let now = current_unix_seconds();
+    let report = relay
+        .storage
+        .purge_expired(now + 120)
+        .expect("purga reciente");
+    assert_eq!(report.orphan_files_removed, 0);
+    assert_eq!(report.orphan_bytes_freed, 0);
+    assert!(recent_share.exists());
+    assert!(recent_item.exists());
+    assert!(recent_pdf.exists());
+}
+
+#[test]
+fn phase7_legacy_json_files_are_reported_not_deleted() {
+    let data_dir = temp_dir("legacy-json");
+    let legacy_path = data_dir.join("shares").join("0123abcd.json");
+    fs::create_dir_all(legacy_path.parent().expect("dir")).expect("crear shares");
+    let legacy_payload = br#"{"ciphertext":"legacy-pre-phase7"}"#;
+    fs::write(&legacy_path, legacy_payload).expect("escribir json heredado");
+
+    let storage = FilesystemBlindStorage::with_max_total_bytes(&data_dir, GIB)
+        .expect("abrir almacén con fichero heredado");
+    let legacy_report = storage.scan_legacy_files();
+    assert_eq!(legacy_report.file_count, 1);
+    assert_eq!(legacy_report.total_bytes, legacy_payload.len() as u64);
+
+    let purge_report = storage
+        .purge_expired(current_unix_seconds() + 10_000)
+        .expect("purgar almacén con legado");
+    assert_eq!(purge_report.orphan_files_removed, 0);
+    assert!(legacy_path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::net::{TcpListener, TcpStream};
+        use std::process::{Command, Stdio};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("puerto libre");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let child = Command::new(env!("CARGO_BIN_EXE_recetario-relay-server"))
+            .env("RELAY_BIND_ADDR", addr.to_string())
+            .env("RELAY_DATA_DIR", &data_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("arrancar relay con fichero heredado");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status();
+        let output = child.wait_with_output().expect("esperar salida del relay");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("1 ficheros")
+                && stderr.contains(&format!("{} bytes", legacy_payload.len())),
+            "el arranque no mencionó el fichero heredado en stderr:\n{stderr}"
+        );
+        assert!(legacy_path.exists(), "el fichero heredado no debe borrarse");
+    }
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

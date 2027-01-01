@@ -40,8 +40,8 @@ pub use qr_sync::{
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
-    InMemoryBlindStorage, MailboxItemWire, PrintFileKind, PrintOrderRecord, PurgeReport,
-    SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
+    InMemoryBlindStorage, LegacyFilesReport, MailboxItemWire, PrintFileKind, PrintOrderRecord,
+    PurgeReport, SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
     DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
 };
 pub use web_static::{GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME};
@@ -317,11 +317,13 @@ pub fn spawn_periodic_purge(
                 Ok(Ok(report)) => {
                     if report.removed_anything() || report.failed_removals > 0 {
                         println!(
-                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} bytes liberados, {} borrados fallidos",
+                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
                             report.shares_removed,
                             report.mailbox_items_removed,
                             report.print_orders_removed,
                             report.stale_temp_files_removed,
+                            report.orphan_files_removed,
+                            report.orphan_bytes_freed,
                             report.bytes_freed,
                             report.failed_removals
                         );
