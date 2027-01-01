@@ -1032,6 +1032,20 @@ fn migrate_mailbox_activity_column(conn: &Connection) -> Result<(), StorageError
     Ok(())
 }
 
+/// Da una última actividad a los buzones que tienen la columna a 0.
+///
+/// Ocurre cuando un servidor anterior a `last_activity_at` registra buzones sobre un índice ya
+/// migrado (por ejemplo, al volver a la versión anterior y actualizar después): su `INSERT` no
+/// nombra la columna y queda el valor por defecto. Sin esta corrección la purga los borraría
+/// como si llevaran sin actividad desde 1970. Reciben su fecha de registro.
+fn backfill_mailbox_activity(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute(
+        "UPDATE mailboxes SET last_activity_at = created_at WHERE last_activity_at < created_at",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Almacén autoalojado en el disco local del servidor (`SHARING_SPEC.md` §4):
 ///
 /// ```text
@@ -1075,6 +1089,7 @@ impl FilesystemBlindStorage {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(INDEX_SCHEMA_SQL)?;
         migrate_mailbox_activity_column(&conn)?;
+        backfill_mailbox_activity(&conn)?;
         conn.execute_batch(MAILBOX_ACTIVITY_INDEX_SQL)?;
 
         let store = Self {

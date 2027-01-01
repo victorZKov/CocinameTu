@@ -507,3 +507,51 @@ fn index_without_last_activity_column_is_migrated() {
     assert_eq!(report.mailboxes_removed, 2);
     assert!(!data_dir.join("mailboxes/buzon-antiguo").exists());
 }
+
+#[test]
+fn mailbox_registered_by_older_server_on_migrated_index_keeps_its_registration_date() {
+    let guard = TempDir(temp_data_dir("version_anterior"));
+    let data_dir = guard.0.clone();
+    let index_path = data_dir.join("index.sqlite");
+
+    // El servidor actual crea el índice, con la columna `last_activity_at`.
+    drop(FilesystemBlindStorage::new(&data_dir).expect("crear almacén"));
+
+    // Un servidor anterior registra un buzón: su `INSERT` no nombra la columna nueva.
+    fs::create_dir_all(data_dir.join("mailboxes/buzon-intermedio/items")).expect("directorios");
+    fs::write(
+        data_dir.join("mailboxes/buzon-intermedio/pubkey.bin"),
+        pubkey(6),
+    )
+    .expect("clave");
+    {
+        let conn = rusqlite::Connection::open(&index_path).expect("abrir índice");
+        conn.execute(
+            "INSERT INTO mailboxes (box_id, pubkey_bytes, created_at, owner_token_hash)
+             VALUES ('buzon-intermedio', ?1, ?2, NULL)",
+            rusqlite::params![XWING_PUBLIC_KEY_BYTES as i64, T0],
+        )
+        .expect("fila del buzón");
+    }
+    assert_eq!(last_activity(&index_path, "buzon-intermedio"), 0);
+
+    // Al abrir de nuevo con el servidor actual, el buzón cuenta como activo desde su registro.
+    let storage = FilesystemBlindStorage::new(&data_dir)
+        .expect("abrir almacén")
+        .with_mailbox_retention(retention(DEFAULT_MAX_MAILBOXES));
+    assert_eq!(last_activity(&index_path, "buzon-intermedio"), T0);
+    let report = storage
+        .purge_expired(T0 + INACTIVITY_SECONDS - 1)
+        .expect("purga");
+    assert_eq!(report.mailboxes_removed, 0);
+    assert_eq!(
+        storage
+            .get_mailbox_pubkey("buzon-intermedio")
+            .expect("clave pública"),
+        Some(pubkey(6))
+    );
+    let report = storage
+        .purge_expired(T0 + INACTIVITY_SECONDS + 1)
+        .expect("purga");
+    assert_eq!(report.mailboxes_removed, 1);
+}
