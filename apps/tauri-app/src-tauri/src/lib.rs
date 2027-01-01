@@ -242,8 +242,9 @@ struct LinkedBrowserRecord {
 }
 
 /// Estado centralizado en Rust del contenedor Tauri v2.
+#[derive(Clone)]
 pub struct TauriCoreState {
-    inner: CoreCell,
+    inner: Arc<CoreCell>,
 }
 
 /// Datos de la aplicación. Mientras está cerrada con huella, cara o código, nadie puede leerlos.
@@ -387,7 +388,7 @@ impl TauriCoreState {
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
 
         Ok(Self {
-            inner: CoreCell::new(CoreInner {
+            inner: Arc::new(CoreCell::new(CoreInner {
                 db,
                 catalog_index,
                 substitutions,
@@ -403,7 +404,7 @@ impl TauriCoreState {
                 last_mailbox_invite: None,
                 relay_base_url: DEFAULT_RELAY_BASE_URL.to_string(),
                 pending_imports: Vec::new(),
-            }),
+            })),
         })
     }
 
@@ -1833,6 +1834,16 @@ pub mod commands {
         TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
     };
 
+    async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
+    where
+        F: FnOnce() -> Result<T, TauriBoundaryError> + Send + 'static,
+        T: Send + 'static,
+    {
+        tauri::async_runtime::spawn_blocking(f)
+            .await
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+    }
+
     #[tauri::command]
     pub fn cmd_list_recipes(
         state: State<'_, TauriCoreState>,
@@ -1964,17 +1975,21 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_compile_book_pdfs<R: Runtime>(
+    pub async fn cmd_compile_book_pdfs<R: Runtime>(
         app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         spec: BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
     ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
-        state.compile_book_pdfs_cmd_with_assistant(
-            &spec,
-            chapters_override,
-            Some(app.local_ai().assistant()),
-        )
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || {
+            core.compile_book_pdfs_cmd_with_assistant(
+                &spec,
+                chapters_override,
+                Some(app.local_ai().assistant()),
+            )
+        })
+        .await
     }
 
     #[tauri::command]
@@ -2008,11 +2023,12 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_export_encrypted_backup(
+    pub async fn cmd_export_encrypted_backup(
         state: State<'_, TauriCoreState>,
         passphrase: Option<String>,
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
-        state.export_encrypted_backup(passphrase)
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || core.export_encrypted_backup(passphrase)).await
     }
 
     #[tauri::command]
