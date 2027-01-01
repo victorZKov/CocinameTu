@@ -1,14 +1,17 @@
 <script lang="ts">
-  import { AppShell } from '@recetario/ui-shared';
+  import { AppShell, prepareCoverForSharing, userMessage } from '@recetario/ui-shared';
+  import { downloadBase64File } from './browserDownload.js';
+  import EphemeralBanner from './components/EphemeralBanner.svelte';
   import SiteFooter from './components/SiteFooter.svelte';
   import SiteHeader from './components/SiteHeader.svelte';
   import WebSettings from './components/WebSettings.svelte';
+  import { handleEphemeralBeforeUnload, shouldWarnBeforeUnload } from './ephemeralSession.js';
   import LegalView from './routes/LegalView.svelte';
   import PublicLandingView from './routes/PublicLandingView.svelte';
   import PublicMailboxSubmitView from './routes/PublicMailboxSubmitView.svelte';
   import PublicShareViewerView from './routes/PublicShareViewerView.svelte';
   import TechnicalView from './routes/TechnicalView.svelte';
-  import { WasmPwaBackend } from './wasmBackend.js';
+  import { WasmPwaBackend, type WebVaultState } from './wasmBackend.js';
 
   type Route =
     | { kind: 'landing' | 'app' | 'technical' | 'mailbox' | 'privacy' | 'legal' | 'invalid' }
@@ -61,6 +64,9 @@
   let route = $state.raw<Route>(readRoute());
   /** Al traer las recetas del móvil se vuelve a montar la aplicación para que las lea. */
   let loads = $state(0);
+  let vaultState = $state<WebVaultState>(backend.getVaultState());
+  let ephemeralActionBusy = $state(false);
+  let ephemeralActionError = $state('');
 
   function go(path: string): void {
     history.pushState({}, '', path);
@@ -68,8 +74,78 @@
     window.scrollTo(0, 0);
   }
 
+  async function enableRememberFromBanner(): Promise<void> {
+    if (ephemeralActionBusy) return;
+    ephemeralActionBusy = true;
+    ephemeralActionError = '';
+    try {
+      await backend.setPersistenceMode('remember_encrypted');
+    } catch (err) {
+      ephemeralActionError = userMessage(
+        err,
+        'No se ha podido activar el guardado en este equipo.',
+      );
+    } finally {
+      ephemeralActionBusy = false;
+    }
+  }
+
+  async function exportRecipesFromBanner(): Promise<void> {
+    if (ephemeralActionBusy) return;
+    ephemeralActionBusy = true;
+    ephemeralActionError = '';
+    try {
+      const recipes = await backend.listRecipes();
+      if (recipes.length === 0) {
+        ephemeralActionError = 'Todavía no hay recetas para exportar.';
+        return;
+      }
+      const covers: Record<string, string> = {};
+      for (const recipe of recipes) {
+        if (!recipe.cover_data_url) continue;
+        const reduced = await prepareCoverForSharing(recipe.cover_data_url);
+        if (reduced) covers[recipe.doc.id] = reduced;
+      }
+      const exported = await backend.exportCocinaFile(
+        {
+          recipe_ids: recipes.map((recipe) => recipe.doc.id),
+          bundle_title: 'Copia de mis recetas',
+          shared_by: null,
+          covers,
+        },
+        null,
+      );
+      if (exported.bytes_b64) {
+        downloadBase64File(
+          exported.filename,
+          exported.bytes_b64,
+          'application/vnd.cocinametu.bundle',
+        );
+      }
+    } catch (err) {
+      ephemeralActionError = userMessage(err, 'No se ha podido exportar la copia de recetas.');
+    } finally {
+      ephemeralActionBusy = false;
+    }
+  }
+
   $effect(() => {
     document.title = titles[route.kind];
+  });
+
+  $effect(() => {
+    vaultState = backend.getVaultState();
+    return backend.subscribeState((next) => {
+      vaultState = next;
+    });
+  });
+
+  $effect(() => {
+    if (!shouldWarnBeforeUnload(vaultState)) return;
+    window.addEventListener('beforeunload', handleEphemeralBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleEphemeralBeforeUnload);
+    };
   });
 
   $effect(() => {
@@ -86,6 +162,15 @@
 </script>
 
 {#if route.kind === 'app'}
+  {#if vaultState.persistenceMode === 'ephemeral_ram'}
+    <EphemeralBanner
+      recipeCount={vaultState.recipeCount}
+      busy={ephemeralActionBusy}
+      error={ephemeralActionError}
+      onEnableRemember={() => void enableRememberFromBanner()}
+      onExport={() => void exportRecipesFromBanner()}
+    />
+  {/if}
   {#key loads}
     <AppShell {backend}>
       {#snippet extraSettings()}
