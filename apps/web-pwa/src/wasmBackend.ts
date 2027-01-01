@@ -269,6 +269,7 @@ export interface WebVaultState {
   persistenceMode: WebPersistenceMode;
   recipeCount: number;
   vaultCorruptOrUnreadable: boolean;
+  lastPersistError: string | null;
 }
 
 export interface WasmPwaBackendDeps {
@@ -320,6 +321,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   private readonly deps: WasmPwaBackendDeps;
   private vaultCorruptOrUnreadable = false;
   private unreadableVaultBytes: Uint8Array | null = null;
+  private lastPersistError: string | null = null;
   /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
   /** Enlaces creados en esta sesión, el más reciente primero. No se guardan al cerrar la página. */
@@ -365,6 +367,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       persistenceMode: this.persistenceMode,
       recipeCount: this.recipes.length,
       vaultCorruptOrUnreadable: this.vaultCorruptOrUnreadable,
+      lastPersistError: this.lastPersistError,
     };
   }
 
@@ -397,10 +400,20 @@ export class WasmPwaBackend implements RecetarioBackend {
         'Hay una bóveda cifrada anterior que no se puede abrir. Descarga una copia o restablécela con confirmación antes de cambiar de modo.',
       );
     }
+    const previousMode = this.persistenceMode;
     this.persistenceMode = nextMode;
-    if (nextMode === 'ephemeral_ram') await this.deps.wipeSavedRecipes();
+    if (nextMode === 'ephemeral_ram') {
+      await this.deps.wipeSavedRecipes();
+      this.lastPersistError = null;
+    }
+    try {
+      await this.persistIfConfigured();
+    } catch (err) {
+      this.persistenceMode = previousMode;
+      this.notifyState();
+      throw err;
+    }
     this.deps.savePersistenceMode(nextMode);
-    await this.persistIfConfigured();
     this.notifyState();
   }
 
@@ -427,6 +440,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.deps.wipeSavedRecipes();
     this.vaultCorruptOrUnreadable = false;
     this.unreadableVaultBytes = null;
+    this.lastPersistError = null;
     this.initialized = true;
     await this.persistIfConfigured();
     this.notifyState();
@@ -476,6 +490,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     }
     this.vaultCorruptOrUnreadable = false;
     this.unreadableVaultBytes = null;
+    this.lastPersistError = null;
     this.notifyState();
   }
 
@@ -486,9 +501,21 @@ export class WasmPwaBackend implements RecetarioBackend {
       const token = this.deps.getOrCreateDeviceWrapToken();
       const encrypted = this.deps.sealDeviceVault(token, JSON.stringify(this.recipes));
       await this.deps.writeEncryptedVaultBytes(encrypted);
+      this.lastPersistError = null;
+      this.notifyState();
     } catch {
-      // Ignorar si OPFS/IndexedDB no están disponibles
+      const message =
+        'No se han podido guardar tus recetas en el almacenamiento de este navegador. El cambio sigue solo en memoria.';
+      this.lastPersistError = message;
+      this.notifyState();
+      throw new Error(message);
     }
+  }
+
+  clearPersistError(): void {
+    if (this.lastPersistError === null) return;
+    this.lastPersistError = null;
+    this.notifyState();
   }
 
   private buildRecipeCard(docJson: string): RecipeCardItem {
@@ -674,6 +701,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     this.recipes = [];
     this.vaultCorruptOrUnreadable = false;
     this.unreadableVaultBytes = null;
+    this.lastPersistError = null;
     this.localShares.clear();
     this.shareLinks = [];
     this.pendingImports.clear();
