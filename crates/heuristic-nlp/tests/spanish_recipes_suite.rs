@@ -789,3 +789,77 @@ fn end_to_end_twenty_spanish_recipes_ocr_nutrition_scaling_and_fts5() {
         .expect("fts bizcocho");
     assert_eq!(hits_limon.len(), 1);
 }
+
+#[test]
+fn short_title_with_servings_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Paella de domingo (6 personas)\nIngredientes:\n- 500 g de arroz\n- 1 pollo troceado\n- 2 tomates\nPreparación:\n1. Sofreír el pollo 10 minutos.\n2. Añadir el arroz y cocer 18 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.title, "Paella de domingo");
+    assert_eq!(doc.servings_base, 6);
+}
+
+#[test]
+fn title_para_n_personas_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Lentejas para 4 personas\nIngredientes:\n- 300 g de lentejas\nPreparación:\n1. Cocer 40 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert!(doc.title.starts_with("Lentejas"), "título: {:?}", doc.title);
+    assert_eq!(doc.servings_base, 4);
+}
+
+#[test]
+fn short_step_mentioning_servings_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Flan de huevo\nIngredientes:\n- 4 huevos\n- 500 ml de leche\nPreparación:\nBatir los huevos con la leche.\nRepartir en 4 raciones.\nHornear 40 minutos al baño maría.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 3);
+    assert!(doc
+        .steps
+        .iter()
+        .any(|s| s.instruction.contains("4 raciones")));
+}
+
+#[test]
+fn short_titles_with_servings_in_spanish_recipes_suite() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+
+    let cases = [
+        (
+            "Paella valenciana (4 personas)\nIngredientes:\n- 400 g de arroz bomba\n- 300 g de pollo\n- 1 tomate maduro\nPreparación:\n1. Sofreír el pollo 15 min.\n2. Cocer el arroz 18 min.",
+            "Paella valenciana",
+            4,
+        ),
+        (
+            "Tortilla francesa (2 personas)\nIngredientes:\n- 4 huevos\n- 1 cda de AOVE\n- 1 pizca de sal\nPreparación:\n1. Batir los huevos con sal.\n2. Cuajar en sartén 2 min.",
+            "Tortilla francesa",
+            2,
+        ),
+        (
+            "Gazpacho fresco (5 personas)\nPara 5 comensales\nIngredientes:\n- 1 kg de tomates\n- 1 pepino\n- 1 diente de ajo\nPreparación:\n1. Triturar todo 3 min.",
+            "Gazpacho fresco",
+            5,
+        ),
+        (
+            "Pisto manchego\nPara 6 comensales\nIngredientes:\n- 2 calabacines\n- 2 pimientos verdes\n- 3 tomates\nPreparación:\n1. Pochar las verduras 25 min.",
+            "Pisto manchego",
+            6,
+        ),
+    ];
+
+    for (raw, expected_title, expected_servings) in cases {
+        let doc = parse_ocr_recipe(raw, &catalog).expect("receta corta válida");
+        assert_eq!(doc.title, expected_title);
+        assert_eq!(doc.servings_base, expected_servings);
+        assert!(doc.validate().is_ok());
+    }
+}
