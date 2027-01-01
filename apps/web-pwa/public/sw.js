@@ -15,13 +15,21 @@ self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
 
+// La primera versión de la web servía siempre la portada guardada. Quien la tenga abierta pasa a la nueva
+// sin hacer nada: se recarga una vez.
+const FIRST_CACHE = 'cocinametu-offline-v1';
+
+async function activate() {
+  const keys = await caches.keys();
+  await Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)));
+  await self.clients.claim();
+  if (!keys.includes(FIRST_CACHE)) return;
+  const pages = await self.clients.matchAll({ type: 'window' });
+  for (const page of pages) page.navigate(page.url).catch(() => undefined);
+}
+
 self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  event.waitUntil(activate());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -32,7 +40,6 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate' && !url.pathname.startsWith('/descargas/')) {
     event.respondWith(
-      // `no-cache`: el servidor anterior dejaba que el navegador guardase las páginas mucho tiempo.
       fetch(req, { cache: 'no-cache' })
         .then((resp) => {
           // Los enlaces de recetas (`/s/…`) llevan etiquetas propias: no se guardan como página común.
