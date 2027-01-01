@@ -101,7 +101,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 ## 6. Web `cocinametu.es`
 
 1. **Portada `/`. Tiene un único objetivo: que se instale la aplicación.** La página sigue una sola receta:
-   * *«Cuenta tu receta en voz alta y queda escrita»*, con el botón de instalar y `SpokenRecipe.svelte`: lo que se dice y lo que la aplicación escribe, sobre un mantel de cuadros. Lo propuesto va en amarillo. Empieza cuando se ve en pantalla, y cada línea se escribe al nombrarla. En el móvil las dos cajas tienen que caber a la vez en 600 px de alto. `web_home_example.rs` comprueba que el motor escribe exactamente eso.
+   * *«Cuenta tu receta en voz alta y queda escrita»*, con el botón de instalar y `SpokenRecipe.svelte`: lo que se dice y lo que la aplicación escribe, sobre un mantel de cuadros. Lo propuesto va en amarillo. Empieza cuando se ve en pantalla, y cada línea se escribe al nombrarla. En el móvil el orden es título, demostración y botón de instalar; los tres tienen que caber en la primera pantalla de 412 × 732 y la demostración completa en la de 390 × 664. La explicación va después del botón. `web_home_example.rs` comprueba que el motor escribe exactamente eso.
    * La foto a la libreta, las personas (`PeopleDemo.svelte`, que calcula con el motor en Wasm), cocinar paso a paso, enviarla y el libro. Cierra con preguntas y otra vez el botón de instalar.
    * No se anuncia nada que la aplicación no haga. Las condiciones del dictado están en las preguntas.
 

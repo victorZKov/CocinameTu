@@ -59,11 +59,11 @@
     <section class="hero">
       <div class="hero-text">
         <h1>Cuenta tu receta en voz alta y queda escrita</h1>
-        <p class="big">
+        <p class="big about">
           CocinameTu guarda en el móvil las recetas de tu familia. Tú las cuentas y la aplicación
           las ordena.
         </p>
-        <InstallApp onTry={() => onGo('/app')} />
+        <div class="get"><InstallApp onTry={() => onGo('/app')} /></div>
         <p class="promise">Gratis, sin publicidad y sin registrarse.</p>
       </div>
       <div class="cloth"><SpokenRecipe /></div>
@@ -424,6 +424,38 @@
     padding: clamp(1.5rem, 5vw, 2.6rem);
     border-radius: var(--radius-bento);
     background: var(--bg-canvas);
+  }
+
+  /* En el móvil, título, demostración y botón de instalar caben en la primera pantalla. */
+  @media (max-width: 859px) {
+    .hero {
+      gap: 0.9rem;
+    }
+
+    .hero-text {
+      display: contents;
+    }
+
+    .hero-text > * {
+      order: 2;
+      margin-inline: var(--side);
+    }
+
+    .hero h1 {
+      order: 0;
+      font-size: clamp(1.6rem, 7.6vw, 3.4rem);
+      line-height: 1.04;
+      text-wrap: balance;
+    }
+
+    .cloth {
+      order: 1;
+      padding: 0.8rem 0.7rem;
+    }
+
+    .about {
+      order: 3;
+    }
   }
 
   @media (min-width: 860px) {

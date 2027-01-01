@@ -57,14 +57,11 @@
         Instalar desde la App Store
       </a>
     {:else}
-      <p class="soon">La aplicación para iPhone llegará pronto a la App Store.</p>
-      <p>
-        Mientras, puedes escribir y cocinar tus recetas en la versión web. Para dictar, hacer fotos a
-        las recetas y preparar el libro hace falta la aplicación.
-      </p>
+      <p class="soon">Para iPhone, pronto en la App Store.</p>
       <button type="button" class="btn-pill btn-neutral main-action" onclick={onTry}>
         Usar la versión web
       </button>
+      <p>Mientras llega, aquí puedes escribir tus recetas y cocinar con ellas, pero no dictarlas.</p>
     {/if}
     {@render androidLink()}
   {:else}

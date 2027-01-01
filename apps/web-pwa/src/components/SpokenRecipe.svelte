@@ -85,7 +85,9 @@
       </li>
     </ol>
     <p class={['key', { off: heard < END }]}>
-      <span class="mark">En amarillo</span>, lo que no dijiste: te lo propone y tú decides.
+      <span class="mark">En amarillo</span>, lo que no dijiste<span class="more"
+        >: te lo propone y tú decides</span
+      >.
     </p>
   </figure>
   <button type="button" class={['again-button', { off: heard < END }]} onclick={play}>
@@ -254,19 +256,24 @@
   /* En el móvil las dos cajas caben a la vez en la pantalla. De lo dicho se ven las últimas
      líneas, como en un subtítulo, y la receta se va llenando debajo. */
   @media (max-width: 859px) {
+    .demo {
+      position: relative;
+    }
+
     .said {
-      inline-size: 96%;
-      padding: 0.7rem 1rem 0.9rem;
+      inline-size: 97%;
+      padding: 0.45rem 0.9rem 0.6rem;
     }
 
     blockquote {
       display: flex;
       flex-direction: column;
       justify-content: flex-end;
-      block-size: 4.5em;
-      margin-block-start: 0.2rem;
+      block-size: 2.9em;
+      margin-block-start: 0;
       overflow: hidden;
       font-size: 1.1rem;
+      line-height: 1.45;
     }
 
     .said .off {
@@ -274,13 +281,13 @@
     }
 
     .written {
-      inline-size: 96%;
-      padding: 1.4rem 1rem 1rem;
+      inline-size: 97%;
+      padding: 1.1rem 0.9rem 0.7rem;
     }
 
     h3 {
       margin-block-start: 0;
-      font-size: 1.65rem;
+      font-size: 1.45rem;
     }
 
     ul {
@@ -290,8 +297,9 @@
 
     ul,
     ol {
-      margin-block-start: 0.6rem;
+      margin-block-start: 0.35rem;
       font-size: 1rem;
+      line-height: 1.4;
     }
 
     ol {
@@ -299,8 +307,23 @@
     }
 
     .key {
-      margin-block-start: 0.6rem;
+      margin-block-start: 0.35rem;
       font-size: 0.95rem;
+    }
+
+    .more {
+      display: none;
+    }
+
+    /* Dentro de la caja negra, para no alargar la demostración. */
+    .again-button {
+      position: absolute;
+      inset: 0 3% auto auto;
+      z-index: 2;
+      margin: 0;
+      background: none;
+      color: #fff;
+      text-decoration: underline;
     }
   }
 
