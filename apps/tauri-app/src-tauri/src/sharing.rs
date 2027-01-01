@@ -256,6 +256,10 @@ pub(crate) fn http_client_with_timeout(
 ) -> Result<reqwest::Client, TauriBoundaryError> {
     reqwest::Client::builder()
         .timeout(timeout)
+        // El origen se comprueba antes de cada petición. Seguir una redirección enviaría la
+        // petición, con sus cabeceras, a un origen que nadie ha comprobado: una respuesta 3xx se
+        // trata como un fallo del servidor.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
 }
