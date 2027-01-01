@@ -49,6 +49,7 @@ export class TauriIpcBackend implements RecetarioBackend {
     bytesB64: string,
   ) => Promise<string | null>;
   readonly readQrPhoto?: (width: number, height: number, lumaB64: string) => Promise<string>;
+  readonly recognizePhoto?: (jpegBase64: string) => Promise<string>;
 
   constructor() {
     if (isMobile()) {
@@ -60,6 +61,8 @@ export class TauriIpcBackend implements RecetarioBackend {
       };
       this.readQrPhoto = (width, height, lumaB64) =>
         invoke<string>('cmd_read_qr_photo', { width, height, lumaB64 });
+      this.recognizePhoto = (jpegBase64) =>
+        invoke<string>('cmd_recognize_photo', { imageBase64: jpegBase64 });
       return;
     }
     this.saveExportedFile = async (filename, _mimeType, bytesB64) =>
@@ -119,10 +122,6 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async searchHybrid(query: string): Promise<HybridSearchResponse> {
     return invoke<HybridSearchResponse>('cmd_search_hybrid', { query });
-  }
-
-  recognizePhoto(jpegBase64: string): Promise<string> {
-    return invoke<string>('cmd_recognize_photo', { imageBase64: jpegBase64 });
   }
 
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_local_ocr::{LocalOcrExt, OcrImageRequest};
+use tauri_plugin_local_ocr::LocalOcrExt;
 use tauri_plugin_mobile_security::{BiometricPromptRequest, MobileSecurityExt};
 
 use crate::setup::{self, SetupStore};
@@ -18,30 +18,10 @@ pub(crate) fn message_error(code: &str, message: &str) -> TauriBoundaryError {
     }
 }
 
-fn photo_error(message: &str) -> TauriBoundaryError {
-    message_error("photo_unreadable", message)
-}
-
 /// Lee el texto de una foto con el OCR nativo del dispositivo. No guarda nada: el usuario lo revisa antes.
 #[tauri::command(async)]
 fn cmd_recognize_photo(app: AppHandle, image_base64: String) -> Result<String, TauriBoundaryError> {
-    let response = app
-        .local_ocr()
-        .recognize(&OcrImageRequest {
-            image_base64: Some(image_base64),
-            language_hints: vec!["es-ES".to_string(), "en-US".to_string()],
-            ..OcrImageRequest::default()
-        })
-        .map_err(|e| {
-            eprintln!("lectura de la foto: {e}");
-            photo_error("No se ha podido leer la foto. Prueba otra vez.")
-        })?;
-    if response.reassembled_text.trim().is_empty() {
-        return Err(photo_error(
-            "No vemos letras en la foto. Prueba con más luz y más cerca.",
-        ));
-    }
-    Ok(response.reassembled_text)
+    crate::recognize_photo_with_engine(app.local_ocr(), image_base64)
 }
 
 /// Mantiene la pantalla encendida de verdad mediante el plugin nativo y refleja el estado en el núcleo.

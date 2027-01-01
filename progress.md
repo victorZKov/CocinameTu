@@ -43,7 +43,7 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] Suite de tests de integración para importación HTML (varios formatos reales de blogs) y búsqueda híbrida RRF por clústeres conceptuales offline.
 
 ### Fase 3 — Plugins Móviles de IA Nativa y Seguridad
-- [x] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` en Swift / `ML Kit Text Recognition v2` en Kotlin) con bloques espaciales + confianza y motor mock/fallback en Linux/macOS.
+- [x] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` en Swift / `ML Kit Text Recognition v2` en Kotlin) conectado mediante `cmd_recognize_photo` con bloques espaciales, prueba de integración con motor simulado y degradación honesta en escritorio (`NativeImageOcrUnavailableOnDesktop` → pegar texto o importar URL/HTML).
 - [x] `tauri-plugin-local-ai`: Contrato `OnDeviceAssistant`, orquestador `LocalAiOrchestrator` con degradación automática a `heuristic-nlp` / `nutrition`, puente `FoundationModels` (iOS) y stub Android `Gemini Nano (AICore)` (devuelve `available: false` / `not_implemented` hasta integrar ML Kit GenAI), junto con tests de los estados `Available`, `BatteryQuotaExceeded`, `ContextWindowExceeded`, `SchemaValidationFailed` y `Unavailable`.
 - [x] `tauri-plugin-mobile-security`: Bóveda biométrica Keychain/FaceID (iOS) y AndroidKeyStore/BiometricPrompt (Android) + control `WakeLock` para Modo Cocina.
 

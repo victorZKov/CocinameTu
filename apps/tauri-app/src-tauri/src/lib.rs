@@ -50,6 +50,9 @@ use serde::{Deserialize, Serialize};
 use tauri_plugin_local_ai::{
     LocalAiCapability, LocalAiError, LocalAiOrchestrator, OnDeviceAssistant,
 };
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tauri_plugin_local_ocr::DesktopOcrEngine;
+use tauri_plugin_local_ocr::{LocalOcr, LocalOcrError, OcrImageRequest, OcrRecognitionResponse};
 use thiserror::Error;
 
 pub use sharing::{
@@ -94,6 +97,8 @@ pub enum TauriBoundaryError {
     Nutrition(String),
     #[error("error de captura o importación: {0}")]
     Capture(String),
+    #[error("la lectura de fotos con cámara solo está disponible en iPhone y Android")]
+    NativeImageOcrUnavailableOnDesktop,
     #[error("error del motor editorial Typst: {0}")]
     BookEngine(String),
     #[error("error criptográfico o de backup: {0}")]
@@ -1666,6 +1671,66 @@ fn copy_sqlite_and_sidecars(src_db: &Path, dst_db: &Path) -> std::io::Result<()>
         }
     }
     Ok(())
+}
+
+/// Contrato de motor OCR local (nativo VisionKit/ML Kit en móvil o simulado en escritorio/tests).
+pub trait LocalOcrEngine {
+    fn recognize_image(
+        &self,
+        request: &OcrImageRequest,
+    ) -> Result<OcrRecognitionResponse, LocalOcrError>;
+}
+
+impl<R: tauri::Runtime> LocalOcrEngine for LocalOcr<R> {
+    fn recognize_image(
+        &self,
+        request: &OcrImageRequest,
+    ) -> Result<OcrRecognitionResponse, LocalOcrError> {
+        self.recognize(request)
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl LocalOcrEngine for DesktopOcrEngine {
+    fn recognize_image(
+        &self,
+        request: &OcrImageRequest,
+    ) -> Result<OcrRecognitionResponse, LocalOcrError> {
+        self.recognize(request)
+    }
+}
+
+/// Reconoce el texto de una foto mediante un motor [`LocalOcrEngine`], devolviendo un error
+/// específico cuando el OCR nativo de imagen no está disponible en escritorio.
+pub fn recognize_photo_with_engine<E: LocalOcrEngine>(
+    engine: &E,
+    image_base64: String,
+) -> Result<String, TauriBoundaryError> {
+    let response = engine
+        .recognize_image(&OcrImageRequest {
+            image_base64: Some(image_base64),
+            language_hints: vec!["es-ES".to_string(), "en-US".to_string()],
+            ..OcrImageRequest::default()
+        })
+        .map_err(|err| match err {
+            LocalOcrError::NativeImageOcrUnavailableOnDesktop => {
+                TauriBoundaryError::NativeImageOcrUnavailableOnDesktop
+            }
+            other => {
+                eprintln!("lectura de la foto: {other}");
+                TauriBoundaryError::Sharing {
+                    code: "photo_unreadable".to_string(),
+                    message: "No se ha podido leer la foto. Prueba otra vez.".to_string(),
+                }
+            }
+        })?;
+    if response.reassembled_text.trim().is_empty() {
+        return Err(TauriBoundaryError::Sharing {
+            code: "photo_unreadable".to_string(),
+            message: "No vemos letras en la foto. Prueba con más luz y más cerca.".to_string(),
+        });
+    }
+    Ok(response.reassembled_text)
 }
 
 fn map_backup_error(err: BackupError) -> TauriBoundaryError {
@@ -3596,5 +3661,86 @@ mod tests {
             .expect("found");
         assert_eq!(reloaded.family_rating, Some(5));
         assert_eq!(reloaded.times_cooked, 2);
+    }
+
+    #[test]
+    fn mock_ocr_engine_recognizes_blocks_and_saves_valid_recipe_in_sqlite() {
+        use tauri_plugin_local_ocr::OcrRecognizedBlock;
+
+        let dir = std::env::temp_dir().join(format!("app11-mock-ocr-{}", new_uuid_v7()));
+        let db_path = dir.join("recetario.sqlite");
+        let state = TauriCoreState::open_at_path(db_path.clone(), None).expect("open state");
+
+        let engine = DesktopOcrEngine::new();
+        engine
+            .set_mock_blocks(Some(vec![
+                OcrRecognizedBlock {
+                    text: "Crema de puerros de la abuela (4 personas)".to_string(),
+                    x: 10.0,
+                    y: 10.0,
+                    width: 500.0,
+                    height: 26.0,
+                    confidence: 0.97,
+                },
+                OcrRecognizedBlock {
+                    text: "Preparación:\n1. Rehogar 8 minutos.\n2. Cocer 20 minutos y triturar."
+                        .to_string(),
+                    x: 320.0,
+                    y: 60.0,
+                    width: 220.0,
+                    height: 60.0,
+                    confidence: 0.93,
+                },
+                OcrRecognizedBlock {
+                    text: "Ingredientes:\n- 4 puerros\n- 300 g de patatas\n- 500 ml de caldo"
+                        .to_string(),
+                    x: 10.0,
+                    y: 60.0,
+                    width: 220.0,
+                    height: 80.0,
+                    confidence: 0.96,
+                },
+            ]))
+            .expect("set mock blocks");
+
+        let recognized_text =
+            recognize_photo_with_engine(&engine, "ZmFrZV9qcGVnX2J5dGVz".to_string())
+                .expect("mock OCR recognition");
+        assert!(recognized_text.contains("Crema de puerros de la abuela"));
+        let ing_idx = recognized_text.find("Ingredientes:").expect("ing");
+        let prep_idx = recognized_text.find("Preparación:").expect("prep");
+        assert!(ing_idx < prep_idx);
+
+        let saved = state
+            .capture_from_ocr_text(&recognized_text)
+            .expect("save recognized recipe");
+        assert_eq!(saved.doc.title, "Crema de puerros de la abuela");
+        assert!(!saved.doc.ingredients.is_empty());
+        assert!(!saved.doc.steps.is_empty());
+        drop(state);
+
+        let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen sqlite");
+        let stored = reopened
+            .list_recipes()
+            .expect("list")
+            .into_iter()
+            .find(|r| r.doc.id == saved.doc.id)
+            .expect("persisted in sqlite");
+        assert_eq!(stored.doc.title, "Crema de puerros de la abuela");
+        assert_eq!(stored.doc.ingredients.len(), saved.doc.ingredients.len());
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_ocr_engine_without_mock_returns_unavailable_error() {
+        let engine = DesktopOcrEngine::new();
+        let err = recognize_photo_with_engine(&engine, "ZmFrZV9qcGVnX2J5dGVz".to_string())
+            .expect_err("desktop without mock blocks must report unavailable");
+        assert!(
+            matches!(err, TauriBoundaryError::NativeImageOcrUnavailableOnDesktop),
+            "esperado NativeImageOcrUnavailableOnDesktop, recibido {err:?}"
+        );
     }
 }
