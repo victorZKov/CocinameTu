@@ -90,6 +90,10 @@
     if (panel === 'computer') void loadComputers(true);
   });
 
+  function stillListed(entry: LinkedBrowserView): boolean {
+    return !entry.revoked || entry.revocation_pending;
+  }
+
   function formatSyncSummary(res: SyncPullResult): string {
     const parts: string[] = [];
     if (res.saved_new > 0) {
@@ -107,6 +111,14 @@
     if (res.deleted > 0) {
       parts.push(res.deleted === 1 ? '1 receta borrada' : `${res.deleted} recetas borradas`);
     }
+    if (res.skipped_deltas > 0) {
+      const missing =
+        res.skipped_deltas === 1
+          ? 'Falta 1 cambio hecho en el ordenador.'
+          : `Faltan ${res.skipped_deltas} cambios hechos en el ordenador.`;
+      const received = parts.length > 0 ? `${parts.join(' · ')}. ` : '';
+      return `${received}${missing} Si no ves una receta, ábrela en el ordenador y guárdala otra vez.`;
+    }
     return parts.length > 0 ? parts.join(' · ') : 'Todo está al día.';
   }
 
@@ -119,7 +131,7 @@
       if (panel !== 'computer') return;
       if (res.revoked_channels.length > 0) {
         const list = (await backend.listLinkedBrowsers?.()) ?? [];
-        computers = list.filter((entry) => !entry.revoked);
+        computers = list.filter(stillListed);
       }
       if (res.saved_new > 0 || res.deleted > 0) {
         await onRestored?.();
@@ -127,7 +139,11 @@
       if (res.import_previews.length > 0) {
         onSyncConflicts?.(res.import_previews);
       }
-      const hasChanges = res.saved_new > 0 || res.conflicts_count > 0 || res.deleted > 0;
+      const hasChanges =
+        res.saved_new > 0 ||
+        res.conflicts_count > 0 ||
+        res.deleted > 0 ||
+        res.skipped_deltas > 0;
       if (hasChanges || !silentOnEmpty) {
         syncStatus = formatSyncSummary(res);
       }
@@ -147,7 +163,7 @@
     try {
       const list = (await backend.listLinkedBrowsers?.()) ?? [];
       if (panel === 'computer') {
-        computers = list.filter((entry) => !entry.revoked);
+        computers = list.filter(stillListed);
         if (pullChanges && computers.length > 0) {
           void syncFromComputers(true);
         }
@@ -319,6 +335,8 @@
       await loadComputers();
       onNotify('Ordenador desconectado');
     } catch (err) {
+      // La lista se vuelve a leer porque la desconexión puede haber quedado pendiente.
+      await loadComputers();
       error = userMessage(err, 'No se ha podido desconectar. Comprueba la conexión a internet.');
     }
   }
@@ -449,13 +467,21 @@
       <ul class="rows">
         {#each computers as computer (computer.channel_id)}
           <li class="row">
-            <span class="row-text"><strong>{computer.device_label}</strong></span>
+            <span class="row-text">
+              <strong>{computer.device_label}</strong>
+              {#if computer.revocation_pending}
+                <span>Pendiente de anular</span>
+                <span>
+                  Todavía puede ver tus recetas. Se volverá a intentar cuando haya conexión.
+                </span>
+              {/if}
+            </span>
             <button
               type="button"
               class="btn-pill btn-neutral"
               onclick={() => void disconnect(computer.channel_id)}
             >
-              Desconectar
+              {computer.revocation_pending ? 'Probar otra vez' : 'Desconectar'}
             </button>
           </li>
         {/each}

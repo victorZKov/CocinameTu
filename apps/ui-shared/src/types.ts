@@ -439,6 +439,8 @@ export interface LinkedBrowserView {
   paired_at_unix: number;
   last_synced_seq: number;
   revoked: boolean;
+  /** El usuario lo ha desconectado, pero el servidor todavía no lo sabe. */
+  revocation_pending: boolean;
 }
 
 export interface SyncPullResult {
@@ -449,6 +451,8 @@ export interface SyncPullResult {
   import_previews: ImportPreview[];
   revoked_channels: string[];
   updated_recipes: RecipeCardItem[];
+  /** Cambios del ordenador que no han llegado. */
+  skipped_deltas: number;
 }
 
 export interface CollaborativeMailboxView {
@@ -575,7 +579,7 @@ export interface RecetarioBackend {
   previewImport(source: ImportSource): Promise<ImportPreviewOutcome>;
   /** Guarda las recetas elegidas. Las recetas sin decisión no se importan. */
   applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult>;
-  createCollaborativeMailbox(boxId: string): Promise<string>;
+  createCollaborativeMailbox?(boxId: string): Promise<string>;
   listMailboxes?(): Promise<CollaborativeMailboxView[]>;
   pickupMailbox?(boxId: string): Promise<MailboxPickupPreview>;
   discardMailboxItems?(boxId: string, itemIds: string[]): Promise<number>;

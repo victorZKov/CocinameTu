@@ -41,7 +41,7 @@
   async function createMailbox(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const clean = boxName.trim();
-    if (!clean || busy) return;
+    if (!clean || busy || !backend.createCollaborativeMailbox) return;
     busy = true;
     error = '';
     emptyBoxNotice = '';

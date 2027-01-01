@@ -63,7 +63,6 @@ import initWasm, {
   wasm_destroy_web_session,
   wasm_encode_offline_qr,
   wasm_export_cocina_file,
-  wasm_generate_mailbox_invite,
   wasm_import_cocina_file,
   wasm_import_recipe_from_html,
   wasm_increment_times_cooked,
@@ -346,8 +345,6 @@ export class WasmPwaBackend implements RecetarioBackend {
   private shareLinks: StoredShareLink[] = [];
   /** Envíos abiertos y pendientes de guardar, por `import_token`. */
   private pendingImports = new Map<string, string>();
-  private localMailboxes = new Map<string, Uint8Array>();
-  private lastMailboxUrl: string | null = null;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private wakeLockActive = false;
   private cookingModeDesired = false;
@@ -567,7 +564,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async startQrWebSession(
-    onPaired: (info: { channelId: string; deviceLabel: string }) => void,
+    onPaired: (info: { channelId: string; deviceLabel: string; skippedDeltas: number }) => void,
     onExpired?: () => void,
   ): Promise<{ session: QrVisualSession; stopStream: () => void }> {
     await ensureWasmReady();
@@ -617,13 +614,14 @@ export class WasmPwaBackend implements RecetarioBackend {
               this.linkedDeviceLabel = paired.device_label;
               this.lastSyncedSeq = 0;
               await this.ensureOpened();
-              await this.pullEncryptedSyncDeltas();
+              const pulled = await this.pullEncryptedSyncDeltas();
               await this.persistIfConfigured();
               // Quien conecta su móvil ya contestó allí al asistente.
               saveSetupDone();
               onPaired({
                 channelId: paired.channel_id,
                 deviceLabel: paired.device_label,
+                skippedDeltas: pulled.skippedDeltas,
               });
             } catch {
               onExpired?.();
@@ -655,9 +653,9 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
   }
 
-  async pullEncryptedSyncDeltas(): Promise<{ appliedDeltas: number; revoked: boolean }> {
+  async pullEncryptedSyncDeltas(): Promise<{ appliedDeltas: number; skippedDeltas: number; revoked: boolean }> {
     await this.ensureOpened();
-    if (!this.linkedChannelId) return { appliedDeltas: 0, revoked: false };
+    if (!this.linkedChannelId) return { appliedDeltas: 0, skippedDeltas: 0, revoked: false };
 
     // El servidor solo entrega los bloques a quien presenta el token del canal. Sin sesión
     // vinculada en Wasm no hay token y no se pide nada.
@@ -665,7 +663,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     try {
       syncToken = wasm_active_sync_channel_token();
     } catch {
-      return { appliedDeltas: 0, revoked: false };
+      return { appliedDeltas: 0, skippedDeltas: 0, revoked: false };
     }
     const resp = await fetch(
       `/v1/sync/${encodeURIComponent(this.linkedChannelId)}?after_seq=${this.lastSyncedSeq}`,
@@ -674,11 +672,11 @@ export class WasmPwaBackend implements RecetarioBackend {
     if (resp.status === 410) {
       // Los datos locales solo se borran si el servidor prueba que el móvil anuló la vinculación.
       // Un 410 sin esa prueba se trata como un fallo de sincronización y no borra nada.
-      if (!(await this.revocationIsProven(resp))) return { appliedDeltas: 0, revoked: false };
+      if (!(await this.revocationIsProven(resp))) return { appliedDeltas: 0, skippedDeltas: 0, revoked: false };
       await this.logoutAndWipeLocalData();
-      return { appliedDeltas: 0, revoked: true };
+      return { appliedDeltas: 0, skippedDeltas: 0, revoked: true };
     }
-    if (!resp.ok) return { appliedDeltas: 0, revoked: false };
+    if (!resp.ok) return { appliedDeltas: 0, skippedDeltas: 0, revoked: false };
 
     const payload = (await resp.json()) as {
       latest_seq: number;
@@ -686,6 +684,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
 
     let applied = 0;
+    let skipped = 0;
     for (const item of payload.deltas) {
       const opaque = wasm_decode_base64url(item.blob_b64);
       const deltaJson = wasm_open_active_sync_delta(opaque);
@@ -694,7 +693,9 @@ export class WasmPwaBackend implements RecetarioBackend {
         upserted_recipes: Array<{ recipe: RecipeDocV1 }>;
         deleted_recipe_ids: string[];
         rejected?: boolean;
+        skipped?: number;
       };
+      skipped += delta.skipped ?? 0;
 
       const deletedSet = new Set(delta.deleted_recipe_ids);
       this.recipes = this.recipes.filter((r) => !deletedSet.has(r.doc.id));
@@ -713,7 +714,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       await this.persistIfConfigured();
       this.notifyState();
     }
-    return { appliedDeltas: applied, revoked: false };
+    return { appliedDeltas: applied, skippedDeltas: skipped, revoked: false };
   }
 
   private async pushSyncDeltaIfLinked(
@@ -1319,7 +1320,7 @@ export class WasmPwaBackend implements RecetarioBackend {
       wake_lock_active: this.wakeLockActive,
       last_backup_iso: null,
       active_recipes_count: this.recipes.length,
-      mailbox_invite_url: this.lastMailboxUrl,
+      mailbox_invite_url: null,
     };
   }
 
@@ -1684,66 +1685,6 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
   }
 
-  async createCollaborativeMailbox(boxId: string): Promise<string> {
-    await this.ensureOpened();
-    const randomBytes = new Uint8Array(4);
-    crypto.getRandomValues(randomBytes);
-    const randomSuffix = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    const sanitizedBase = boxId
-      .trim()
-      .replace(/[^a-zA-Z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 55);
-    const uniqueBoxId = sanitizedBase ? `${sanitizedBase}-${randomSuffix}` : `buzon-${randomSuffix}`;
-
-    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
-    const generated = JSON.parse(wasm_generate_mailbox_invite(origin, uniqueBoxId)) as {
-      box_id: string;
-      invite_url: string;
-      xwing_pubkey_b64: string;
-    };
-
-    let resp: Response;
-    try {
-      resp = await fetch('/v1/mailbox', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          box_id: generated.box_id,
-          xwing_pubkey_b64: generated.xwing_pubkey_b64,
-        }),
-      });
-    } catch {
-      throw new Error(
-        'No hay conexión con el servidor para crear el buzón familiar. Comprueba tu conexión a internet e inténtalo de nuevo.',
-      );
-    }
-
-    if (resp.status === 409) {
-      throw new Error('Ese identificador de buzón ya está en uso. Prueba con otro nombre.');
-    }
-    if (resp.status === 400) {
-      throw new Error(
-        'El nombre del buzón no es válido. Usa letras, números o guiones.',
-      );
-    }
-    if (resp.status === 429) {
-      throw new Error('Has creado demasiados buzones seguidos. Espera unos minutos y vuelve a intentarlo.');
-    }
-    if (!resp.ok) {
-      throw new Error(
-        'El servidor no ha podido crear el buzón familiar. Inténtalo de nuevo en unos minutos.',
-      );
-    }
-
-    this.localMailboxes.set(
-      generated.box_id,
-      wasm_decode_base64url(generated.xwing_pubkey_b64),
-    );
-    this.lastMailboxUrl = generated.invite_url;
-    return generated.invite_url;
-  }
-
   async submitToCollaborativeMailbox(
     inviteUrl: string,
     recipe: RecipeDocV1,
@@ -1759,21 +1700,18 @@ export class WasmPwaBackend implements RecetarioBackend {
       throw new Error('Esa invitación no es correcta. Pide que te la envíen otra vez.');
     }
 
-    let pubkeyBytes = this.localMailboxes.get(boxId);
-    if (!pubkeyBytes) {
-      let pubkeyResp: Response;
-      try {
-        pubkeyResp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
-      } catch {
-        throw new Error(
-          'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
-        );
-      }
-      if (!pubkeyResp.ok) {
-        throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
-      }
-      pubkeyBytes = new Uint8Array(await pubkeyResp.arrayBuffer());
+    let pubkeyResp: Response;
+    try {
+      pubkeyResp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
+    } catch {
+      throw new Error(
+        'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
+      );
     }
+    if (!pubkeyResp.ok) {
+      throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
+    }
+    const pubkeyBytes = new Uint8Array(await pubkeyResp.arrayBuffer());
 
     const sealed = wasm_seal_recipe_for_mailbox(
       pubkeyBytes,

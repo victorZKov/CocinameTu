@@ -183,6 +183,10 @@ class MockComment extends MockNode {
     this.data = data;
   }
 
+  get nodeValue(): string {
+    return this.data;
+  }
+
   override cloneNode(): MockComment {
     return new MockComment(this.data);
   }
@@ -703,6 +707,90 @@ describe('SettingsView «Guardar una copia» and .cocina/.tar.zst delegation', (
       null,
     );
     svelteClient.unmount(instanceC);
+  });
+
+  async function openComputers(overrides: Record<string, unknown>) {
+    installDomShim();
+    const { svelteClient, SettingsView } = await getClientHarness();
+    const target = new MockElement('div');
+    const instance = svelteClient.mount(SettingsView, {
+      target,
+      props: {
+        backend: {
+          ...makeBackendStub(),
+          requestWebPairing: vi.fn(),
+          pairWebQrSession: vi.fn(),
+          readQrPhoto: vi.fn(),
+          ...overrides,
+        },
+        recipes: [],
+        panel: 'computer',
+        setup: { done: true, lock: false, locked: false, way: null },
+        onLockChanged: () => {},
+        onGo: () => {},
+        onBack: () => {},
+        onNotify: () => {},
+      },
+    });
+    svelteClient.flushSync();
+    await flushMicrotasks();
+    svelteClient.flushSync();
+    return { svelteClient, target, instance };
+  }
+
+  const computer = {
+    channel_id: 'chan-1',
+    device_label: 'Ordenador',
+    relay_base_url: 'https://cocinametu.es',
+    paired_at_unix: 1,
+    last_synced_seq: 0,
+    revoked: false,
+    revocation_pending: false,
+  };
+
+  it('shows a computer as pending when the server could not be told to disconnect it', async () => {
+    const listLinkedBrowsers = vi
+      .fn()
+      .mockResolvedValueOnce([computer])
+      .mockResolvedValue([{ ...computer, revocation_pending: true }]);
+    const revokeLinkedBrowser = vi.fn().mockRejectedValue(new Error('sin red'));
+    const { svelteClient, target, instance } = await openComputers({
+      listLinkedBrowsers,
+      revokeLinkedBrowser,
+    });
+    expect(target.textContent).not.toContain('Pendiente de anular');
+
+    findElements(target, 'button')
+      .find((btn) => btn.textContent.includes('Desconectar'))!
+      .click();
+    await flushMicrotasks();
+    svelteClient.flushSync();
+
+    expect(revokeLinkedBrowser).toHaveBeenCalledWith('chan-1');
+    expect(target.textContent).toContain('Pendiente de anular');
+    expect(target.textContent).toContain('Todavía puede ver tus recetas.');
+    svelteClient.unmount(instance);
+  });
+
+  it('tells how many changes made on the computer are missing', async () => {
+    const { svelteClient, target, instance } = await openComputers({
+      listLinkedBrowsers: vi.fn().mockResolvedValue([computer]),
+      pullLinkedBrowsersSync: vi.fn().mockResolvedValue({
+        saved_new: 1,
+        already_present: 0,
+        deleted: 0,
+        conflicts_count: 0,
+        import_previews: [],
+        revoked_channels: [],
+        updated_recipes: [],
+        skipped_deltas: 2,
+      }),
+    });
+    await flushMicrotasks();
+    svelteClient.flushSync();
+
+    expect(target.textContent).toContain('1 receta nueva recibida. Faltan 2 cambios');
+    svelteClient.unmount(instance);
   });
 
   it('(9) no .ts or .svelte file under apps/ (excluding *.test.ts and wasm-pkg/) manually constructs .cocina or .tar.zst binary content or headers', async () => {

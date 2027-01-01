@@ -13,6 +13,7 @@
   let dialogEl: HTMLDialogElement | undefined = $state();
   let session = $state.raw<QrVisualSession | null>(null);
   let failed = $state(false);
+  let incomplete = $state(false);
 
   $effect(() => {
     if (!dialogEl) return;
@@ -33,8 +34,14 @@
       clearTimeout(timer);
       try {
         const started = await backend.startQrWebSession(
-          () => {
-            if (active) onConnected();
+          (info) => {
+            if (!active) return;
+            if (info?.skippedDeltas) {
+              incomplete = true;
+              clearTimeout(timer);
+            } else {
+              onConnected();
+            }
           },
           () => {
             if (active) void renew();
@@ -61,6 +68,7 @@
       stop?.();
       session = null;
       failed = false;
+      incomplete = false;
     };
   });
 </script>
@@ -68,30 +76,40 @@
 <dialog bind:this={dialogEl} class="bento-dialog" aria-labelledby="phone-code-title" onclose={onClose}>
   <div class="page">
     <h2 id="phone-code-title">Ver las recetas de mi móvil</h2>
-    <ol>
-      <li>En el móvil, abre CocinameTu y entra en <strong>Ajustes</strong></li>
-      <li>Pulsa <strong>«Ver las recetas en el ordenador»</strong></li>
-      <li>Haz una foto a este dibujo</li>
-    </ol>
-    {#if session}
-      <svg
-        class="code"
-        viewBox="0 0 {session.viewBoxSize} {session.viewBoxSize}"
-        shape-rendering="crispEdges"
-        role="img"
-        aria-label="Código para conectar con el móvil"
-      >
-        <rect width="100%" height="100%" fill="#fff" />
-        <path d={session.pathD} fill="#1E1916" />
-      </svg>
-    {:else if failed}
-      <p class="error-text" role="alert">
-        Ahora no se puede conectar con el móvil. Comprueba la conexión a internet.
+    {#if incomplete}
+      <p role="alert">
+        El móvil está conectado, pero no han llegado todos los cambios. Si echas en falta alguna
+        receta, vuelve a conectar el móvil.
       </p>
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onConnected}>
+        Ver mis recetas
+      </button>
     {:else}
-      <p class="lead" role="status">Preparando el código…</p>
+      <ol>
+        <li>En el móvil, abre CocinameTu y entra en <strong>Ajustes</strong></li>
+        <li>Pulsa <strong>«Ver las recetas en el ordenador»</strong></li>
+        <li>Haz una foto a este dibujo</li>
+      </ol>
+      {#if session}
+        <svg
+          class="code"
+          viewBox="0 0 {session.viewBoxSize} {session.viewBoxSize}"
+          shape-rendering="crispEdges"
+          role="img"
+          aria-label="Código para conectar con el móvil"
+        >
+          <rect width="100%" height="100%" fill="#fff" />
+          <path d={session.pathD} fill="#1E1916" />
+        </svg>
+      {:else if failed}
+        <p class="error-text" role="alert">
+          Ahora no se puede conectar con el móvil. Comprueba la conexión a internet.
+        </p>
+      {:else}
+        <p class="lead" role="status">Preparando el código…</p>
+      {/if}
+      <button type="button" class="btn-pill btn-neutral main-action" onclick={onClose}>Cerrar</button>
     {/if}
-    <button type="button" class="btn-pill btn-neutral main-action" onclick={onClose}>Cerrar</button>
   </div>
 </dialog>
 
