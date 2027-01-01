@@ -25,6 +25,8 @@ pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig};
 
 /// Límite máximo de extracción de un archivo `.tar.zst` completo (512 MiB).
 pub const MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const TAR_BLOCK_SIZE: usize = 512;
+const TAR_EOF_BLOCKS_BYTES: usize = 2 * TAR_BLOCK_SIZE;
 const SNAPSHOT_FORMAT_VERSION: u8 = 1;
 const ENCRYPTED_BACKUP_PREFIX: &[u8; 8] = b"CMTBAK01";
 
@@ -64,6 +66,9 @@ pub enum BackupError {
 
     #[error("respuesta HTTP inesperada ({status}) en {detail}")]
     RemoteHttpStatus { status: u16, detail: String },
+
+    #[error("la copia de seguridad ({actual} bytes sin comprimir) supera el límite máximo soportado ({max} bytes)")]
+    SnapshotTooLarge { actual: usize, max: usize },
 }
 
 /// Modo de protección criptográfica local de un snapshot `.tar.zst`.
@@ -115,6 +120,20 @@ pub fn create_snapshot_bytes(
     media_dir: Option<&Path>,
     protection: &BackupProtection,
 ) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
+    create_snapshot_bytes_with_limit(
+        db,
+        media_dir,
+        protection,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn create_snapshot_bytes_with_limit(
+    db: &Database,
+    media_dir: Option<&Path>,
+    protection: &BackupProtection,
+    max_uncompressed_bytes: usize,
+) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
     let temp_sql_path =
         std::env::temp_dir().join(format!("cocinametu_snap_{}.sqlite", new_uuid_v7()));
     let escaped_path = temp_sql_path.to_string_lossy().replace('\'', "''");
@@ -164,8 +183,31 @@ pub fn create_snapshot_bytes(
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
+    // Calcular el tamaño exacto del archivo tar sin comprimir antes de construirlo
+    let mut estimated_tar_bytes = TAR_EOF_BLOCKS_BYTES
+        .saturating_add(tar_entry_padded_bytes(
+            "manifest.json".len(),
+            manifest_bytes.len(),
+        ))
+        .saturating_add(tar_entry_padded_bytes(
+            "recetario.sqlite".len(),
+            sqlite_bytes.len(),
+        ));
+    for (blob_hash, blob_bytes) in &unique_blobs {
+        let tar_path_len = "media/blobs/".len().saturating_add(blob_hash.len());
+        estimated_tar_bytes = estimated_tar_bytes
+            .saturating_add(tar_entry_padded_bytes(tar_path_len, blob_bytes.len()));
+    }
+
+    if estimated_tar_bytes > max_uncompressed_bytes {
+        return Err(BackupError::SnapshotTooLarge {
+            actual: estimated_tar_bytes,
+            max: max_uncompressed_bytes,
+        });
+    }
+
     // Construir archivo TAR determinista en memoria
-    let mut tar_buffer = Vec::new();
+    let mut tar_buffer = Vec::with_capacity(estimated_tar_bytes);
     {
         let mut tar_builder = Builder::new(&mut tar_buffer);
         append_tar_entry(&mut tar_builder, "manifest.json", &manifest_bytes)?;
@@ -175,6 +217,13 @@ pub fn create_snapshot_bytes(
             append_tar_entry(&mut tar_builder, &tar_path, blob_bytes)?;
         }
         tar_builder.finish()?;
+    }
+
+    if tar_buffer.len() > max_uncompressed_bytes {
+        return Err(BackupError::SnapshotTooLarge {
+            actual: tar_buffer.len(),
+            max: max_uncompressed_bytes,
+        });
     }
 
     let compressed_tar_zst = compress_zstd(&tar_buffer)?;
@@ -187,6 +236,18 @@ pub fn create_snapshot_bytes(
     };
 
     Ok((final_bytes, manifest))
+}
+
+fn tar_entry_padded_bytes(path_len: usize, data_len: usize) -> usize {
+    let long_name_overhead = if path_len > 100 {
+        TAR_BLOCK_SIZE
+            .saturating_add((path_len.saturating_add(1)).div_ceil(TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE)
+    } else {
+        0
+    };
+    long_name_overhead
+        .saturating_add(TAR_BLOCK_SIZE)
+        .saturating_add(data_len.div_ceil(TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE)
 }
 
 /// Exporta atómicamente un snapshot `.tar.zst` (o `.tar.zst.enc`) a disco usando archivo temporal + `fs::rename`
@@ -223,6 +284,22 @@ pub fn restore_snapshot_bytes_atomic(
     target_media_dir: impl AsRef<Path>,
     passphrase: Option<&str>,
 ) -> Result<RestoreReport, BackupError> {
+    restore_snapshot_bytes_atomic_with_limit(
+        raw_archive_bytes,
+        target_db_path,
+        target_media_dir,
+        passphrase,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
+    raw_archive_bytes: &[u8],
+    target_db_path: impl AsRef<Path>,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+    max_uncompressed_bytes: usize,
+) -> Result<RestoreReport, BackupError> {
     let is_encrypted = raw_archive_bytes.get(..8) == Some(ENCRYPTED_BACKUP_PREFIX.as_slice());
     let tar_zst_bytes = if is_encrypted {
         let pwd = passphrase.ok_or(BackupError::PassphraseRequired)?;
@@ -231,7 +308,7 @@ pub fn restore_snapshot_bytes_atomic(
         raw_archive_bytes.to_vec()
     };
 
-    let tar_bytes = decompress_zstd_bounded(&tar_zst_bytes, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES)?;
+    let tar_bytes = decompress_zstd_bounded(&tar_zst_bytes, max_uncompressed_bytes)?;
 
     let mut archive = Archive::new(Cursor::new(tar_bytes));
     let mut manifest_opt: Option<SnapshotManifest> = None;
@@ -671,6 +748,108 @@ mod tests {
         let recipes_after = db_after.list_active_recipes().expect("list");
         assert_eq!(recipes_after.len(), 1);
         assert_eq!(recipes_after[0].doc.title, "Receta intacta");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn create_snapshot_rejects_content_over_limit() {
+        let dir = std::env::temp_dir().join(format!("cry14-over-{}", new_uuid_v7()));
+        let media_dir = dir.join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        fs::write(media_dir.join("foto.webp"), vec![0xAB_u8; 64 * 1024]).expect("write media");
+
+        let mut db = Database::open_in_memory().expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Arroz caldoso",
+        )))
+        .expect("save recipe");
+
+        let limit = 32 * 1024;
+        let err = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            limit,
+        )
+        .expect_err("must reject snapshot exceeding limit");
+
+        assert!(
+            matches!(
+                err,
+                BackupError::SnapshotTooLarge { actual, max } if max == limit && actual > limit
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn every_created_snapshot_restores() {
+        let dir = std::env::temp_dir().join(format!("cry14-ok-{}", new_uuid_v7()));
+        let media_dir = dir.join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        let photo_bytes = vec![0x42_u8; 16 * 1024];
+        fs::write(media_dir.join("portada.webp"), &photo_bytes).expect("write media");
+
+        let mut db = Database::open_in_memory().expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Paella valenciana",
+        )))
+        .expect("save recipe");
+
+        // Medir el tamaño exacto del tar sin comprimir y comprobar que el límite justo permite crear y restaurar,
+        // mientras que `exact_tar_len - 1` falla al crear.
+        let (baseline_bytes, _) = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+        )
+        .expect("baseline snapshot");
+        let exact_tar_len =
+            decompress_zstd_bounded(&baseline_bytes, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES)
+                .expect("decompress baseline")
+                .len();
+
+        let err = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            exact_tar_len - 1,
+        )
+        .expect_err("exact_tar_len - 1 must reject");
+        assert!(matches!(
+            err,
+            BackupError::SnapshotTooLarge { actual, max }
+                if actual == exact_tar_len && max == exact_tar_len - 1
+        ));
+
+        let (snapshot_bytes, manifest) = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            exact_tar_len,
+        )
+        .expect("snapshot just within limit must succeed");
+        assert_eq!(manifest.active_recipes_count, 1);
+
+        let dest_db = dir.join("restored").join("recetario.sqlite");
+        let dest_media = dir.join("restored").join("media");
+        let report = restore_snapshot_bytes_atomic_with_limit(
+            &snapshot_bytes,
+            &dest_db,
+            &dest_media,
+            None,
+            exact_tar_len,
+        )
+        .expect("restore with same limit must succeed");
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::read(dest_media.join("portada.webp")).expect("read restored media"),
+            photo_bytes
+        );
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
