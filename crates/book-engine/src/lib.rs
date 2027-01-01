@@ -3,23 +3,34 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+#[cfg(feature = "pdf")]
 pub mod compiler;
+#[cfg(feature = "pdf")]
 pub mod curation;
+#[cfg(feature = "pdf")]
 pub mod dpi;
+pub mod print_provider;
 
 use std::str::FromStr;
 
+#[cfg(feature = "pdf")]
 pub use compiler::{
     compile_book_pdfs, compile_book_pdfs_with_food_names, compute_cover_dimensions,
     compute_text_block_thickness_mm,
 };
+#[cfg(feature = "pdf")]
 pub use curation::{
     curate_book_chapters, BookCurationOptions, CuratableRecipe, CuratedBookPlan,
     SAFE_ASSISTANT_BATCH_CHARS, SAFE_ASSISTANT_BATCH_RECIPES,
 };
+#[cfg(feature = "pdf")]
 pub use dpi::{
     audit_photo_for_box, compute_effective_dpi, inspect_image_dimensions, BookPhotoAsset,
     DpiAuditReport, DpiWarning, PhotoLayoutMode, IDEAL_PRINT_DPI, MIN_PRINT_DPI, MM_PER_INCH,
+};
+pub use print_provider::{
+    LocalEstimatorPrintProvider, PrintCheckoutRequest, PrintCheckoutResponse, PrintProvider,
+    PrintProviderError, PrintQuoteRequest, PrintQuoteResponse,
 };
 use recetario_domain::{BookOutline, DomainError};
 use serde::{Deserialize, Serialize};
@@ -235,6 +246,7 @@ pub struct CoverDimensions {
 }
 
 /// Paquete editorial resultante con ambos PDFs listos para imprenta y el informe de preimpresión.
+#[cfg(feature = "pdf")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompiledBookBundle {
     pub interior_pdf: Vec<u8>,

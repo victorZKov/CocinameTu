@@ -15,7 +15,11 @@ use recetario_crypto::{
     XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_domain::new_uuid_v7;
-use serde::{Deserialize, Serialize};
+pub use recetario_domain::relay_protocol::{
+    ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
+    CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
+    RevokeSyncChannelResponse, SyncDeltaWire, SyncFetchQuery,
+};
 use tokio::sync::watch;
 
 use crate::{current_unix_seconds, is_safe_identifier, json_error, RelayAppState};
@@ -83,13 +87,6 @@ pub enum SyncStoreError {
     InvalidRevokeSecret,
     #[error("almacén de canales bloqueado por un fallo anterior")]
     Poisoned,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QrPairedNotification {
-    pub session_id: String,
-    pub channel_id: String,
-    pub sealed_handshake_b64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -445,65 +442,6 @@ impl QrSyncHub {
         entry.xwing_pubkey = Some(tampered_pubkey);
         Ok(())
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateQrSessionRequest {
-    pub session_id: Option<String>,
-    pub xwing_pubkey_b64: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateQrSessionResponse {
-    pub session_id: String,
-    pub ttl_seconds: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApproveQrSessionRequest {
-    pub channel_id: String,
-    pub revoke_token_hash_b64: String,
-    pub sealed_handshake_b64: String,
-    pub initial_sync_blob_b64: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApproveQrSessionResponse {
-    pub session_id: String,
-    pub channel_id: String,
-    pub initial_seq: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct SyncFetchQuery {
-    pub after_seq: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SyncDeltaWire {
-    pub seq: u64,
-    pub blob_b64: String,
-    pub created_at_unix: i64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ListSyncDeltasResponse {
-    pub channel_id: String,
-    pub latest_seq: u64,
-    pub deltas: Vec<SyncDeltaWire>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PostSyncDeltaResponse {
-    pub channel_id: String,
-    pub seq: u64,
-    pub size_bytes: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RevokeSyncChannelResponse {
-    pub channel_id: String,
-    pub revoked: bool,
 }
 
 /// Traduce un error del almacén de canales a respuesta HTTP.

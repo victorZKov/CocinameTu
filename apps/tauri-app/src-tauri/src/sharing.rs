@@ -24,15 +24,15 @@ use recetario_db::{
     Database, DbError, ImportConflict, ImportOutcome, ImportResolution, PendingSyncOp,
     ShareLinkRecord, StoredRecipe,
 };
+use recetario_domain::relay_protocol::{
+    current_unix_seconds, ListMailboxItemsResponse, ListSyncDeltasResponse, MailboxItemMeta,
+    PostSyncDeltaResponse, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
+};
 use recetario_domain::{
     new_uuid_v7, sanitize_public_hint_title, slugify, ExtractionEngine, RecipeDocV1, ShareBundleV1,
     SharedRecipeEntry, SourceType,
 };
 use recetario_nutrition::analyze_recipe_nutrition;
-use recetario_relay_server::{
-    current_unix_seconds, ListMailboxItemsResponse, ListSyncDeltasResponse, MailboxItemMeta,
-    PostSyncDeltaResponse, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
-};
 use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 

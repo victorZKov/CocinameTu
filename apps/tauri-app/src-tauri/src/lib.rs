@@ -15,6 +15,9 @@ use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
+use recetario_book_engine::print_provider::{
+    LocalEstimatorPrintProvider, PrintProvider, PrintQuoteRequest,
+};
 use recetario_book_engine::{
     compile_book_pdfs, inspect_image_dimensions, BindingType, BookPhotoAsset, BookProjectSpec,
     BookTemplateStyle, CuratableRecipe, TrimSize,
@@ -29,6 +32,9 @@ use recetario_db::{
     CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput,
     StoredRecipe,
 };
+use recetario_domain::relay_protocol::{
+    current_unix_seconds, ApproveQrSessionRequest, ApproveQrSessionResponse,
+};
 use recetario_domain::{
     new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
@@ -40,10 +46,6 @@ use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, 
 use recetario_nutrition::{
     analyze_recipe_nutrition, apply_substitutions, suggest_substitutions, AppliedSubstitution,
     FoodCatalogIndex,
-};
-use recetario_relay_server::{
-    current_unix_seconds, ApproveQrSessionRequest, ApproveQrSessionResponse,
-    LocalEstimatorPrintProvider, PrintProvider, PrintQuoteRequest,
 };
 use recetario_sync_backup::{
     create_snapshot_bytes, restore_snapshot_bytes_atomic, restore_snapshot_bytes_into_database,

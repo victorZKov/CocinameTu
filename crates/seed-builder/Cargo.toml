@@ -6,11 +6,26 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["cli"]
+cli = ["dep:csv", "dep:recetario-db", "dep:thiserror"]
+wasm-pack = ["dep:wasm-bindgen-cli-support"]
+
+[[bin]]
+name = "seed-builder"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "build_pwa_wasm"
+path = "src/bin/build_pwa_wasm.rs"
+required-features = ["wasm-pack"]
+
 [dependencies]
-csv.workspace = true
-recetario-db.workspace = true
+csv = { workspace = true, optional = true }
+recetario-db = { workspace = true, optional = true }
 recetario-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-wasm-bindgen-cli-support.workspace = true
+thiserror = { workspace = true, optional = true }
+wasm-bindgen-cli-support = { workspace = true, optional = true }

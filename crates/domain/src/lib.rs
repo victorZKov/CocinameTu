@@ -6,6 +6,7 @@
 mod amounts;
 pub mod import;
 pub mod local_ai;
+pub mod relay_protocol;
 pub mod search_filters;
 
 use std::collections::HashSet;
@@ -19,6 +20,14 @@ pub use import::{
 pub use local_ai::{
     BookChapterPlan, BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant,
     MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
+};
+pub use relay_protocol::{
+    current_unix_seconds, ApiErrorBody, ApproveQrSessionRequest, ApproveQrSessionResponse,
+    CreateQrSessionRequest, CreateQrSessionResponse, ListMailboxItemsResponse,
+    ListSyncDeltasResponse, MailboxItemMeta, PostMailboxItemResponse, PostSyncDeltaResponse,
+    PrintFileUploadResponse, QrPairedNotification, RegisterMailboxRequest, RegisterMailboxResponse,
+    RevokeSyncChannelResponse, ShareUploadQuery, ShareUploadResponse, SyncDeltaWire,
+    SyncFetchQuery, DELETE_SECRET_BYTES, DELETE_SECRET_HEADER,
 };
 pub use search_filters::{
     extract_explicit_filters, recipe_matches_filters, ExtractedQuery, SearchFilters,
