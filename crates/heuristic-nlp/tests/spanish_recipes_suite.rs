@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use recetario_db::{Database, SaveRecipeInput};
 use recetario_domain::{DishCategory, ExtractionEngine, ScalingMode, SourceType, SubstitutionGoal};
-use recetario_heuristic_nlp::{parse_ocr_recipe, parse_timer_seconds};
+use recetario_heuristic_nlp::{parse_ocr_recipe, parse_step_instruction, parse_timer_seconds};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
 
 struct RecipeFixture {
@@ -1005,4 +1005,23 @@ fn durations_without_digits() {
     );
     assert_eq!(parse_timer_seconds("Cocer 1.5 h"), Some(5400));
     assert_eq!(parse_timer_seconds("Cocer 1,5 h"), Some(5400));
+}
+
+#[test]
+fn fahrenheit_is_converted() {
+    let paso = parse_step_instruction(1, "Hornear a 350°F 30 minutos").expect("paso");
+    assert_eq!(paso.temperature_celsius, Some(177));
+    assert_eq!(paso.timer_seconds, Some(1800));
+
+    let paso_400 = parse_step_instruction(2, "Hornear a 400 °F").expect("paso 400");
+    assert_eq!(paso_400.temperature_celsius, Some(204));
+
+    let paso_f_word =
+        parse_step_instruction(3, "Precalentar a 350 grados Fahrenheit").expect("paso F");
+    assert_eq!(paso_f_word.temperature_celsius, Some(177));
+
+    let paso_c =
+        parse_step_instruction(4, "Hornear a 180 ºC entre 20 y 25 minutos").expect("paso C");
+    assert_eq!(paso_c.temperature_celsius, Some(180));
+    assert_eq!(paso_c.timer_seconds, Some(1500));
 }

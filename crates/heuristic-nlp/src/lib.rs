@@ -75,7 +75,7 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                     r"(?:^|\s+)\d{1,2}[.)]\s+",
                 )?,
                 temp_degrees: Regex::new(
-                    r"(?i)\b(\d{2,3})\s*(?:º\s*c|°\s*c|ºc|°c|o\s*c\b|º|°|grados(?:\s*cent[ií]grados|\s*celsius)?)",
+                    r"(?i)\b(\d{2,3})\s*((?:º|°)\s*[cf]\b|o\s*[cf]\b|grados\s*(?:cent[ií]grados|celsius|fahrenheit|f\b)|[º°]|grados|f\b)",
                 )?,
                 time_hour_fraction: Regex::new(
                     r"(?i)\b(?:(\d+|una)\s+)?(?:horas?|hrs?|h)\s+(y\s+media|y\s+cuarto|menos\s+cuarto)\b",
@@ -1534,9 +1534,22 @@ fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Opt
 fn extract_temperature_celsius(instruction: &str, pat: &CompiledPatterns) -> Option<u16> {
     for cap in pat.temp_degrees.captures_iter(instruction) {
         if let Some(m) = cap.get(1) {
-            if let Ok(temp) = m.as_str().parse::<u16>() {
-                if (30..=350).contains(&temp) {
-                    return Some(temp);
+            if let Ok(raw_temp) = m.as_str().parse::<f64>() {
+                let unit = cap
+                    .get(2)
+                    .map(|u| u.as_str().trim().to_lowercase())
+                    .unwrap_or_default();
+                let is_fahrenheit = unit.contains("fahrenheit") || unit.ends_with('f');
+                let celsius = if is_fahrenheit {
+                    (raw_temp - 32.0) * 5.0 / 9.0
+                } else {
+                    raw_temp
+                };
+                if celsius.is_finite() {
+                    let rounded = celsius.round();
+                    if (30.0..=350.0).contains(&rounded) {
+                        return Some(rounded as u16);
+                    }
                 }
             }
         }
