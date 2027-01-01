@@ -72,8 +72,52 @@ pub async fn security_headers_middleware(request: Request, next: Next) -> Respon
     response
 }
 
-/// Endpoint explícito de cierre de sesión Web (`Clear-Site-Data`) para purgar almacenamiento del navegador.
-pub async fn handle_web_logout() -> Response {
+/// `true` si las cabeceras que fija el navegador demuestran que la petición sale de una página
+/// del propio sitio.
+///
+/// `Sec-Fetch-Site` y `Origin` las escribe el navegador y el código de una página no puede
+/// cambiarlas. Se exige `Sec-Fetch-Site: same-origin` o, si el navegador no la envía, un `Origin`
+/// cuyo host coincide con el `Host` de la petición. Cuando llegan las dos, deben cumplirse las dos.
+pub fn is_same_origin_request(
+    headers: &header::HeaderMap,
+    request_authority: Option<&str>,
+) -> bool {
+    let header_text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+
+    let origin_matches = header_text("origin").map(|origin| {
+        let origin_host = origin
+            .split_once("://")
+            .map(|(_, rest)| rest.trim_end_matches('/'));
+        let host = header_text("host").or(request_authority);
+        matches!(
+            (origin_host, host),
+            (Some(origin_host), Some(host)) if origin_host.eq_ignore_ascii_case(host)
+        )
+    });
+
+    match (header_text("sec-fetch-site"), origin_matches) {
+        (Some(site), None) => site == "same-origin",
+        (Some(site), Some(origin_ok)) => site == "same-origin" && origin_ok,
+        (None, Some(origin_ok)) => origin_ok,
+        (None, None) => false,
+    }
+}
+
+/// `POST /v1/web/logout` — Cierre de sesión de la web: responde con `Clear-Site-Data` para que el
+/// navegador borre lo que el sitio guarda en él.
+///
+/// El navegador aplica esa cabecera a cualquier respuesta del origen, también a la de un formulario
+/// enviado desde otro sitio, así que solo se envía a peticiones que salen del propio sitio
+/// ([`is_same_origin_request`]). El resto recibe `403` sin la cabecera.
+pub async fn handle_web_logout(request: Request) -> Response {
+    let authority = request.uri().authority().map(|a| a.as_str().to_string());
+    if !is_same_origin_request(request.headers(), authority.as_deref()) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "cross_site_logout_rejected",
+            "el cierre de sesión solo se acepta desde la propia web",
+        );
+    }
     (
         StatusCode::NO_CONTENT,
         [("clear-site-data", "\"cookies\", \"storage\", \"cache\"")],
