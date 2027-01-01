@@ -1,9 +1,10 @@
 <script lang="ts">
   import { AppShell, prepareCoverForSharing, userMessage } from '@recetario/ui-shared';
-  import { downloadBase64File } from './browserDownload.js';
+  import { downloadBase64File, downloadBytes } from './browserDownload.js';
   import EphemeralBanner from './components/EphemeralBanner.svelte';
   import SiteFooter from './components/SiteFooter.svelte';
   import SiteHeader from './components/SiteHeader.svelte';
+  import VaultRecoveryBanner from './components/VaultRecoveryBanner.svelte';
   import WebSettings from './components/WebSettings.svelte';
   import { handleEphemeralBeforeUnload, shouldWarnBeforeUnload } from './ephemeralSession.js';
   import LegalView from './routes/LegalView.svelte';
@@ -67,11 +68,64 @@
   let vaultState = $state<WebVaultState>(backend.getVaultState());
   let ephemeralActionBusy = $state(false);
   let ephemeralActionError = $state('');
+  let vaultRecoveryBusy = $state(false);
+  let vaultRecoveryError = $state('');
 
   function go(path: string): void {
     history.pushState({}, '', path);
     route = readRoute();
     window.scrollTo(0, 0);
+  }
+
+  async function retryVaultFromBanner(): Promise<void> {
+    if (vaultRecoveryBusy) return;
+    vaultRecoveryBusy = true;
+    vaultRecoveryError = '';
+    try {
+      const opened = await backend.retryOpenVault();
+      if (opened) {
+        loads += 1;
+      } else {
+        vaultRecoveryError =
+          'La bóveda sigue sin poder abrirse. Puedes descargar una copia cifrada o empezar vacío.';
+      }
+    } catch (err) {
+      vaultRecoveryError = userMessage(err, 'No se ha podido reintentar la apertura.');
+    } finally {
+      vaultRecoveryBusy = false;
+    }
+  }
+
+  async function downloadRawVaultFromBanner(): Promise<void> {
+    if (vaultRecoveryBusy) return;
+    vaultRecoveryBusy = true;
+    vaultRecoveryError = '';
+    try {
+      const raw = await backend.readRawUnreadableVaultBytes();
+      if (!raw || raw.byteLength === 0) {
+        vaultRecoveryError = 'No se han encontrado bytes cifrados en este navegador.';
+        return;
+      }
+      downloadBytes('cocinametu-boveda-cifrada.enc', raw, 'application/octet-stream');
+    } catch (err) {
+      vaultRecoveryError = userMessage(err, 'No se ha podido descargar la copia cifrada.');
+    } finally {
+      vaultRecoveryBusy = false;
+    }
+  }
+
+  async function resetVaultFromBanner(): Promise<void> {
+    if (vaultRecoveryBusy) return;
+    vaultRecoveryBusy = true;
+    vaultRecoveryError = '';
+    try {
+      await backend.resetUnreadableVault(true);
+      loads += 1;
+    } catch (err) {
+      vaultRecoveryError = userMessage(err, 'No se ha podido restablecer la bóveda.');
+    } finally {
+      vaultRecoveryBusy = false;
+    }
   }
 
   async function enableRememberFromBanner(): Promise<void> {
@@ -162,6 +216,15 @@
 </script>
 
 {#if route.kind === 'app'}
+  {#if vaultState.vaultCorruptOrUnreadable}
+    <VaultRecoveryBanner
+      busy={vaultRecoveryBusy}
+      error={vaultRecoveryError}
+      onRetry={() => void retryVaultFromBanner()}
+      onDownloadRaw={() => void downloadRawVaultFromBanner()}
+      onConfirmReset={() => void resetVaultFromBanner()}
+    />
+  {/if}
   {#if vaultState.persistenceMode === 'ephemeral_ram'}
     <EphemeralBanner
       recipeCount={vaultState.recipeCount}

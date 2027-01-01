@@ -268,6 +268,47 @@ interface RawSubstitutionSuggestion {
 export interface WebVaultState {
   persistenceMode: WebPersistenceMode;
   recipeCount: number;
+  vaultCorruptOrUnreadable: boolean;
+}
+
+export interface WasmPwaBackendDeps {
+  ensureWasmReady: () => Promise<void>;
+  readEncryptedVaultBytes: () => Promise<Uint8Array | null>;
+  writeEncryptedVaultBytes: (bytes: Uint8Array) => Promise<void>;
+  wipeSavedRecipes: () => Promise<void>;
+  wipeDeviceStorage: () => Promise<void>;
+  getOrCreateDeviceWrapToken: () => string;
+  readSavedPersistenceMode: () => WebPersistenceMode;
+  savePersistenceMode: (mode: WebPersistenceMode) => void;
+  openDeviceVault: (token: string, encrypted: Uint8Array) => string;
+  sealDeviceVault: (token: string, recipesJson: string) => Uint8Array;
+  buildRecipeCardJson: (docJson: string, catalogJson: string) => string;
+  parseOcrRecipe: (rawText: string, catalogJson: string) => string;
+  buildWrittenRecipe: (fieldsJson: string, existingJson: string, catalogJson: string) => string;
+  destroyWebSession: () => void;
+  decodeBase64Url: (input: string) => Uint8Array;
+  fetchImpl: typeof fetch;
+}
+
+function defaultBackendDeps(): WasmPwaBackendDeps {
+  return {
+    ensureWasmReady,
+    readEncryptedVaultBytes,
+    writeEncryptedVaultBytes,
+    wipeSavedRecipes,
+    wipeDeviceStorage,
+    getOrCreateDeviceWrapToken,
+    readSavedPersistenceMode,
+    savePersistenceMode,
+    openDeviceVault: wasm_open_device_vault,
+    sealDeviceVault: wasm_seal_device_vault,
+    buildRecipeCardJson: wasm_build_recipe_card_json,
+    parseOcrRecipe: wasm_parse_ocr_recipe,
+    buildWrittenRecipe: wasm_build_written_recipe,
+    destroyWebSession: wasm_destroy_web_session,
+    decodeBase64Url: wasm_decode_base64url,
+    fetchImpl: (...args) => fetch(...args),
+  };
 }
 
 export class WasmPwaBackend implements RecetarioBackend {
@@ -276,6 +317,9 @@ export class WasmPwaBackend implements RecetarioBackend {
   readonly canMakeBook = false;
   private recipes: RecipeCardItem[] = [];
   private stateListeners = new Set<(state: WebVaultState) => void>();
+  private readonly deps: WasmPwaBackendDeps;
+  private vaultCorruptOrUnreadable = false;
+  private unreadableVaultBytes: Uint8Array | null = null;
   /** Envíos cifrados creados sin servidor: solo se pueden abrir en esta misma sesión. */
   private localShares = new Map<string, Uint8Array>();
   /** Enlaces creados en esta sesión, el más reciente primero. No se guardan al cerrar la página. */
@@ -291,16 +335,18 @@ export class WasmPwaBackend implements RecetarioBackend {
   private lastBookPreview: BookPreviewState | null = null;
   private initialized = false;
 
-  private persistenceMode: WebPersistenceMode = readSavedPersistenceMode();
+  private persistenceMode: WebPersistenceMode;
   private linkedChannelId: string | null = null;
   private linkedDeviceLabel: string | null = null;
   private lastSyncedSeq = 0;
 
-  constructor() {
+  constructor(deps: Partial<WasmPwaBackendDeps> = {}) {
+    this.deps = { ...defaultBackendDeps(), ...deps };
+    this.persistenceMode = this.deps.readSavedPersistenceMode();
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => {
         if (this.persistenceMode === 'ephemeral_ram') {
-          wasm_destroy_web_session();
+          this.deps.destroyWebSession();
         }
       });
     }
@@ -310,10 +356,15 @@ export class WasmPwaBackend implements RecetarioBackend {
     return this.persistenceMode;
   }
 
+  isVaultCorruptOrUnreadable(): boolean {
+    return this.vaultCorruptOrUnreadable;
+  }
+
   getVaultState(): WebVaultState {
     return {
       persistenceMode: this.persistenceMode,
       recipeCount: this.recipes.length,
+      vaultCorruptOrUnreadable: this.vaultCorruptOrUnreadable,
     };
   }
 
@@ -341,24 +392,57 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   async setPersistenceMode(nextMode: WebPersistenceMode): Promise<void> {
     await this.ensureOpened();
+    if (this.vaultCorruptOrUnreadable && nextMode === 'ephemeral_ram') {
+      throw new Error(
+        'Hay una bóveda cifrada anterior que no se puede abrir. Descarga una copia o restablécela con confirmación antes de cambiar de modo.',
+      );
+    }
     this.persistenceMode = nextMode;
-    if (nextMode === 'ephemeral_ram') await wipeSavedRecipes();
-    savePersistenceMode(nextMode);
+    if (nextMode === 'ephemeral_ram') await this.deps.wipeSavedRecipes();
+    this.deps.savePersistenceMode(nextMode);
+    await this.persistIfConfigured();
+    this.notifyState();
+  }
+
+  async retryOpenVault(): Promise<boolean> {
+    this.initialized = false;
+    await this.ensureOpened();
+    return !this.vaultCorruptOrUnreadable;
+  }
+
+  async readRawUnreadableVaultBytes(): Promise<Uint8Array | null> {
+    if (this.unreadableVaultBytes) {
+      const copy = new Uint8Array(this.unreadableVaultBytes.byteLength);
+      copy.set(this.unreadableVaultBytes);
+      return copy;
+    }
+    return this.deps.readEncryptedVaultBytes();
+  }
+
+  async resetUnreadableVault(confirmed: boolean): Promise<void> {
+    if (!confirmed) {
+      throw new Error('Se requiere confirmación expresa para restablecer la bóveda cifrada.');
+    }
+    await this.deps.ensureWasmReady();
+    await this.deps.wipeSavedRecipes();
+    this.vaultCorruptOrUnreadable = false;
+    this.unreadableVaultBytes = null;
+    this.initialized = true;
     await this.persistIfConfigured();
     this.notifyState();
   }
 
   private async ensureOpened(): Promise<void> {
-    await ensureWasmReady();
+    await this.deps.ensureWasmReady();
     if (this.initialized) return;
     this.initialized = true;
 
     if (this.persistenceMode === 'remember_encrypted') {
-      const encrypted = await readEncryptedVaultBytes();
-      if (encrypted) {
+      const encrypted = await this.deps.readEncryptedVaultBytes();
+      if (encrypted && encrypted.byteLength > 0) {
         try {
-          const token = getOrCreateDeviceWrapToken();
-          const restored = JSON.parse(wasm_open_device_vault(token, encrypted)) as {
+          const token = this.deps.getOrCreateDeviceWrapToken();
+          const restored = JSON.parse(this.deps.openDeviceVault(token, encrypted)) as {
             channel_id: string;
             device_label: string;
             recipes_json: string;
@@ -366,6 +450,8 @@ export class WasmPwaBackend implements RecetarioBackend {
           const parsedRecipes = JSON.parse(restored.recipes_json) as RecipeCardItem[];
           if (Array.isArray(parsedRecipes)) {
             this.recipes = parsedRecipes;
+            this.vaultCorruptOrUnreadable = false;
+            this.unreadableVaultBytes = null;
             if (restored.channel_id !== 'local-standalone') {
               this.linkedChannelId = restored.channel_id;
               this.linkedDeviceLabel = restored.device_label;
@@ -373,27 +459,40 @@ export class WasmPwaBackend implements RecetarioBackend {
             this.notifyState();
             return;
           }
+          this.vaultCorruptOrUnreadable = true;
+          this.unreadableVaultBytes = encrypted;
+          this.recipes = [];
+          this.notifyState();
+          return;
         } catch {
-          // La clave de este navegador ya no abre lo guardado: se empieza de cero.
+          // Proteger los bytes existentes: marcar la bóveda como ilegible sin sobrescribirla.
+          this.vaultCorruptOrUnreadable = true;
+          this.unreadableVaultBytes = encrypted;
+          this.recipes = [];
+          this.notifyState();
+          return;
         }
       }
     }
+    this.vaultCorruptOrUnreadable = false;
+    this.unreadableVaultBytes = null;
     this.notifyState();
   }
 
   private async persistIfConfigured(): Promise<void> {
     if (this.persistenceMode !== 'remember_encrypted') return;
+    if (this.vaultCorruptOrUnreadable) return;
     try {
-      const token = getOrCreateDeviceWrapToken();
-      const encrypted = wasm_seal_device_vault(token, JSON.stringify(this.recipes));
-      await writeEncryptedVaultBytes(encrypted);
+      const token = this.deps.getOrCreateDeviceWrapToken();
+      const encrypted = this.deps.sealDeviceVault(token, JSON.stringify(this.recipes));
+      await this.deps.writeEncryptedVaultBytes(encrypted);
     } catch {
       // Ignorar si OPFS/IndexedDB no están disponibles
     }
   }
 
   private buildRecipeCard(docJson: string): RecipeCardItem {
-    return JSON.parse(wasm_build_recipe_card_json(docJson, CATALOG_JSON)) as RecipeCardItem;
+    return JSON.parse(this.deps.buildRecipeCardJson(docJson, CATALOG_JSON)) as RecipeCardItem;
   }
 
   async startQrWebSession(
@@ -568,18 +667,20 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async logoutAndWipeLocalData(): Promise<void> {
-    wasm_destroy_web_session();
+    this.deps.destroyWebSession();
     this.linkedChannelId = null;
     this.linkedDeviceLabel = null;
     this.lastSyncedSeq = 0;
     this.recipes = [];
+    this.vaultCorruptOrUnreadable = false;
+    this.unreadableVaultBytes = null;
     this.localShares.clear();
     this.shareLinks = [];
     this.pendingImports.clear();
     this.lastBookPreview = null;
     this.initialized = false;
-    await wipeDeviceStorage();
-    this.persistenceMode = readSavedPersistenceMode();
+    await this.deps.wipeDeviceStorage();
+    this.persistenceMode = this.deps.readSavedPersistenceMode();
     this.notifyState();
   }
 
@@ -608,7 +709,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     const previous = this.recipes.find((r) => r.doc.id === recipeId);
     let docJson: string;
     try {
-      docJson = wasm_build_written_recipe(
+      docJson = this.deps.buildWrittenRecipe(
         JSON.stringify(fields),
         previous ? JSON.stringify(previous.doc) : '',
         CATALOG_JSON,
@@ -672,7 +773,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   async captureFromOcrText(rawOcrText: string): Promise<RecipeCardItem> {
     await this.ensureOpened();
-    const docJson = wasm_parse_ocr_recipe(rawOcrText, CATALOG_JSON);
+    const docJson = this.deps.parseOcrRecipe(rawOcrText, CATALOG_JSON);
     const card = this.buildRecipeCard(docJson);
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
