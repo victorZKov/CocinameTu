@@ -1,10 +1,16 @@
 // Las páginas se piden siempre a la red, para que quien vuelve vea la última versión. Los archivos
 // de `/assets/` llevan un resumen en el nombre y no cambian: esos sí salen de la copia guardada.
-const CACHE_NAME = 'cocinametu-offline-v2';
+const CACHE_NAME = 'cocinametu-offline-v3';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(['/', '/manifest.webmanifest'])),
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        cache.addAll(
+          ['/', '/manifest.webmanifest'].map((path) => new Request(path, { cache: 'reload' })),
+        ),
+      ),
   );
   self.skipWaiting();
 });
@@ -26,7 +32,8 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate' && !url.pathname.startsWith('/descargas/')) {
     event.respondWith(
-      fetch(req)
+      // `no-cache`: el servidor anterior dejaba que el navegador guardase las páginas mucho tiempo.
+      fetch(req, { cache: 'no-cache' })
         .then((resp) => {
           // Los enlaces de recetas (`/s/…`) llevan etiquetas propias: no se guardan como página común.
           if (resp.ok && !url.pathname.startsWith('/s/')) {
