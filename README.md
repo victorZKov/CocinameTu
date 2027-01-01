@@ -149,6 +149,8 @@ El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su pr
 
 El servidor debe estar detrás de un proxy inverso que fije `X-Forwarded-For`, porque el límite de peticiones se aplica por esa IP. La lista completa de variables, el contrato HTTP y lo pendiente están en [`SHARING_SPEC.md`](./SHARING_SPEC.md).
 
+`docker-compose.yml` acota los recursos del contenedor `cocinametu-web` con `mem_limit: 1g`, `memswap_limit: 1g` (sin swap adicional más allá de 1 GiB de RAM) y `pids_limit: 256`. Ajusta estas tres claves en `docker-compose.yml` según la memoria disponible y la carga esperada de la máquina anfitriona.
+
 ---
 
 ## Estado del Roadmap
