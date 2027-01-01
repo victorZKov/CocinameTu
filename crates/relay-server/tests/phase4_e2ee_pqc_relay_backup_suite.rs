@@ -487,7 +487,7 @@ async fn e2e_encrypted_tar_zst_argon2id_snapshot_dedup_restore_and_webdav_roundt
 
     let backup_file = temp_root.join("familia_backup.tar.zst.enc");
     let protection = BackupProtection::EncryptedPassphrase {
-        passphrase: "clave-maestra-familiar-2026".to_string(),
+        passphrase: "clave-maestra-familiar-2026".to_string().into(),
         params: Argon2BackupParams::interactive_fast(),
     };
 
@@ -552,7 +552,7 @@ async fn e2e_encrypted_tar_zst_argon2id_snapshot_dedup_restore_and_webdav_roundt
     let dav_client = WebDavBackupClient::new(WebDavConfig {
         base_url: format!("http://{addr}/remote.php/dav/files/familia"),
         username: "familia".to_string(),
-        password: "app-password".to_string(),
+        password: "app-password".to_string().into(),
     })
     .expect("dav client");
 

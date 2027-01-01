@@ -1,13 +1,27 @@
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::BackupError;
 
 /// Configuración de conexión a un servidor WebDAV autoalojado del usuario (Nextcloud, OwnCloud, Synology NAS).
-#[derive(Debug, Clone)]
+///
+/// `Debug` está implementado a mano para no imprimir la contraseña.
+#[derive(Clone)]
 pub struct WebDavConfig {
     pub base_url: String,
     pub username: String,
-    pub password: String,
+    /// Contraseña del servidor WebDAV. Se borra de la memoria al destruirse.
+    pub password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for WebDavConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebDavConfig")
+            .field("base_url", &self.base_url)
+            .field("username", &self.username)
+            .field("password", &"<oculto>")
+            .finish()
+    }
 }
 
 /// Cliente asíncrono WebDAV sobre `reqwest` + `rustls` (0 dependencias OpenSSL, 0 AWS S3 / Cloudflare R2).
@@ -40,7 +54,7 @@ impl WebDavBackupClient {
         let resp = self
             .http
             .put(&url)
-            .basic_auth(&self.config.username, Some(&self.config.password))
+            .basic_auth(&self.config.username, Some(self.config.password.as_str()))
             .header("Content-Type", "application/octet-stream")
             .body(payload)
             .send()
@@ -62,7 +76,7 @@ impl WebDavBackupClient {
         let resp = self
             .http
             .get(&url)
-            .basic_auth(&self.config.username, Some(&self.config.password))
+            .basic_auth(&self.config.username, Some(self.config.password.as_str()))
             .send()
             .await
             .map_err(|e| BackupError::RemoteTransport(e.to_string()))?;

@@ -22,6 +22,7 @@ use rusqlite::{backup::Backup, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig};
 
@@ -80,15 +81,31 @@ pub enum BackupError {
 }
 
 /// Modo de protección criptográfica local de un snapshot `.tar.zst`.
-#[derive(Debug, Clone)]
+///
+/// `Debug` está implementado a mano para no imprimir la contraseña.
+#[derive(Clone)]
 pub enum BackupProtection {
     /// `.tar.zst` sin cifrar (ej. para inspección local rápida).
     PlainTarZst,
     /// `.tar.zst` cifrado con `Argon2id` + `XChaCha20-Poly1305` (256 bits).
     EncryptedPassphrase {
-        passphrase: String,
+        /// Contraseña de la copia. Se borra de la memoria al destruirse.
+        passphrase: Zeroizing<String>,
         params: Argon2BackupParams,
     },
+}
+
+impl std::fmt::Debug for BackupProtection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlainTarZst => f.write_str("PlainTarZst"),
+            Self::EncryptedPassphrase { params, .. } => f
+                .debug_struct("EncryptedPassphrase")
+                .field("passphrase", &"<oculto>")
+                .field("params", params)
+                .finish(),
+        }
+    }
 }
 
 /// Entrada individual de archivo multimedia deduplicado dentro del manifiesto del backup.
@@ -1794,6 +1811,50 @@ mod tests {
     }
 
     #[test]
+    fn backup_protection_debug_hides_passphrase() {
+        let protection = BackupProtection::EncryptedPassphrase {
+            passphrase: "clave-que-no-debe-imprimirse".to_string().into(),
+            params: Argon2BackupParams::default(),
+        };
+        let shown = format!("{protection:?}");
+        assert!(
+            !shown.contains("clave-que-no-debe-imprimirse"),
+            "Debug must not print the passphrase: {shown}"
+        );
+        assert!(shown.contains("<oculto>"));
+        assert!(shown.contains("65536"), "params are still shown: {shown}");
+        assert_eq!(
+            format!("{:?}", BackupProtection::PlainTarZst),
+            "PlainTarZst"
+        );
+
+        // El tipo del campo es `Zeroizing<String>`: esta asignación no compila con otro tipo.
+        if let BackupProtection::EncryptedPassphrase { passphrase, .. } = &protection {
+            let typed: &Zeroizing<String> = passphrase;
+            assert_eq!(typed.as_str(), "clave-que-no-debe-imprimirse");
+        }
+    }
+
+    #[test]
+    fn webdav_config_debug_hides_password() {
+        let config = WebDavConfig {
+            base_url: "https://nas.example/dav".to_string(),
+            username: "familia".to_string(),
+            password: "clave-del-nas-que-no-debe-imprimirse".to_string().into(),
+        };
+        let shown = format!("{config:?}");
+        assert!(
+            !shown.contains("clave-del-nas-que-no-debe-imprimirse"),
+            "Debug must not print the password: {shown}"
+        );
+        assert!(shown.contains("<oculto>"));
+        assert!(shown.contains("familia"));
+
+        let typed: &Zeroizing<String> = &config.password;
+        assert_eq!(typed.as_str(), "clave-del-nas-que-no-debe-imprimirse");
+    }
+
+    #[test]
     fn restore_rejects_gnu_sparse_entry() {
         // 1536 bytes de tar que declaran una entrada de 520 MiB rellena de ceros.
         let tar_bytes = gnu_sparse_tar(520 * 1024 * 1024);
@@ -2010,7 +2071,7 @@ mod tests {
             &db,
             None,
             &BackupProtection::EncryptedPassphrase {
-                passphrase: passphrase.to_string(),
+                passphrase: passphrase.to_string().into(),
                 params: Argon2BackupParams::interactive_fast(),
             },
         )

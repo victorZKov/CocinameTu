@@ -1369,7 +1369,7 @@ impl TauriCoreState {
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
         let protection = match passphrase.filter(|p| !p.trim().is_empty()) {
             Some(pw) => BackupProtection::EncryptedPassphrase {
-                passphrase: pw,
+                passphrase: zeroize::Zeroizing::new(pw),
                 params: Argon2BackupParams::default(),
             },
             None => BackupProtection::PlainTarZst,
