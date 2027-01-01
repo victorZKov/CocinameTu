@@ -85,10 +85,18 @@ pub struct CsvFoodRow {
     pub sodium_mg: f64,
     #[serde(default)]
     pub allergens: String,
+    #[serde(default = "default_food_source")]
+    pub source: String,
+    #[serde(default)]
+    pub source_ref: String,
 }
 
 const fn default_density() -> f64 {
     1.0
+}
+
+fn default_food_source() -> String {
+    "USDA_FDC".to_string()
 }
 
 impl CsvFoodRow {
@@ -120,6 +128,16 @@ impl CsvFoodRow {
             fiber_g: self.fiber_g,
             sodium_mg: self.sodium_mg,
             allergens,
+            source: if self.source.trim().is_empty() {
+                "USDA_FDC".to_string()
+            } else {
+                self.source.trim().to_string()
+            },
+            source_ref: if self.source_ref.trim().is_empty() {
+                format!("CSV:{}", self.food_id.trim())
+            } else {
+                self.source_ref.trim().to_string()
+            },
         })
     }
 }
@@ -284,6 +302,16 @@ mod tests {
         for entry in &foods {
             assert!(entry.density_g_per_ml > 0.1 && entry.density_g_per_ml < 2.5);
             assert!(entry.kcal_100g >= 0.0 && entry.kcal_100g <= 950.0);
+            assert!(
+                !entry.source.trim().is_empty(),
+                "alimento '{}' sin source",
+                entry.food_id
+            );
+            assert!(
+                !entry.source_ref.trim().is_empty(),
+                "alimento '{}' sin source_ref",
+                entry.food_id
+            );
         }
 
         let subs = default_culinary_substitutions();

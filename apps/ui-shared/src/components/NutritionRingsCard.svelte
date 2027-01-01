@@ -126,6 +126,9 @@
         )} %
       </span>
     </div>
+    <p class="nutri-disclaimer">
+      Valores orientativos calculados a partir de tablas de composición (USDA FoodData Central). Ante alergias o intolerancias alimentarias, verifica siempre el etiquetado de cada ingrediente.
+    </p>
   {:else}
     <p class="loading-note">Calculando macros en local...</p>
   {/if}
@@ -205,6 +208,13 @@
 
   .loading-note {
     font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+
+  .nutri-disclaimer {
+    margin: 0;
+    font-size: 0.75rem;
+    line-height: 1.4;
     color: var(--text-secondary);
   }
 </style>

@@ -1,5 +1,6 @@
 [package]
 name = "seed-builder"
+default-run = "seed-builder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
