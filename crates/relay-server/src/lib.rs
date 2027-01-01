@@ -14,13 +14,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as AxumPath, Query, State};
+use axum::body::{Bytes, HttpBody};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use recetario_crypto::{
     decode_base64url, BLAKE3_HASH_BYTES, XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES,
     XWING_PUBLIC_KEY_BYTES,
@@ -71,6 +72,13 @@ pub const DELETE_SECRET_HEADER: &str = "x-delete-secret";
 pub const DELETE_SECRET_BYTES: usize = 32;
 /// Subidas (enlaces, buzones, sobres y PDF) permitidas por IP y minuto con la configuración por defecto.
 pub const DEFAULT_UPLOADS_PER_MINUTE: u32 = 30;
+/// PDF de imprenta que el servidor recibe a la vez. Cada uno ocupa en memoria hasta
+/// `print_file_max_bytes` mientras se comprueba su SHA-256.
+pub const DEFAULT_CONCURRENT_PRINT_UPLOADS: usize = 2;
+/// Tiempo máximo para recibir el cuerpo completo de un PDF de imprenta.
+pub const DEFAULT_PRINT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Segundos que se indican en `Retry-After` cuando no hay hueco para otra subida de PDF.
+const PRINT_UPLOAD_RETRY_AFTER_SECONDS: &str = "30";
 
 const PDF_MAGIC: &[u8] = b"%PDF-";
 /// Cabecera en la que cada proxy inverso añade la dirección desde la que recibió la petición.
@@ -136,6 +144,10 @@ pub struct RelayAppState {
     /// (`RELAY_TRUSTED_PROXY_HOPS`). Con `0`, los límites de tasa usan la dirección del socket y la
     /// cabecera `X-Forwarded-For` se ignora. Ver [`resolve_client_ip`].
     pub trusted_proxy_hops: usize,
+    /// Huecos para subidas simultáneas de PDF de imprenta ([`DEFAULT_CONCURRENT_PRINT_UPLOADS`]).
+    pub print_upload_slots: Arc<tokio::sync::Semaphore>,
+    /// Tiempo máximo para recibir el cuerpo de un PDF de imprenta.
+    pub print_upload_timeout: Duration,
 }
 
 impl RelayAppState {
@@ -159,6 +171,10 @@ impl RelayAppState {
             )),
             print_file_max_bytes: DEFAULT_PRINT_FILE_MAX_BYTES,
             trusted_proxy_hops: 0,
+            print_upload_slots: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_CONCURRENT_PRINT_UPLOADS,
+            )),
+            print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
         }
     }
 
@@ -247,24 +263,36 @@ pub struct PrintFileUploadResponse {
 pub fn build_relay_router(state: RelayAppState) -> Router {
     let body_limit = state.max_blob_bytes.saturating_add(65_536);
     let print_body_limit = state.print_file_max_bytes.saturating_add(65_536);
+    // El límite de subidas se comprueba en una capa propia de cada ruta de escritura, antes de
+    // que el manejador lea el cuerpo: una dirección que lo ha agotado recibe `429` sin que el
+    // servidor reserve memoria para lo que envía.
+    let upload_limit = middleware::from_fn_with_state(state.clone(), upload_rate_limit_middleware);
 
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/s/{id}", get(web_static::handle_share_landing))
         .route("/v1/web/logout", post(web_static::handle_web_logout))
-        .route("/v1/share", post(handle_post_share))
+        .route(
+            "/v1/share",
+            post(handle_post_share).layer(upload_limit.clone()),
+        )
         .route(
             "/v1/share/{id}",
             get(handle_get_share).delete(handle_delete_share),
         )
-        .route("/v1/mailbox", post(handle_register_mailbox))
+        .route(
+            "/v1/mailbox",
+            post(handle_register_mailbox).layer(upload_limit.clone()),
+        )
         .route(
             "/v1/mailbox/{box_id}/pubkey",
             get(handle_get_mailbox_pubkey),
         )
         .route(
             "/v1/mailbox/{box_id}/items",
-            post(handle_post_mailbox_item).get(handle_list_mailbox_items),
+            post(handle_post_mailbox_item)
+                .layer(upload_limit.clone())
+                .get(handle_list_mailbox_items),
         )
         .route(
             "/v1/mailbox/{box_id}/items/{item_id}",
@@ -277,7 +305,7 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         )
         .route(
             "/v1/qr/session/{id}/approve",
-            post(qr_sync::handle_approve_qr_session),
+            post(qr_sync::handle_approve_qr_session).layer(upload_limit.clone()),
         )
         .route(
             "/v1/qr/session/{id}/stream",
@@ -286,6 +314,7 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         .route(
             "/v1/sync/{channel_id}",
             post(qr_sync::handle_post_sync_delta)
+                .layer(upload_limit.clone())
                 .get(qr_sync::handle_get_sync_deltas)
                 .delete(qr_sync::handle_revoke_sync_channel),
         )
@@ -296,6 +325,7 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
             // Los PDF de imprenta pesan más que un blob de receta: esta ruta tiene su propio límite de cuerpo.
             put(handle_put_print_file)
                 .layer(DefaultBodyLimit::max(print_body_limit))
+                .layer(upload_limit)
                 .get(handle_get_print_file),
         )
         .fallback(web_static::handle_static_or_spa_fallback)
@@ -469,7 +499,7 @@ pub fn resolve_client_ip(
 }
 
 /// Devuelve `429` si esta IP ha superado el límite de subidas por minuto.
-pub(crate) fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
+fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
     if state
         .upload_rate_limiter
         .check_allowed(&client_ip.0.to_string())
@@ -565,6 +595,36 @@ async fn rate_limit_middleware(
     next.run(request).await
 }
 
+/// Capa de las rutas de escritura: devuelve `429` antes de leer el cuerpo si la dirección ha
+/// agotado sus subidas del minuto.
+async fn upload_rate_limit_middleware(
+    State(state): State<RelayAppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    // `rate_limit_middleware` ya dejó la dirección en las extensiones; se recalcula solo si el
+    // router se montara sin esa capa.
+    let client_ip = request
+        .extensions()
+        .get::<ClientIp>()
+        .copied()
+        .unwrap_or_else(|| {
+            let peer = request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|connect_info| connect_info.0.ip());
+            ClientIp(resolve_client_ip(
+                peer,
+                request.headers(),
+                state.trusted_proxy_hops,
+            ))
+        });
+    if let Some(limited) = upload_rate_limited(&state, client_ip) {
+        return limited;
+    }
+    next.run(request).await
+}
+
 async fn handle_healthz() -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "ok",
@@ -575,13 +635,9 @@ async fn handle_healthz() -> impl IntoResponse {
 
 async fn handle_post_share(
     State(state): State<RelayAppState>,
-    Extension(client_ip): Extension<ClientIp>,
     Query(query): Query<ShareUploadQuery>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     // Un blob válido XChaCha20-Poly1305 contiene como mínimo nonce (24B) + tag (16B) + payload
     if body.len() < XCHACHA20_NONCE_BYTES + 16 + 16 {
         return json_error(
@@ -736,12 +792,8 @@ async fn handle_delete_share(
 
 async fn handle_register_mailbox(
     State(state): State<RelayAppState>,
-    Extension(client_ip): Extension<ClientIp>,
     Json(req): Json<RegisterMailboxRequest>,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     if !is_safe_identifier(&req.box_id) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -836,12 +888,8 @@ async fn handle_get_mailbox_pubkey(
 async fn handle_post_mailbox_item(
     State(state): State<RelayAppState>,
     AxumPath(box_id): AxumPath<String>,
-    Extension(client_ip): Extension<ClientIp>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     if !is_safe_identifier(&box_id) {
         return json_error(StatusCode::BAD_REQUEST, "invalid_box_id", "box_id inválido");
     }
@@ -1027,20 +1075,60 @@ async fn handle_print_checkout(
 enum PrintUploadOutcome {
     Stored { expires_at_unix: i64 },
     OrderNotFound,
-    HashMismatch,
+}
+
+/// Motivo por el que se abandona la lectura del cuerpo de un PDF de imprenta.
+enum PrintBodyError {
+    NotPdf,
+    LengthMismatch,
+    Transport,
+}
+
+/// Lee el cuerpo de un PDF de imprenta, que debe medir exactamente `declared_len` bytes, y
+/// devuelve su contenido y su SHA-256. Deja de leer en cuanto ve que no empieza por `%PDF-` o
+/// que llegan más bytes de los declarados.
+async fn read_print_pdf_body(
+    body: axum::body::Body,
+    declared_len: usize,
+) -> Result<(Vec<u8>, String), PrintBodyError> {
+    let mut stream = body.into_data_stream();
+    let mut pdf = Vec::with_capacity(declared_len);
+    let mut hasher = Sha256::new();
+    let mut magic_checked = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| PrintBodyError::Transport)?;
+        if pdf.len().saturating_add(chunk.len()) > declared_len {
+            return Err(PrintBodyError::LengthMismatch);
+        }
+        hasher.update(&chunk);
+        pdf.extend_from_slice(&chunk);
+        if !magic_checked && pdf.len() >= PDF_MAGIC.len() {
+            if !pdf.starts_with(PDF_MAGIC) {
+                return Err(PrintBodyError::NotPdf);
+            }
+            magic_checked = true;
+        }
+    }
+    if pdf.len() != declared_len {
+        return Err(PrintBodyError::LengthMismatch);
+    }
+    if !magic_checked {
+        return Err(PrintBodyError::NotPdf);
+    }
+    Ok((pdf, storage::hex_lower(&hasher.finalize())))
 }
 
 /// `PUT /v1/print/files/{order_id}/{interior|cover}.pdf` — Sube un PDF temporal de un pedido ya creado.
 /// Solo se acepta si su SHA-256 coincide con el declarado en `POST /v1/print/checkout`.
+///
+/// El cuerpo puede medir decenas de MiB, así que no se lee hasta haber comprobado todo lo que se
+/// puede comprobar sin él: el límite de subidas (capa de la ruta), los identificadores, el tamaño
+/// declarado, que el pedido existe y que hay hueco para otra subida simultánea.
 async fn handle_put_print_file(
     State(state): State<RelayAppState>,
     AxumPath((order_id, file_name)): AxumPath<(String, String)>,
-    Extension(client_ip): Extension<ClientIp>,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     if !is_safe_identifier(&order_id) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -1055,7 +1143,21 @@ async fn handle_put_print_file(
             "solo existen interior.pdf y cover.pdf",
         );
     };
-    if body.len() > state.print_file_max_bytes {
+    // Con `Content-Length` el tamaño es exacto; un cuerpo sin longitud declarada (por ejemplo,
+    // `Transfer-Encoding: chunked`) se rechaza porque obligaría a leer sin saber cuánto llega.
+    let Some(declared_len) = request
+        .body()
+        .size_hint()
+        .exact()
+        .and_then(|len| usize::try_from(len).ok())
+    else {
+        return json_error(
+            StatusCode::LENGTH_REQUIRED,
+            "content_length_required",
+            "la subida de un PDF necesita la cabecera Content-Length",
+        );
+    };
+    if declared_len > state.print_file_max_bytes {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "pdf_too_large",
@@ -1065,33 +1167,96 @@ async fn handle_put_print_file(
             ),
         );
     }
-    if !body.starts_with(PDF_MAGIC) {
+
+    let now_unix = current_unix_seconds();
+    let order_id_for_lookup = order_id.clone();
+    let order = match run_storage(&state, move |storage| {
+        storage.get_print_order(&order_id_for_lookup, now_unix)
+    })
+    .await
+    {
+        Ok(Some(order)) => order,
+        Ok(None) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "print_order_not_found",
+                "pedido de imprenta no encontrado o caducado",
+            );
+        }
+        Err(err) => return storage_error_response(&err),
+    };
+
+    // El hueco se conserva hasta que el PDF queda guardado o se rechaza.
+    let Ok(_upload_slot) = Arc::clone(&state.print_upload_slots).try_acquire_owned() else {
+        let mut response = json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "print_upload_busy",
+            "el servidor está recibiendo otros PDF de imprenta; reintenta en unos segundos",
+        );
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            header::HeaderValue::from_static(PRINT_UPLOAD_RETRY_AFTER_SECONDS),
+        );
+        return response;
+    };
+
+    let (pdf, actual_sha256) = match tokio::time::timeout(
+        state.print_upload_timeout,
+        read_print_pdf_body(request.into_body(), declared_len),
+    )
+    .await
+    {
+        Ok(Ok(read)) => read,
+        Ok(Err(PrintBodyError::NotPdf)) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_pdf",
+                "el cuerpo no empieza por la cabecera %PDF-",
+            );
+        }
+        Ok(Err(PrintBodyError::LengthMismatch)) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "body_length_mismatch",
+                "el cuerpo no mide lo que declara Content-Length",
+            );
+        }
+        Ok(Err(PrintBodyError::Transport)) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "upload_interrupted",
+                "la subida se interrumpió antes de recibir el PDF completo",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "upload_timeout",
+                "la subida del PDF ha tardado demasiado",
+            );
+        }
+    };
+
+    let expected_sha256 = match kind {
+        PrintFileKind::Interior => &order.interior_sha256_hex,
+        PrintFileKind::Cover => &order.cover_sha256_hex,
+    };
+    if &actual_sha256 != expected_sha256 {
         return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_pdf",
-            "el cuerpo no empieza por la cabecera %PDF-",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pdf_hash_mismatch",
+            "el SHA-256 del PDF no coincide con el declarado al crear el pedido",
         );
     }
 
-    let size_bytes = body.len();
-    let now_unix = current_unix_seconds();
+    let size_bytes = pdf.len();
+    let expires_at_unix = order.expires_at_unix;
     let order_id_for_storage = order_id.clone();
     let outcome = run_storage(&state, move |storage| {
-        let Some(order) = storage.get_print_order(&order_id_for_storage, now_unix)? else {
-            return Ok(PrintUploadOutcome::OrderNotFound);
-        };
-        let expected_sha256 = match kind {
-            PrintFileKind::Interior => &order.interior_sha256_hex,
-            PrintFileKind::Cover => &order.cover_sha256_hex,
-        };
-        let actual_sha256 = storage::hex_lower(&Sha256::digest(&body));
-        if &actual_sha256 != expected_sha256 {
-            return Ok(PrintUploadOutcome::HashMismatch);
-        }
-        if storage.put_print_file(&order_id_for_storage, kind, Vec::from(body), now_unix)? {
-            Ok(PrintUploadOutcome::Stored {
-                expires_at_unix: order.expires_at_unix,
-            })
+        // El pedido pudo caducar mientras llegaba el cuerpo: `put_print_file` lo vuelve a comprobar.
+        let now_unix = current_unix_seconds();
+        if storage.put_print_file(&order_id_for_storage, kind, pdf, now_unix)? {
+            Ok(PrintUploadOutcome::Stored { expires_at_unix })
         } else {
             Ok(PrintUploadOutcome::OrderNotFound)
         }
@@ -1113,11 +1278,6 @@ async fn handle_put_print_file(
             StatusCode::NOT_FOUND,
             "print_order_not_found",
             "pedido de imprenta no encontrado o caducado",
-        ),
-        Ok(PrintUploadOutcome::HashMismatch) => json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "pdf_hash_mismatch",
-            "el SHA-256 del PDF no coincide con el declarado al crear el pedido",
         ),
         Err(err) => storage_error_response(&err),
     }

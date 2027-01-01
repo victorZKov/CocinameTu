@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Extension, Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,10 +18,7 @@ use recetario_domain::new_uuid_v7;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::{
-    current_unix_seconds, is_safe_identifier, json_error, upload_rate_limited, ClientIp,
-    RelayAppState,
-};
+use crate::{current_unix_seconds, is_safe_identifier, json_error, RelayAppState};
 
 /// TTL estricto por defecto para sesiones QR efímeras en memoria (`120` segundos, `SPEC.md` §10).
 pub const DEFAULT_QR_SESSION_TTL_SECONDS: u64 = 120;
@@ -667,14 +664,9 @@ pub async fn handle_get_qr_session_pubkey(
 /// `POST /v1/qr/session/{id}/approve` — Recibe del móvil el sobre `X-Wing` firmado y el snapshot inicial opaco.
 pub async fn handle_approve_qr_session(
     State(state): State<RelayAppState>,
-    Extension(client_ip): Extension<ClientIp>,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<ApproveQrSessionRequest>,
 ) -> Response {
-    // El snapshot inicial ocupa memoria del servidor: cuenta como una subida.
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     if !is_safe_identifier(&session_id) || !is_safe_identifier(&req.channel_id) {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -912,13 +904,9 @@ pub async fn handle_qr_session_stream(
 /// `POST /v1/sync/{channel_id}` — Almacena un delta diferencial cifrado opaco (`XChaCha20-Poly1305`).
 pub async fn handle_post_sync_delta(
     State(state): State<RelayAppState>,
-    Extension(client_ip): Extension<ClientIp>,
     AxumPath(channel_id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if let Some(limited) = upload_rate_limited(&state, client_ip) {
-        return limited;
-    }
     if !is_safe_identifier(&channel_id) {
         return json_error(
             StatusCode::BAD_REQUEST,

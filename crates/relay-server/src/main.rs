@@ -16,9 +16,10 @@ use recetario_relay_server::{
     build_relay_router, spawn_periodic_purge, spawn_periodic_sync_purge, validate_static_dir,
     BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage,
     IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub,
-    RelayAppState, SyncLimits, DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_QR_SESSION_TTL_SECONDS,
-    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
-    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
+    RelayAppState, SyncLimits, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_PRINT_FILE_MAX_BYTES,
+    DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_MAX_TOTAL_BYTES,
+    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -260,6 +261,10 @@ async fn main() -> ExitCode {
         )),
         print_file_max_bytes: config.print_file_max_bytes,
         trusted_proxy_hops: config.trusted_proxy_hops,
+        print_upload_slots: Arc::new(tokio::sync::Semaphore::new(
+            DEFAULT_CONCURRENT_PRINT_UPLOADS,
+        )),
+        print_upload_timeout: DEFAULT_PRINT_UPLOAD_TIMEOUT,
     };
 
     let app = build_relay_router(state);
