@@ -19,7 +19,7 @@ Aplicación multiplataforma (iOS, Android y Web minimalista) para digitalizar, a
 * **Shell Multiplataforma (iOS / Android / Desktop):** **Tauri v2**.
 * **Frontend UI (Móvil + Web):** **Svelte 5** (Runes) + TypeScript estricto + CSS limpio de inspiración editorial.
 * **Arquitectura de IA en el Dispositivo (3 pilares locales):**
-  1. **OCR Nativo del Sistema:** `VisionKit` (`VNRecognizeTextRequest` en iOS) y `Google ML Kit Text Recognition v2` (bundled en Android). En Web/Desktop sin OCR nativo: fallback ligero con `ocrs` (motor OCR escrito en Rust puro compilable a Wasm) o entrada de texto/URL.
+  1. **OCR Nativo del Sistema:** `VisionKit` (`VNRecognizeTextRequest` en iOS) y `Google ML Kit Text Recognition v2` (bundled en Android; el reconocimiento ocurre en el dispositivo, aunque el SDK de ML Kit incluido envía datos de diagnóstico y uso a Google según su declaración oficial). En Web/Desktop sin OCR nativo: fallback ligero con `ocrs` (motor OCR escrito en Rust puro compilable a Wasm) o entrada de texto/URL.
   2. **LLM Local del Sistema Operativo (`tauri-plugin-local-ai`):**
      * **iOS (iOS 26+ con Apple Intelligence):** Framework `FoundationModels` (`SystemLanguageModel` con `@Generable` para salida estructurada JSON tipada).
      * **Android (dispositivos compatibles con AICore):** `ML Kit GenAI APIs` (`GenerativeModel` sobre **Gemini Nano** en local, gestionando cuotas de batería del sistema; actualmente el puente Android es un stub que devuelve `available: false` con motivo `not_implemented` hasta integrar la dependencia GenAI).

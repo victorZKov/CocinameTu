@@ -124,6 +124,9 @@ cd apps/tauri-app && COCINAMETU_RELAY_URL=http://127.0.0.1:8787 pnpm dlx @tauri-
 
 El archivo `.cocina` y el código QR directo funcionan sin servidor.
 
+#### Lista de comprobación previa a publicación en Android (Google Play)
+- Completar el formulario **«Seguridad de los datos» (*Data safety*)** de Google Play declarando los datos de diagnóstico y uso que recoge el SDK de ML Kit Text Recognition (véase el apartado [Privacidad](#privacidad)).
+
 ### 4. Despliegue Unificado de `cocinametu.es` (`crates/relay-server` + `apps/web-pwa`)
 
 El binario `recetario-relay-server` puede servir tanto la API ciega post-cuántica (`/v1/qr/*`, `/v1/sync/*`, `/v1/share/*`, `/v1/mailbox/*`, `/v1/print/*`) como el bundle estático de `apps/web-pwa/dist` (`/`, `/s/{id}#key`, `/m/{box_id}#pk_hash`, `/app`) con cabeceras `CSP`, `COOP/COEP`, `CORP` y `HSTS`:
@@ -188,6 +191,27 @@ El directorio [`prompts/`](./prompts/) incluye el *playbook* completo de **Spec-
 ## Contribuir / Contributing
 
 Lee [`CONTRIBUTING.md`](./CONTRIBUTING.md) y [`AGENTS.md`](./AGENTS.md) antes de abrir un Pull Request.
+
+---
+
+## Privacidad
+
+CocinameTu procesa las recetas, la búsqueda semántica, el cálculo nutricional y la maquetación en el propio dispositivo. Este apartado recoge de forma explícita cualquier dato técnico que pueda salir del dispositivo según la plataforma (pendiente de trasladarse también a la página web de privacidad cuando exista).
+
+### Datos que salen del dispositivo
+
+- **Web y Escritorio (Linux, macOS, Windows):** No envían telemetría ni datos de diagnóstico a terceros. Las operaciones de compartición o sincronización E2EE únicamente contactan con el servidor configurado (`cocinametu.es` o instancia autoalojada) con cargas cifradas de extremo a extremo.
+- **iOS:** El OCR nativo (`VisionKit`) y el modelo local del sistema (`FoundationModels`, en dispositivos compatibles) se ejecutan en el dispositivo sin envío de imágenes ni recetas.
+- **Android (ML Kit Text Recognition):** El reconocimiento de texto (`com.google.mlkit:text-recognition`) se realiza en el dispositivo y **las imágenes y el texto reconocido no figuran entre los datos que Google declara recoger**. No obstante, el SDK de ML Kit envía a Google (cifrado en tránsito mediante HTTPS) los siguientes **datos de diagnóstico y uso** (*diagnostics and usage analytics*), detallados en la [página oficial de divulgación de datos de ML Kit para Android](https://developers.google.com/ml-kit/android-data-disclosure):
+  - Información del dispositivo (fabricante, modelo, versión y compilación del sistema operativo y aceleradores de hardware ML disponibles).
+  - Nombre del paquete y versiones de la aplicación.
+  - Identificadores por instalación no destinados a identificar de forma única a un usuario ni a un dispositivo físico.
+  - Métricas de rendimiento (como la latencia).
+  - Configuración de la API (como formato y resolución de la imagen).
+  - Tipo de evento (inicializaciones de funciones, descargas de modelos, detección, liberación de recursos).
+  - Códigos de error asociados a los eventos anteriores.
+
+Al publicar la aplicación de Android en Google Play, estos envíos deben declararse en el formulario **«Seguridad de los datos» (*Data safety*)**.
 
 ## Licencia / License
 
