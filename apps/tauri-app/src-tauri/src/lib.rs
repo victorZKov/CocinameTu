@@ -441,19 +441,14 @@ impl TauriCoreState {
             .search_recipes_hybrid_rrf(query, Some(&q_vec), 30)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
 
-        let all_stored = guard
-            .db
-            .list_active_recipes()
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        let by_id: HashMap<String, StoredRecipe> = all_stored
-            .into_iter()
-            .map(|s| (s.doc.id.clone(), s))
-            .collect();
-
         let mut items = Vec::with_capacity(hits.len());
         for hit in hits {
-            if let Some(st) = by_id.get(&hit.recipe_id) {
-                items.push(map_stored_to_card(st.clone(), &guard.cover_images));
+            if let Some(st) = guard
+                .db
+                .get_recipe(&hit.recipe_id)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            {
+                items.push(map_stored_to_card(st, &guard.cover_images));
             }
         }
 
@@ -796,6 +791,25 @@ impl TauriCoreState {
         Ok(guard.wake_lock_active)
     }
 
+    fn snapshot_curatable_recipes(&self) -> Result<Vec<CuratableRecipe>, TauriBoundaryError> {
+        let (stored, cover_images, media_dir) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            let stored = guard
+                .db
+                .list_active_recipes()
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            (stored, guard.cover_images.clone(), guard.media_dir.clone())
+        };
+        Ok(build_curatable_recipes(
+            stored,
+            &cover_images,
+            media_dir.as_deref(),
+        ))
+    }
+
     pub fn preview_book_studio(
         &self,
         spec: &BookSpecInputDto,
@@ -810,16 +824,7 @@ impl TauriCoreState {
         chapters_override: Option<Vec<BookChapterDto>>,
         assistant: Option<&dyn OnDeviceAssistant>,
     ) -> Result<BookPreviewDto, TauriBoundaryError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let stored = guard
-            .db
-            .list_active_recipes()
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        let curatables =
-            build_curatable_recipes(stored, &guard.cover_images, guard.media_dir.as_deref());
+        let curatables = self.snapshot_curatable_recipes()?;
         let project = build_book_project_spec(spec, chapters_override);
         let bundle = compile_book_pdfs(&project, &curatables, assistant)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
@@ -877,16 +882,7 @@ impl TauriCoreState {
         chapters_override: Option<Vec<BookChapterDto>>,
         assistant: Option<&dyn OnDeviceAssistant>,
     ) -> Result<CompiledBookDownloadDto, TauriBoundaryError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        let stored = guard
-            .db
-            .list_active_recipes()
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        let curatables =
-            build_curatable_recipes(stored, &guard.cover_images, guard.media_dir.as_deref());
+        let curatables = self.snapshot_curatable_recipes()?;
         let project = build_book_project_spec(spec, chapters_override);
         let bundle = compile_book_pdfs(&project, &curatables, assistant)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
@@ -1002,10 +998,6 @@ impl TauriCoreState {
         &self,
         passphrase: Option<String>,
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
         let protection = match passphrase.filter(|p| !p.trim().is_empty()) {
             Some(pw) => BackupProtection::EncryptedPassphrase {
                 passphrase: pw,
@@ -1019,13 +1011,41 @@ impl TauriCoreState {
             }
             BackupProtection::PlainTarZst => "cocinametu_backup.tar.zst".to_string(),
         };
-        let (raw_bytes, manifest) =
-            create_snapshot_bytes(&guard.db, guard.media_dir.as_deref(), &protection)
+
+        let temp_snap = TempFileGuard(
+            std::env::temp_dir().join(format!("cocinametu_export_db_{}.sqlite", new_uuid_v7())),
+        );
+        let escaped_path = temp_snap.0.to_string_lossy().replace('\'', "''");
+        let media_dir = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+            guard
+                .db
+                .connection()
+                .execute_batch(&format!("VACUUM INTO '{escaped_path}';"))
                 .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+            guard.media_dir.clone()
+        };
+
+        let snap_db = Database::open_readonly(&temp_snap.0)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let (raw_bytes, manifest) =
+            create_snapshot_bytes(&snap_db, media_dir.as_deref(), &protection)
+                .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        drop(snap_db);
+        drop(temp_snap);
+        let bytes_b64 = BASE64_STD.encode(&raw_bytes);
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
         guard.last_backup_iso = Some("2026-12-31T16:00:00Z".to_string());
         Ok(ExportedBackupDto {
             filename,
-            bytes_b64: BASE64_STD.encode(&raw_bytes),
+            bytes_b64,
             unique_blobs: manifest.unique_media_blobs,
         })
     }
@@ -1316,6 +1336,14 @@ impl TauriCoreState {
                 .await;
         }
         Ok(dto)
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -1852,11 +1880,12 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_search_hybrid(
+    pub async fn cmd_search_hybrid(
         state: State<'_, TauriCoreState>,
         query: String,
     ) -> Result<HybridSearchResponseDto, TauriBoundaryError> {
-        state.search_hybrid(&query)
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || core.search_hybrid(&query)).await
     }
 
     #[tauri::command]
@@ -1865,7 +1894,14 @@ pub mod commands {
         state: State<'_, TauriCoreState>,
         raw_ocr_text: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.capture_from_ocr_text_with_assistant(&raw_ocr_text, Some(app.local_ai().assistant()))
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || {
+            core.capture_from_ocr_text_with_assistant(
+                &raw_ocr_text,
+                Some(app.local_ai().assistant()),
+            )
+        })
+        .await
     }
 
     #[tauri::command]
@@ -1898,13 +1934,12 @@ pub mod commands {
         state: State<'_, TauriCoreState>,
         raw_html: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        match super::sharing::web_page_url(&raw_html) {
-            Some(url) => {
-                let html = super::sharing::download_web_page(&url).await?;
-                state.import_from_html(&html)
-            }
-            None => state.import_from_html(&raw_html),
-        }
+        let html = match super::sharing::web_page_url(&raw_html) {
+            Some(url) => super::sharing::download_web_page(&url).await?,
+            None => raw_html,
+        };
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || core.import_from_html(&html)).await
     }
 
     #[tauri::command]
@@ -1961,17 +1996,21 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub fn cmd_preview_book_studio<R: Runtime>(
+    pub async fn cmd_preview_book_studio<R: Runtime>(
         app: tauri::AppHandle<R>,
         state: State<'_, TauriCoreState>,
         spec: BookSpecInputDto,
         chapters_override: Option<Vec<BookChapterDto>>,
     ) -> Result<BookPreviewDto, TauriBoundaryError> {
-        state.preview_book_studio_with_assistant(
-            &spec,
-            chapters_override,
-            Some(app.local_ai().assistant()),
-        )
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || {
+            core.preview_book_studio_with_assistant(
+                &spec,
+                chapters_override,
+                Some(app.local_ai().assistant()),
+            )
+        })
+        .await
     }
 
     #[tauri::command]
@@ -2070,7 +2109,11 @@ pub mod commands {
         } else {
             app.path().download_dir().ok()
         };
-        state.export_cocina_file(&request, passphrase.as_deref(), download_dir.as_deref())
+        let core = TauriCoreState::clone(&state);
+        run_blocking(move || {
+            core.export_cocina_file(&request, passphrase.as_deref(), download_dir.as_deref())
+        })
+        .await
     }
 
     #[tauri::command]
@@ -2737,5 +2780,94 @@ mod tests {
                 "esperado BookEngine error para {invalid_pages}, recibido {err:?}"
             );
         }
+    }
+
+    struct BlockingBookAssistant {
+        started_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        proceed_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl OnDeviceAssistant for BlockingBookAssistant {
+        fn capability(&self) -> LocalAiCapability {
+            LocalAiCapability::AppleFoundationModels
+        }
+
+        fn structure_ocr_recipe(&self, _clean_ocr_text: &str) -> Result<RecipeDocV1, LocalAiError> {
+            Err(LocalAiError::NotSupported)
+        }
+
+        fn polish_improvement_tips(
+            &self,
+            _recipe: &RecipeDocV1,
+            _rule_hints: &[String],
+        ) -> Result<Vec<String>, LocalAiError> {
+            Err(LocalAiError::NotSupported)
+        }
+
+        fn organize_book_chapters(
+            &self,
+            _compact_catalog: &str,
+            _user_theme: &str,
+        ) -> Result<BookOutline, LocalAiError> {
+            if let Some(tx) = self.started_tx.lock().expect("tx lock").take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.proceed_rx.lock().expect("rx lock").take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            }
+            Err(LocalAiError::BatteryQuotaExceeded)
+        }
+    }
+
+    #[test]
+    fn book_compilation_does_not_block_other_commands() {
+        let state = Arc::new(TauriCoreState::new_in_memory_seeded().expect("state"));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+
+        let assistant = BlockingBookAssistant {
+            started_tx: Mutex::new(Some(started_tx)),
+            proceed_rx: Mutex::new(Some(proceed_rx)),
+        };
+        let spec = BookSpecInputDto {
+            title: "Libro Concurrente".to_string(),
+            subtitle: String::new(),
+            dedication: String::new(),
+            binding_type: BindingType::Hardcover,
+            trim_size: TrimSize::Editorial170x240,
+            paper_ppi: 400,
+            template_style: BookTemplateStyle::ClassicFamily,
+        };
+
+        let compile_state = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            compile_state.compile_book_pdfs_cmd_with_assistant(&spec, None, Some(&assistant))
+        });
+
+        // Esperar a que la compilación haya pasado la lectura de estado y esté dentro del motor editorial
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("compilation must reach book engine");
+
+        // Mientras la compilación sigue pausada en curso, `list_recipes` debe responder sin bloquearse
+        assert!(
+            !handle.is_finished(),
+            "la compilación no debe haber terminado todavía"
+        );
+        let recipes = state
+            .list_recipes()
+            .expect("list_recipes must not block during book compilation");
+        assert_eq!(recipes.len(), 3);
+        assert!(
+            !handle.is_finished(),
+            "list_recipes respondió antes de terminar la compilación"
+        );
+
+        proceed_tx.send(()).expect("release compilation");
+        let compiled = handle
+            .join()
+            .expect("thread join")
+            .expect("compile succeeds");
+        assert!(compiled.interior_page_count >= 1);
     }
 }
