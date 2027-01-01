@@ -1,0 +1,11 @@
+[
+  {
+    "kind": "text",
+    "text": "https://cocinametu.es/s/shr_01950000#claveSecretaBase64Url"
+  },
+  {
+    "kind": "cocina_file",
+    "bytes_b64": "Q09DSU5BMQ==",
+    "passphrase": "receta-secreta"
+  }
+]

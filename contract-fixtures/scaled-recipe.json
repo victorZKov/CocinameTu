@@ -1,0 +1,45 @@
+{
+  "base_servings": 4,
+  "target_servings": 8,
+  "ingredients": [
+    {
+      "item": {
+        "id": "01950000-0000-7000-8000-000000000101",
+        "display_text": "2000 g de tomates maduros",
+        "canonical_food_id": "tomato",
+        "quantity_value": 2000.0,
+        "quantity_unit": "g",
+        "normalized_grams": 2000.0,
+        "scaling_mode": "linear",
+        "optional": false
+      },
+      "applied_factor": 2.0,
+      "culinary_notice": null
+    },
+    {
+      "item": {
+        "id": "01950000-0000-7000-8000-000000000103",
+        "display_text": "500 ml de aceite para freír",
+        "canonical_food_id": "olive_oil",
+        "quantity_value": 500.0,
+        "quantity_unit": "ml",
+        "normalized_grams": 460.0,
+        "scaling_mode": "fixed_frying",
+        "optional": false
+      },
+      "applied_factor": 1.0,
+      "culinary_notice": "El aceite de freír no cambia: depende del tamaño de la sartén."
+    }
+  ],
+  "steps": [
+    {
+      "step_number": 1,
+      "instruction": "Fríe en aceite abundante a 180 °C.",
+      "timer_seconds": 240,
+      "temperature_celsius": 180
+    }
+  ],
+  "notices": [
+    "El aceite de freír no cambia: depende del tamaño de la sartén."
+  ]
+}

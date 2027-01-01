@@ -91,6 +91,9 @@ jobs:
       - name: Typecheck Svelte 5 and TypeScript packages
         run: pnpm check
 
+      - name: Run frontend unit and contract tests
+        run: pnpm test
+
       - name: Build WebAssembly PWA and Tauri frontend bundles
         run: pnpm build
 

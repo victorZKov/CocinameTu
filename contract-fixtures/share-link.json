@@ -1,0 +1,11 @@
+{
+  "share_id": "shr_01950000",
+  "share_url": "https://cocinametu.es/s/shr_01950000#claveSecretaBase64Url",
+  "label": "Gazpacho andaluz tradicional",
+  "recipe_ids": ["01950000-0000-7000-8000-000000000001"],
+  "recipe_count": 1,
+  "public_hint_title": "Gazpacho andaluz tradicional",
+  "created_at_unix": 1735640000,
+  "expires_at_unix": 1743416000,
+  "can_revoke": true
+}

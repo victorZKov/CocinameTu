@@ -7,7 +7,8 @@
   "license": "MIT OR Apache-2.0",
   "scripts": {
     "check": "pnpm --filter @recetario/ui-shared check && pnpm --filter @recetario/web-pwa check && pnpm --filter @recetario/tauri-app check",
-    "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build"
+    "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build",
+    "test": "pnpm --filter @recetario/ui-shared test"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
@@ -15,7 +16,8 @@
     "svelte": "^5.20.0",
     "svelte-check": "^4.1.4",
     "typescript": "^5.7.3",
-    "vite": "^6.1.0"
+    "vite": "^6.1.0",
+    "vitest": "3.0.7"
   },
   "pnpm": {
     "onlyBuiltDependencies": [
