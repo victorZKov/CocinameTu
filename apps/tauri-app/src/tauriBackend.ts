@@ -24,6 +24,7 @@ import type {
   ShareLinkView,
   ShareRequest,
   SubstitutionGoal,
+  TrimSize,
   VariantSuggestionItem,
   WrittenRecipe,
 } from '@recetario/ui-shared';
@@ -188,11 +189,19 @@ export class TauriIpcBackend implements RecetarioBackend {
     pageCount: number,
     bindingType: BindingType,
     copies: number,
+    trimSize: TrimSize = 'editorial_170x240',
+    paperPpi = 400,
+    countryCode: string | null = null,
+    postalCode: string | null = null,
   ): Promise<PrintQuoteView> {
     return invoke<PrintQuoteView>('cmd_quote_print_order', {
       pageCount,
       bindingType,
       copies,
+      trimSize,
+      paperPpi,
+      countryCode,
+      postalCode,
     });
   }
 
