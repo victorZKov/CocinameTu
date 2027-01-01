@@ -253,7 +253,12 @@ function wasmFailure(err: unknown, fallback: string): Error {
 interface RawSubstitutionSuggestion {
   rule_id: string;
   target_goal: SubstitutionGoal;
+  ingredient_id: string;
   ingredient_display_text: string;
+  matched_food_id: string;
+  replacement_food_id: string | null;
+  replacement_name_es: string | null;
+  suggested_grams: number | null;
   replacement_text_es: string;
   technique_note_es: string | null;
   fact_summary_es: string;
@@ -708,7 +713,12 @@ export class WasmPwaBackend implements RecetarioBackend {
     return rawList.map((s) => ({
       rule_id: s.rule_id,
       goal: s.target_goal,
+      ingredient_id: s.ingredient_id,
       ingredient_text: s.ingredient_display_text,
+      matched_food_id: s.matched_food_id,
+      replacement_food_id: s.replacement_food_id,
+      replacement_name_es: s.replacement_name_es,
+      suggested_grams: s.suggested_grams,
       replacement_text_es: s.replacement_text_es,
       technique_note_es: s.technique_note_es,
       attribution_note_es: s.fact_summary_es,
@@ -721,13 +731,16 @@ export class WasmPwaBackend implements RecetarioBackend {
     suggestions: VariantSuggestionItem[],
   ): Promise<RecipeCardItem> {
     await this.ensureOpened();
-    const notes = suggestions.map((s) => s.replacement_text_es);
     const variantJson = wasm_build_variant_recipe(
       JSON.stringify(baseRecipe),
       goal,
-      JSON.stringify(notes),
+      JSON.stringify(suggestions),
+      CATALOG_JSON,
     );
-    const card = this.buildRecipeCard(variantJson);
+    const card: RecipeCardItem = {
+      ...this.buildRecipeCard(variantJson),
+      variant_of_recipe_id: baseRecipe.id,
+    };
     this.recipes = [card, ...this.recipes];
     await this.persistIfConfigured();
     await this.pushSyncDeltaIfLinked([card.doc]);

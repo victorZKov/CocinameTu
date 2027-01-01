@@ -33,7 +33,10 @@ use recetario_domain::{
 use recetario_heuristic_nlp::{build_written_recipe, WrittenRecipe};
 use recetario_importer::import_recipe_from_html;
 use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
-use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
+use recetario_nutrition::{
+    analyze_recipe_nutrition, apply_substitutions, suggest_substitutions, AppliedSubstitution,
+    FoodCatalogIndex,
+};
 use recetario_relay_server::{
     current_unix_seconds, ApproveQrSessionRequest, LocalEstimatorPrintProvider, PrintProvider,
     PrintQuoteRequest,
@@ -130,7 +133,12 @@ pub struct NutritionPerServingDto {
 pub struct VariantSuggestionDto {
     pub rule_id: String,
     pub goal: SubstitutionGoal,
+    pub ingredient_id: String,
     pub ingredient_text: String,
+    pub matched_food_id: String,
+    pub replacement_food_id: Option<String>,
+    pub replacement_name_es: Option<String>,
+    pub suggested_grams: Option<f64>,
     pub replacement_text_es: String,
     pub technique_note_es: Option<String>,
     pub attribution_note_es: String,
@@ -702,7 +710,12 @@ impl TauriCoreState {
             .map(|s| VariantSuggestionDto {
                 rule_id: s.rule_id,
                 goal: s.target_goal,
+                ingredient_id: s.ingredient_id,
                 ingredient_text: s.ingredient_display_text,
+                matched_food_id: s.matched_food_id,
+                replacement_food_id: s.replacement_food_id,
+                replacement_name_es: s.replacement_name_es,
+                suggested_grams: s.suggested_grams,
                 replacement_text_es: s.replacement_text_es,
                 technique_note_es: s.technique_note_es,
                 attribution_note_es: s.fact_summary_es,
@@ -712,33 +725,26 @@ impl TauriCoreState {
 
     pub fn save_variant_recipe(
         &self,
-        mut base_recipe: RecipeDocV1,
+        base_recipe: RecipeDocV1,
         goal_str: &str,
         suggestions: &[VariantSuggestionDto],
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
         let goal = SubstitutionGoal::from_str(goal_str)
             .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
-        let suffix = match goal {
-            SubstitutionGoal::LowerFat => "Versión Ligera",
-            SubstitutionGoal::GlutenFree => "Sin Gluten",
-            SubstitutionGoal::Vegan => "Versión Vegana",
-            SubstitutionGoal::BoostUmami => "Toque Umami",
-            SubstitutionGoal::ReduceSugar => "Bajo en Azúcar",
-        };
-        base_recipe.id = new_uuid_v7();
-        base_recipe.title = format!("{} ({suffix})", base_recipe.title);
-        let summary_notes = suggestions
+        let base_id = base_recipe.id.clone();
+        let applied: Vec<AppliedSubstitution> = suggestions
             .iter()
-            .map(|s| s.replacement_text_es.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        base_recipe.author_note = Some(match base_recipe.author_note.take() {
-            Some(prev) if !prev.trim().is_empty() => format!("{prev} | Variante: {summary_notes}"),
-            _ => format!("Variante familiar: {summary_notes}"),
-        });
-        for ing in &mut base_recipe.ingredients {
-            ing.id = new_uuid_v7();
-        }
+            .map(|s| AppliedSubstitution {
+                rule_id: s.rule_id.clone(),
+                ingredient_id: (!s.ingredient_id.is_empty()).then(|| s.ingredient_id.clone()),
+                ingredient_text: s.ingredient_text.clone(),
+                matched_food_id: (!s.matched_food_id.is_empty()).then(|| s.matched_food_id.clone()),
+                replacement_food_id: s.replacement_food_id.clone(),
+                replacement_name_es: s.replacement_name_es.clone(),
+                suggested_grams: s.suggested_grams,
+                replacement_text_es: s.replacement_text_es.clone(),
+            })
+            .collect();
 
         let mut guard = self
             .inner
@@ -751,14 +757,19 @@ impl TauriCoreState {
             ref cover_images,
             ..
         } = *guard;
-        let stored = save_and_index_recipe(
-            db,
+        let variant_doc = apply_substitutions(&base_recipe, goal, &applied, catalog_index)
+            .map_err(|e| TauriBoundaryError::Nutrition(e.to_string()))?;
+        let mut input = prepare_save_input(
             catalog_index,
-            embedder,
-            base_recipe,
+            variant_doc,
             SourceType::Manual,
             ExtractionEngine::RustHeuristic,
         )?;
+        input.variant_of_recipe_id = Some(base_id);
+        let stored = db
+            .save_recipe(&input)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        index_recipe_embedding(db, embedder, &stored)?;
         Ok(map_stored_to_card(stored, cover_images))
     }
 
@@ -2275,7 +2286,53 @@ mod tests {
             .save_variant_recipe(captured.doc.clone(), "reduce_sugar", &suggestions)
             .expect("save variant");
         assert_ne!(variant.doc.id, captured.doc.id);
+        assert_eq!(
+            variant.variant_of_recipe_id.as_deref(),
+            Some(captured.doc.id.as_str())
+        );
+        let sugar_ing = variant
+            .doc
+            .ingredients
+            .iter()
+            .find(|i| i.canonical_food_id.as_deref() == Some("azucar"))
+            .expect("sugar ingredient");
+        assert_eq!(sugar_ing.normalized_grams, Some(52.0));
         assert_eq!(state.list_recipes().expect("list after").len(), 5);
+
+        // Variante sin gluten: sustituye el ingrediente y elimina el alérgeno gluten
+        let pasta = state
+            .capture_from_ocr_text(
+                "Macarrones con tomate (4 personas)\nIngredientes:\n- 300 g de macarrones\n- 400 g de tomate triturado\nPreparación:\n1. Cocer la pasta 10 minutos.",
+            )
+            .expect("pasta capture");
+        let gf_suggestions = state
+            .suggest_variants(&pasta.doc, "gluten_free")
+            .expect("gf suggestions");
+        let gf_variant = state
+            .save_variant_recipe(pasta.doc.clone(), "gluten_free", &gf_suggestions)
+            .expect("gf variant");
+        assert_eq!(
+            gf_variant.variant_of_recipe_id.as_deref(),
+            Some(pasta.doc.id.as_str())
+        );
+        let gf_nutri = state.analyze_nutrition(&gf_variant.doc).expect("gf nutri");
+        assert!(!gf_nutri.allergens.iter().any(|a| a == "gluten"));
+
+        // Variante vegana incompatible sin sustitución (salmón) debe fallar sin guardar nada
+        let count_before_fail = state.list_recipes().expect("count before fail").len();
+        let salmon = state
+            .capture_from_ocr_text(
+                "Salmón al horno (2 personas)\nIngredientes:\n- 300 g de salmón\nPreparación:\n1. Hornear 15 minutos a 180 °C.",
+            )
+            .expect("salmon capture");
+        let count_with_salmon = state.list_recipes().expect("count with salmon").len();
+        assert_eq!(count_with_salmon, count_before_fail + 1);
+        let vegan_err = state.save_variant_recipe(salmon.doc.clone(), "vegan", &[]);
+        assert!(vegan_err.is_err(), "vegan salmon must fail");
+        assert_eq!(
+            state.list_recipes().expect("count after fail").len(),
+            count_with_salmon
+        );
 
         // 3. WakeLock Modo Cocina + Estudio del Libro Typst + Backup .tar.zst.enc + E2EE #key y Buzón X-Wing
         assert!(state.set_cooking_wake_lock(true).expect("wl on"));

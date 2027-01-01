@@ -16,16 +16,16 @@ use recetario_crypto::{
     SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_domain::{
-    extract_explicit_filters, new_uuid_v7, normalize_search_text, recipe_matches_filters,
-    CulinarySubstitution, DishCategory, DomainError, FoodCatalogEntry, RecipeDocV1,
-    SubstitutionGoal,
+    extract_explicit_filters, normalize_search_text, recipe_matches_filters, CulinarySubstitution,
+    DishCategory, DomainError, FoodCatalogEntry, RecipeDocV1, SubstitutionGoal,
 };
 use recetario_heuristic_nlp::{
     build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
 };
 use recetario_importer::{import_recipe_from_html, ImporterError};
 use recetario_nutrition::{
-    analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex, NutritionError,
+    analyze_recipe_nutrition, apply_substitutions, suggest_substitutions, AppliedSubstitution,
+    FoodCatalogIndex, NutritionError,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -310,30 +310,16 @@ pub fn suggest_variants_json_core(
 pub fn build_variant_recipe_json_core(
     base_recipe_json: &str,
     goal_str: &str,
-    replacement_notes_json: &str,
+    suggestions_json: &str,
+    catalog_json: &str,
 ) -> Result<String, WasmWebError> {
-    let mut doc: RecipeDocV1 = serde_json::from_str(base_recipe_json)?;
+    let doc: RecipeDocV1 = serde_json::from_str(base_recipe_json)?;
     let goal = SubstitutionGoal::from_str(goal_str)?;
-    let notes: Vec<String> = serde_json::from_str(replacement_notes_json)?;
-    let suffix = match goal {
-        SubstitutionGoal::LowerFat => "Versión Ligera",
-        SubstitutionGoal::GlutenFree => "Sin Gluten",
-        SubstitutionGoal::Vegan => "Versión Vegana",
-        SubstitutionGoal::BoostUmami => "Toque Umami",
-        SubstitutionGoal::ReduceSugar => "Bajo en Azúcar",
-    };
-    doc.id = new_uuid_v7();
-    doc.title = format!("{} ({suffix})", doc.title);
-    let joined = notes.join(" · ");
-    doc.author_note = Some(match doc.author_note.take() {
-        Some(prev) if !prev.trim().is_empty() => format!("{prev} | Variante: {joined}"),
-        _ => format!("Variante familiar: {joined}"),
-    });
-    for ing in &mut doc.ingredients {
-        ing.id = new_uuid_v7();
-    }
-    doc.validate()?;
-    Ok(serde_json::to_string(&doc)?)
+    let suggestions: Vec<AppliedSubstitution> = serde_json::from_str(suggestions_json)?;
+    let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
+    let catalog = FoodCatalogIndex::new(entries);
+    let variant = apply_substitutions(&doc, goal, &suggestions, &catalog)?;
+    Ok(serde_json::to_string(&variant)?)
 }
 
 /// Decodifica `base64url` en Rust/Wasm sin lógica criptográfica en TypeScript.
@@ -791,9 +777,10 @@ pub fn wasm_suggest_variants(
 pub fn wasm_build_variant_recipe(
     base_recipe_json: &str,
     goal_str: &str,
-    replacement_notes_json: &str,
+    suggestions_json: &str,
+    catalog_json: &str,
 ) -> Result<String, JsValue> {
-    build_variant_recipe_json_core(base_recipe_json, goal_str, replacement_notes_json)
+    build_variant_recipe_json_core(base_recipe_json, goal_str, suggestions_json, catalog_json)
         .map_err(|e| to_js_error(&e))
 }
 
@@ -1178,5 +1165,138 @@ mod tests {
             assert!(err.to_string().contains("HTML"));
             assert!(err.to_string().contains("app instalada"));
         }
+    }
+
+    #[test]
+    fn gluten_free_variant_has_no_gluten() {
+        use seed_builder::default_culinary_substitutions;
+
+        let catalog_entries = default_food_catalog();
+        let catalog_json = serde_json::to_string(&catalog_entries).expect("catalog json");
+        let subs_json =
+            serde_json::to_string(&default_culinary_substitutions()).expect("subs json");
+        let catalog = FoodCatalogIndex::new(catalog_entries);
+
+        let base = parse_ocr_recipe(
+            "Macarrones con tomate\nIngredientes:\n- 300 g de macarrones\n- 400 g de tomate triturado\nPreparación:\n1. Cocer la pasta 10 minutos.",
+            &catalog,
+        )
+        .expect("receta");
+        let base_json = serde_json::to_string(&base).expect("base json");
+        let suggestions_json =
+            suggest_variants_json_core(&base_json, "gluten_free", &catalog_json, &subs_json)
+                .expect("sugerencias");
+        let json = build_variant_recipe_json_core(
+            &base_json,
+            "gluten_free",
+            &suggestions_json,
+            &catalog_json,
+        )
+        .expect("variante");
+        let variante: RecipeDocV1 = serde_json::from_str(&json).expect("doc");
+        assert_ne!(variante.id, base.id);
+        let report = analyze_recipe_nutrition(&variante, &catalog).expect("análisis");
+        assert!(
+            !report.allergens.iter().any(|a| a == "gluten"),
+            "título {:?}, alérgenos {:?}",
+            variante.title,
+            report.allergens
+        );
+    }
+
+    #[test]
+    fn vegan_lower_fat_boost_umami_and_reduce_sugar_variants_apply_substitutions() {
+        use seed_builder::default_culinary_substitutions;
+
+        let catalog_entries = default_food_catalog();
+        let catalog_json = serde_json::to_string(&catalog_entries).expect("catalog json");
+        let subs_json =
+            serde_json::to_string(&default_culinary_substitutions()).expect("subs json");
+        let catalog = FoodCatalogIndex::new(catalog_entries);
+
+        // 1. Vegana válida (leche + huevos -> bebida vegetal + mezcla de harina de garbanzo)
+        let natillas = parse_ocr_recipe(
+            "Natillas caseras\nIngredientes:\n- 500 ml de leche entera\n- 3 huevos\n- 80 g de azúcar\nPreparación:\n1. Cocer 10 minutos.",
+            &catalog,
+        )
+        .expect("natillas");
+        let natillas_json = serde_json::to_string(&natillas).expect("json");
+        let vegan_sugs =
+            suggest_variants_json_core(&natillas_json, "vegan", &catalog_json, &subs_json)
+                .expect("vegan sugs");
+        let vegan_json =
+            build_variant_recipe_json_core(&natillas_json, "vegan", &vegan_sugs, &catalog_json)
+                .expect("vegan variant");
+        let vegan_doc: RecipeDocV1 = serde_json::from_str(&vegan_json).expect("vegan doc");
+        let vegan_report = analyze_recipe_nutrition(&vegan_doc, &catalog).expect("vegan report");
+        assert!(!vegan_report
+            .allergens
+            .iter()
+            .any(|a| a == "milk" || a == "egg"));
+
+        // 2. Vegana incompatible (salmón sin sustitución) devuelve error
+        let salmon = parse_ocr_recipe(
+            "Salmón al horno\nIngredientes:\n- 300 g de salmón\nPreparación:\n1. Hornear 15 minutos.",
+            &catalog,
+        )
+        .expect("salmon");
+        let salmon_json = serde_json::to_string(&salmon).expect("json");
+        assert!(
+            build_variant_recipe_json_core(&salmon_json, "vegan", "[]", &catalog_json).is_err()
+        );
+
+        // 3. LowerFat reduce gramos de panceta al sustituir por jamón serrano (0.65)
+        let pasta_panceta = parse_ocr_recipe(
+            "Guiso con panceta\nIngredientes:\n- 100 g de panceta\n- 200 g de patata\nPreparación:\n1. Cocer 20 minutos.",
+            &catalog,
+        )
+        .expect("panceta");
+        let panceta_json = serde_json::to_string(&pasta_panceta).expect("json");
+        let lf_sugs =
+            suggest_variants_json_core(&panceta_json, "lower_fat", &catalog_json, &subs_json)
+                .expect("lf sugs");
+        let lf_json =
+            build_variant_recipe_json_core(&panceta_json, "lower_fat", &lf_sugs, &catalog_json)
+                .expect("lf variant");
+        let lf_doc: RecipeDocV1 = serde_json::from_str(&lf_json).expect("lf doc");
+        assert_eq!(
+            lf_doc.ingredients[0].canonical_food_id.as_deref(),
+            Some("jamon_serrano")
+        );
+        assert_eq!(lf_doc.ingredients[0].normalized_grams, Some(65.0));
+
+        // 4. BoostUmami sustituye agua por caldo de verduras
+        let sopa = parse_ocr_recipe(
+            "Sopa sencilla\nIngredientes:\n- 500 ml de agua\n- 100 g de cebolla\nPreparación:\n1. Hervir 15 minutos.",
+            &catalog,
+        )
+        .expect("sopa");
+        let sopa_json = serde_json::to_string(&sopa).expect("json");
+        let um_sugs =
+            suggest_variants_json_core(&sopa_json, "boost_umami", &catalog_json, &subs_json)
+                .expect("um sugs");
+        let um_json =
+            build_variant_recipe_json_core(&sopa_json, "boost_umami", &um_sugs, &catalog_json)
+                .expect("um variant");
+        let um_doc: RecipeDocV1 = serde_json::from_str(&um_json).expect("um doc");
+        assert!(um_doc
+            .ingredients
+            .iter()
+            .any(|i| i.canonical_food_id.as_deref() == Some("caldo_verduras")));
+
+        // 5. ReduceSugar aplica ratio 0.65 al azúcar
+        let rs_sugs =
+            suggest_variants_json_core(&natillas_json, "reduce_sugar", &catalog_json, &subs_json)
+                .expect("rs sugs");
+        let rs_json =
+            build_variant_recipe_json_core(&natillas_json, "reduce_sugar", &rs_sugs, &catalog_json)
+                .expect("rs variant");
+        let rs_doc: RecipeDocV1 = serde_json::from_str(&rs_json).expect("rs doc");
+        let sugar = rs_doc
+            .ingredients
+            .iter()
+            .find(|i| i.canonical_food_id.as_deref() == Some("azucar"))
+            .expect("sugar");
+        assert_eq!(sugar.normalized_grams, Some(52.0));
     }
 }
