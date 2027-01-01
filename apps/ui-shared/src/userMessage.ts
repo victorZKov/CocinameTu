@@ -1,31 +1,116 @@
-// Convierte un error de un backend en una frase para el usuario.
+// Convierte un error de un backend en una frase clara en castellano para la persona usuaria.
 //
-// Los backends escriben el mensaje en castellano llano cuando el fallo es algo que el usuario puede
-// entender o resolver: la app nativa lo envía como `{ kind: 'sharing', detail: { message } }` y el
-// backend web como un `Error` normal. Para cualquier otro error se muestra `fallback`.
+// La app nativa serializa `TauriBoundaryError` como `{ kind, detail? }` (y `state_poisoned` sin
+// `detail`), mientras que el backend web suele lanzar `Error` con texto en castellano llano. Cualquier
+// error técnico, traza cruda o cadena en inglés se sustituye por una frase segura en castellano y
+// nunca por `[object Object]`.
 
-interface SharingBoundaryError {
-  kind: 'sharing';
-  detail: { message: string };
+const GENERIC_FALLBACK = 'No se pudo completar la operación. Inténtalo de nuevo.';
+
+const TAURI_KIND_FALLBACKS = {
+  domain: 'Los datos de la receta no son válidos. Revísalos e inténtalo de nuevo.',
+  db: 'No se pudieron leer o guardar tus recetas en el dispositivo.',
+  nutrition: 'No se pudo calcular la información nutricional de la receta.',
+  capture: 'No se pudo leer o estructurar la receta.',
+  book_engine: 'No se pudo preparar el libro de recetas.',
+  crypto_or_backup: 'No se pudo completar la operación de seguridad o copia.',
+  state_poisoned: 'La aplicación tuvo un problema interno. Ciérrala y vuelve a abrirla.',
+  sharing: 'No se pudo completar el envío o la importación.',
+} as const;
+
+type TauriBoundaryKind = keyof typeof TAURI_KIND_FALLBACKS;
+
+function isTauriBoundaryKind(value: unknown): value is TauriBoundaryKind {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TAURI_KIND_FALLBACKS, value);
 }
 
-function isSharingBoundaryError(err: unknown): err is SharingBoundaryError {
-  if (typeof err !== 'object' || err === null) return false;
-  const candidate = err as { kind?: unknown; detail?: { message?: unknown } };
-  return candidate.kind === 'sharing' && typeof candidate.detail?.message === 'string';
+function isUsableUserText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
+  if (trimmed.includes('[object Object]')) return false;
+  if (/\n\s*at\s+/.test(trimmed)) return false;
+  if (/^(TypeError|SyntaxError|ReferenceError|RangeError|URIError|DOMException|Error):/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+function extractMessageFromObject(obj: Record<string, unknown>, fallback: string): string | null {
+  if (isTauriBoundaryKind(obj.kind)) {
+    if (obj.kind === 'sharing' && typeof obj.detail === 'object' && obj.detail !== null) {
+      const detail = obj.detail as { message?: unknown };
+      if (typeof detail.message === 'string' && isUsableUserText(detail.message)) {
+        return detail.message.trim();
+      }
+    }
+    return fallback.trim() || TAURI_KIND_FALLBACKS[obj.kind];
+  }
+
+  if (typeof obj.kind === 'string' && typeof obj.detail === 'object' && obj.detail !== null) {
+    const detail = obj.detail as { message?: unknown };
+    if (typeof detail.message === 'string' && isUsableUserText(detail.message)) {
+      return detail.message.trim();
+    }
+    return null;
+  }
+
+  if (typeof obj.message === 'string') {
+    const name = typeof obj.name === 'string' ? obj.name : 'Error';
+    if (name !== 'Error') return null;
+    const trimmed = obj.message.trim();
+    if (trimmed.startsWith('{')) {
+      return parseJsonUserMessage(trimmed, fallback);
+    }
+    if (isUsableUserText(trimmed)) {
+      return trimmed;
+    }
+  }
+
+  return null;
+}
+
+function parseJsonUserMessage(raw: string, fallback: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed === 'object' && parsed !== null) {
+      return extractMessageFromObject(parsed as Record<string, unknown>, fallback);
+    }
+  } catch {
+    // No es JSON válido: se usará `fallback`.
+  }
+  return null;
 }
 
 export function userMessage(err: unknown, fallback: string): string {
-  if (isSharingBoundaryError(err)) {
-    return err.detail.message;
-  }
-  // Los errores del navegador (`TypeError`, `DOMException`…) vienen en inglés y son técnicos.
-  if (err instanceof Error && err.name === 'Error') {
-    const text = err.message.trim();
-    // Un mensaje que empieza por "{" es un error técnico serializado, no una frase para el usuario.
-    if (text.length > 0 && !text.startsWith('{')) {
-      return text;
+  const trimmedFallback = fallback.trim();
+  const safeFallback = trimmedFallback || GENERIC_FALLBACK;
+
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    if (trimmed.startsWith('{')) {
+      return parseJsonUserMessage(trimmed, trimmedFallback) ?? safeFallback;
     }
+    return safeFallback;
   }
-  return fallback;
+
+  // Los errores del navegador (`TypeError`, `DOMException`…) vienen en inglés y son técnicos.
+  if (err instanceof Error) {
+    if (err.name === 'Error') {
+      const text = err.message.trim();
+      if (text.startsWith('{')) {
+        return parseJsonUserMessage(text, trimmedFallback) ?? safeFallback;
+      }
+      if (isUsableUserText(text)) {
+        return text;
+      }
+    }
+    return safeFallback;
+  }
+
+  if (typeof err === 'object' && err !== null) {
+    return extractMessageFromObject(err as Record<string, unknown>, trimmedFallback) ?? safeFallback;
+  }
+
+  return safeFallback;
 }
