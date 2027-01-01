@@ -740,6 +740,8 @@ pub struct SubstitutionSuggestion {
     pub matched_food_id: String,
     pub original_grams: Option<f64>,
     pub suggested_grams: Option<f64>,
+    /// Porcentaje `[0.0, 100.0]` del nutriente objetivo que aporta el ingrediente,
+    /// o `None` en objetivos sin reducción porcentual (como `BoostUmami`).
     pub nutrient_share_pct: Option<f64>,
     pub fact_summary_es: String,
     pub replacement_text_es: String,
@@ -911,7 +913,7 @@ pub fn suggest_substitutions(
     rules: &[CulinarySubstitution],
     goal_filter: Option<SubstitutionGoal>,
 ) -> Vec<SubstitutionSuggestion> {
-    let mut suggestions = Vec::new();
+    let mut ranked_suggestions: Vec<(SubstitutionSuggestion, usize)> = Vec::new();
 
     for contrib in &report.breakdown {
         let Some(ref food_id) = contrib.canonical_food_id else {
@@ -949,18 +951,19 @@ pub fn suggest_substitutions(
             // Priorizar regla específica por `from_food_id` frente a regla genérica por `from_culinary_role`
             let matched_rule = rules
                 .iter()
-                .find(|r| {
+                .enumerate()
+                .find(|(_, r)| {
                     r.target_goal == goal && r.from_food_id.as_deref() == Some(food_id.as_str())
                 })
                 .or_else(|| {
-                    rules.iter().find(|r| {
+                    rules.iter().enumerate().find(|(_, r)| {
                         r.target_goal == goal
                             && r.from_food_id.is_none()
                             && r.from_culinary_role == Some(food_entry.culinary_role)
                     })
                 });
 
-            let Some(rule) = matched_rule else {
+            let Some((rule_idx, rule)) = matched_rule else {
                 continue;
             };
 
@@ -976,29 +979,43 @@ pub fn suggest_substitutions(
                 .resolved_grams
                 .map(|g| round_culinary(g * rule.gram_ratio));
 
-            suggestions.push(SubstitutionSuggestion {
-                rule_id: rule.id.clone(),
-                target_goal: goal,
-                ingredient_display_text: contrib.display_text.clone(),
-                matched_food_id: food_id.clone(),
-                original_grams: contrib.resolved_grams,
-                suggested_grams,
-                nutrient_share_pct: share_pct,
-                fact_summary_es,
-                replacement_text_es: rule.replacement_text_es.clone(),
-                technique_note_es: rule.technique_note_es.clone(),
-            });
+            ranked_suggestions.push((
+                SubstitutionSuggestion {
+                    rule_id: rule.id.clone(),
+                    target_goal: goal,
+                    ingredient_display_text: contrib.display_text.clone(),
+                    matched_food_id: food_id.clone(),
+                    original_grams: contrib.resolved_grams,
+                    suggested_grams,
+                    nutrient_share_pct: share_pct,
+                    fact_summary_es,
+                    replacement_text_es: rule.replacement_text_es.clone(),
+                    technique_note_es: rule.technique_note_es.clone(),
+                },
+                rule_idx,
+            ));
         }
     }
 
-    // Ordenar primero por mayor impacto nutricional porcentual
-    suggestions.sort_by(|a, b| {
+    // Ordenar primero por mayor impacto nutricional porcentual; para `BoostUmami` (`None`),
+    // ordenar de forma explícita por el orden de la regla en el catálogo.
+    ranked_suggestions.sort_by(|(a, idx_a), (b, idx_b)| {
         let sa = a.nutrient_share_pct.unwrap_or(0.0);
         let sb = b.nutrient_share_pct.unwrap_or(0.0);
-        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                if a.target_goal == SubstitutionGoal::BoostUmami
+                    && b.target_goal == SubstitutionGoal::BoostUmami
+                {
+                    idx_a.cmp(idx_b)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
     });
 
-    suggestions
+    ranked_suggestions.into_iter().map(|(s, _)| s).collect()
 }
 
 fn is_non_vegan_food(food: &FoodCatalogEntry) -> bool {
@@ -1045,7 +1062,8 @@ fn build_fact_attribution(
         SubstitutionGoal::LowerFat => {
             if let Some(m) = contrib.macros {
                 if totals.saturated_fat_g > 0.1 && m.saturated_fat_g > 0.05 {
-                    let pct = round_culinary((m.saturated_fat_g / totals.saturated_fat_g) * 100.0);
+                    let pct = round_culinary((m.saturated_fat_g / totals.saturated_fat_g) * 100.0)
+                        .clamp(0.0, 100.0);
                     return (
                         Some(pct),
                         format!(
@@ -1056,7 +1074,7 @@ fn build_fact_attribution(
                     );
                 }
                 if totals.fat_g > 0.1 {
-                    let pct = round_culinary((m.fat_g / totals.fat_g) * 100.0);
+                    let pct = round_culinary((m.fat_g / totals.fat_g) * 100.0).clamp(0.0, 100.0);
                     return (
                         Some(pct),
                         format!(
@@ -1074,7 +1092,8 @@ fn build_fact_attribution(
         SubstitutionGoal::ReduceSugar => {
             if let Some(m) = contrib.macros {
                 if totals.sugars_g > 0.1 && m.sugars_g > 0.05 {
-                    let pct = round_culinary((m.sugars_g / totals.sugars_g) * 100.0);
+                    let pct =
+                        round_culinary((m.sugars_g / totals.sugars_g) * 100.0).clamp(0.0, 100.0);
                     return (
                         Some(pct),
                         format!(
@@ -1099,7 +1118,7 @@ fn build_fact_attribution(
             format!("{} es un ingrediente de origen animal.", food.name_es),
         ),
         SubstitutionGoal::BoostUmami => (
-            contrib.resolved_grams,
+            None,
             format!(
                 "Oportunidad de profundizar el fondo sápido sobre {}.",
                 food.name_es.to_lowercase()
@@ -1352,6 +1371,87 @@ mod tests {
                     entry.food_id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn umami_share_is_a_percentage() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let subs = default_culinary_substitutions();
+        let doc = RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Lentejas estofadas".to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 10,
+            cook_minutes: 40,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "300 g de lentejas".to_string(),
+                    canonical_food_id: Some("lentejas".to_string()),
+                    quantity_value: Some(300.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(300.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "1 l de agua".to_string(),
+                    canonical_food_id: Some("agua".to_string()),
+                    quantity_value: Some(1.0),
+                    quantity_unit: Some("l".to_string()),
+                    normalized_grams: Some(1000.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+                IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: "400 g de tomate triturado".to_string(),
+                    canonical_food_id: Some("tomate_triturado".to_string()),
+                    quantity_value: Some(400.0),
+                    quantity_unit: Some("g".to_string()),
+                    normalized_grams: Some(400.0),
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                },
+            ],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Cocer 40 minutos.".to_string(),
+                timer_seconds: Some(2400),
+                temperature_celsius: None,
+            }],
+        };
+
+        let report = analyze_recipe_nutrition(&doc, &catalog).expect("nutrition ok");
+        let umami = suggest_substitutions(
+            &doc,
+            &report,
+            &catalog,
+            &subs,
+            Some(SubstitutionGoal::BoostUmami),
+        );
+        assert!(!umami.is_empty());
+        // Las sugerencias umami deben ordenarse por orden de regla en el catálogo:
+        // tomate_triturado ("um_tomate_concentrado_setas") antes que agua ("um_agua_caldo_casero")
+        assert_eq!(umami[0].matched_food_id, "tomate_triturado");
+        assert_eq!(umami[1].matched_food_id, "agua");
+
+        let all = suggest_substitutions(&doc, &report, &catalog, &subs, None);
+        for s in umami.iter().chain(all.iter()) {
+            assert!(
+                s.nutrient_share_pct
+                    .is_none_or(|p| (0.0..=100.0).contains(&p)),
+                "{} -> {:?}",
+                s.ingredient_display_text,
+                s.nutrient_share_pct
+            );
         }
     }
 }
