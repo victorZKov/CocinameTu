@@ -40,6 +40,7 @@
         type="button"
         class="goal-chip"
         aria-pressed={selectedGoal === g.id}
+        disabled={savingVariant}
         onclick={() => onSelectGoal(g.id)}
       >
         {g.label}
@@ -115,6 +116,11 @@
     background: var(--color-mint);
     border-color: var(--color-mint);
     color: #FFFFFF;
+  }
+
+  .goal-chip:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .suggestions-list {
