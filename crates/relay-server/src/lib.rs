@@ -9,7 +9,7 @@ pub mod storage;
 pub mod web_static;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,14 +84,43 @@ const PRINT_UPLOAD_RETRY_AFTER_SECONDS: &str = "30";
 const PDF_MAGIC: &[u8] = b"%PDF-";
 /// Cabecera en la que cada proxy inverso añade la dirección desde la que recibió la petición.
 const FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
-/// A partir de este número de claves, el limitador descarta las ventanas ya vencidas para no crecer sin límite.
-const RATE_LIMITER_MAX_TRACKED_CLIENTS: usize = 10_000;
+/// A partir de este número de direcciones, el limitador descarta las ventanas ya vencidas.
+const RATE_LIMITER_SWEEP_THRESHOLD: usize = 10_000;
+/// Número máximo de direcciones que un limitador recuerda a la vez. Con el mapa lleno, una
+/// dirección nueva se rechaza hasta que venzan ventanas: la memoria del limitador no crece más.
+const RATE_LIMITER_MAX_TRACKED_CLIENTS: usize = 100_000;
+/// Tiempo mínimo entre dos barridos de ventanas vencidas. El barrido recorre el mapa entero con
+/// el cerrojo tomado, así que no se repite en cada petición.
+const RATE_LIMITER_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// Bits de una dirección IPv6 que identifican a un cliente: un abonado recibe normalmente un
+/// prefijo /64 entero y puede usar cualquiera de sus direcciones.
+const RATE_LIMITER_IPV6_PREFIX_BITS: u32 = 64;
 
-/// Limitador de tasa en memoria por clave/IP (ventana fija ligera sin dependencias externas).
+/// Clave con la que el limitador cuenta a un cliente: su dirección IPv4, o el prefijo /64 de su
+/// dirección IPv6. Una IPv4 escrita como IPv6 (`::ffff:a.b.c.d`) cuenta como esa IPv4.
+fn rate_limit_key(client_ip: IpAddr) -> IpAddr {
+    match client_ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let prefix_mask = u128::MAX << (128 - RATE_LIMITER_IPV6_PREFIX_BITS);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & prefix_mask))
+        }
+    }
+}
+
+struct RateLimiterBuckets {
+    /// Inicio de la ventana en curso y peticiones contadas en ella, por cliente.
+    windows: HashMap<IpAddr, (Instant, u32)>,
+    last_sweep: Instant,
+    #[cfg(test)]
+    sweep_count: u64,
+}
+
+/// Limitador de tasa en memoria por dirección IP (ventana fija ligera sin dependencias externas).
 pub struct IpRateLimiter {
     max_requests: u32,
     window: Duration,
-    buckets: Mutex<HashMap<String, (Instant, u32)>>,
+    buckets: Mutex<RateLimiterBuckets>,
 }
 
 impl IpRateLimiter {
@@ -99,21 +128,48 @@ impl IpRateLimiter {
         Self {
             max_requests,
             window,
-            buckets: Mutex::new(HashMap::new()),
+            buckets: Mutex::new(RateLimiterBuckets {
+                windows: HashMap::new(),
+                last_sweep: Instant::now(),
+                #[cfg(test)]
+                sweep_count: 0,
+            }),
         }
     }
 
-    pub fn check_allowed(&self, client_key: &str) -> bool {
+    /// Cuenta una petición de `client_ip` y dice si cabe en su ventana.
+    pub fn check_allowed(&self, client_ip: IpAddr) -> bool {
+        self.check_allowed_at(client_ip, Instant::now())
+    }
+
+    fn check_allowed_at(&self, client_ip: IpAddr, now: Instant) -> bool {
         let Ok(mut guard) = self.buckets.lock() else {
             return false;
         };
-        let now = Instant::now();
-        if guard.len() >= RATE_LIMITER_MAX_TRACKED_CLIENTS {
-            let window = self.window;
-            guard.retain(|_, (started, _)| now.duration_since(*started) < window);
+        let key = rate_limit_key(client_ip);
+        let window = self.window;
+
+        // Solo una dirección nueva hace crecer el mapa: el barrido y el tope se comprueban
+        // entonces, no en las peticiones de direcciones que ya tienen ventana.
+        if !guard.windows.contains_key(&key) && guard.windows.len() >= RATE_LIMITER_SWEEP_THRESHOLD
+        {
+            if now.saturating_duration_since(guard.last_sweep) >= RATE_LIMITER_SWEEP_INTERVAL {
+                guard
+                    .windows
+                    .retain(|_, (started, _)| now.saturating_duration_since(*started) < window);
+                guard.last_sweep = now;
+                #[cfg(test)]
+                {
+                    guard.sweep_count += 1;
+                }
+            }
+            if guard.windows.len() >= RATE_LIMITER_MAX_TRACKED_CLIENTS {
+                return false;
+            }
         }
-        let entry = guard.entry(client_key.to_string()).or_insert((now, 0));
-        if now.duration_since(entry.0) >= self.window {
+
+        let entry = guard.windows.entry(key).or_insert((now, 0));
+        if now.saturating_duration_since(entry.0) >= window {
             *entry = (now, 1);
             true
         } else if entry.1 < self.max_requests {
@@ -122,6 +178,22 @@ impl IpRateLimiter {
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    fn tracked_clients(&self) -> usize {
+        self.buckets
+            .lock()
+            .map(|guard| guard.windows.len())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn sweep_count(&self) -> u64 {
+        self.buckets
+            .lock()
+            .map(|guard| guard.sweep_count)
+            .unwrap_or_default()
     }
 }
 
@@ -531,10 +603,7 @@ pub fn resolve_client_ip(
 
 /// Devuelve `429` si esta IP ha superado el límite de subidas por minuto.
 fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
-    if state
-        .upload_rate_limiter
-        .check_allowed(&client_ip.0.to_string())
-    {
+    if state.upload_rate_limiter.check_allowed(client_ip.0) {
         None
     } else {
         Some(json_error(
@@ -614,7 +683,7 @@ async fn rate_limit_middleware(
         request.headers(),
         state.trusted_proxy_hops,
     ));
-    if !state.rate_limiter.check_allowed(&client_ip.0.to_string()) {
+    if !state.rate_limiter.check_allowed(client_ip.0) {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_exceeded",
@@ -1439,16 +1508,102 @@ mod tests {
         );
     }
 
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("dirección IP")
+    }
+
+    /// Dirección IPv4 distinta para cada `n`.
+    fn numbered_ipv4(n: u32) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n))
+    }
+
     #[test]
     fn rate_limiter_blocks_after_limit_and_forgets_stale_clients() {
         let limiter = IpRateLimiter::new(2, Duration::from_millis(20));
-        assert!(limiter.check_allowed("203.0.113.1"));
-        assert!(limiter.check_allowed("203.0.113.1"));
-        assert!(!limiter.check_allowed("203.0.113.1"));
-        assert!(limiter.check_allowed("203.0.113.2"));
+        assert!(limiter.check_allowed(ip("203.0.113.1")));
+        assert!(limiter.check_allowed(ip("203.0.113.1")));
+        assert!(!limiter.check_allowed(ip("203.0.113.1")));
+        assert!(limiter.check_allowed(ip("203.0.113.2")));
 
         std::thread::sleep(Duration::from_millis(30));
-        assert!(limiter.check_allowed("203.0.113.1"));
+        assert!(limiter.check_allowed(ip("203.0.113.1")));
+    }
+
+    #[test]
+    fn rate_limiter_sweeps_at_most_once_per_interval() {
+        let limiter = IpRateLimiter::new(5, Duration::from_secs(60));
+        let start = Instant::now();
+        for n in 0..20_000 {
+            assert!(limiter.check_allowed_at(numbered_ipv4(n), start));
+        }
+        // Creado hace menos de un intervalo: todavía no ha barrido.
+        assert_eq!(limiter.sweep_count(), 0);
+
+        // Pasado el intervalo, 1.000 direcciones nuevas provocan un solo barrido.
+        let later = start + RATE_LIMITER_SWEEP_INTERVAL * 2;
+        for n in 20_000..21_000 {
+            assert!(limiter.check_allowed_at(numbered_ipv4(n), later));
+        }
+        assert_eq!(limiter.sweep_count(), 1);
+
+        // Las peticiones de direcciones ya conocidas no barren nunca.
+        let much_later = later + RATE_LIMITER_SWEEP_INTERVAL * 2;
+        for n in 0..1_000 {
+            assert!(limiter.check_allowed_at(numbered_ipv4(n), much_later));
+        }
+        assert_eq!(limiter.sweep_count(), 1);
+
+        // Otra dirección nueva, pasado otro intervalo, barre por segunda vez. Ninguna ventana
+        // había vencido, así que no se ha olvidado a nadie.
+        assert!(limiter.check_allowed_at(numbered_ipv4(21_000), much_later));
+        assert_eq!(limiter.sweep_count(), 2);
+        assert_eq!(limiter.tracked_clients(), 21_001);
+    }
+
+    #[test]
+    fn rate_limiter_never_tracks_more_than_cap() {
+        let window = Duration::from_secs(60);
+        let limiter = IpRateLimiter::new(5, window);
+        let start = Instant::now();
+        let cap = u32::try_from(RATE_LIMITER_MAX_TRACKED_CLIENTS).expect("tope");
+        for n in 0..cap {
+            assert!(limiter.check_allowed_at(numbered_ipv4(n), start));
+        }
+        assert_eq!(limiter.tracked_clients(), RATE_LIMITER_MAX_TRACKED_CLIENTS);
+
+        // Con el mapa lleno, una dirección nueva se rechaza y no se guarda, también después de
+        // un barrido que no encuentra ventanas vencidas.
+        assert!(!limiter.check_allowed_at(numbered_ipv4(cap), start));
+        let after_sweep_interval = start + RATE_LIMITER_SWEEP_INTERVAL * 2;
+        assert!(!limiter.check_allowed_at(numbered_ipv4(cap + 1), after_sweep_interval));
+        assert_eq!(limiter.tracked_clients(), RATE_LIMITER_MAX_TRACKED_CLIENTS);
+
+        // Las direcciones que ya tenían ventana siguen atendidas.
+        assert!(limiter.check_allowed_at(numbered_ipv4(0), after_sweep_interval));
+
+        // Vencidas las ventanas, el barrido libera el mapa y la dirección nueva entra.
+        let next_window = start + window + RATE_LIMITER_SWEEP_INTERVAL * 2;
+        assert!(limiter.check_allowed_at(numbered_ipv4(cap), next_window));
+        assert_eq!(limiter.tracked_clients(), 1);
+    }
+
+    #[test]
+    fn rate_limiter_groups_ipv6_by_prefix() {
+        let limiter = IpRateLimiter::new(2, Duration::from_secs(60));
+        // Tres direcciones del mismo /64 comparten contador.
+        assert!(limiter.check_allowed(ip("2001:db8:1:2::1")));
+        assert!(limiter.check_allowed(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")));
+        assert!(!limiter.check_allowed(ip("2001:db8:1:2:abcd::9")));
+        // Otro /64 tiene el suyo.
+        assert!(limiter.check_allowed(ip("2001:db8:1:3::1")));
+        assert_eq!(limiter.tracked_clients(), 2);
+
+        // Una IPv4 y la misma escrita como IPv6 son el mismo cliente.
+        assert!(limiter.check_allowed(ip("203.0.113.9")));
+        assert!(limiter.check_allowed(ip("::ffff:203.0.113.9")));
+        assert!(!limiter.check_allowed(ip("203.0.113.9")));
+        // Dos IPv4 vecinas no se agrupan.
+        assert!(limiter.check_allowed(ip("203.0.113.10")));
     }
 
     #[test]
