@@ -8,18 +8,23 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
+#[cfg(feature = "candle")]
 use candle_core::{DType, Device, Tensor};
+#[cfg(feature = "candle")]
 use candle_nn::VarBuilder;
+#[cfg(feature = "candle")]
 use candle_transformers::models::bert::{BertModel, Config as BertConfig, DTYPE};
 use recetario_domain::{normalize_search_text, DishCategory, RecipeDocV1};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+#[cfg(feature = "candle")]
 use tokenizers::{Tokenizer, TruncationParams};
 
 /// Dimensión universal Matryoshka (`FLOAT[256]`) exigida por `SPEC.md` §2, §4 y §6.3.
 pub const EMBEDDING_DIM: usize = 256;
 const FEATURE_HASH_DIM: usize = 512;
+#[cfg(feature = "candle")]
 const MAX_TOKEN_SEQ_LEN: usize = 256;
 
 pub type EmbeddingVec = [f32; EMBEDDING_DIM];
@@ -66,6 +71,7 @@ impl From<serde_json::Error> for EmbedError {
     }
 }
 
+#[cfg(feature = "candle")]
 impl From<candle_core::Error> for EmbedError {
     fn from(err: candle_core::Error) -> Self {
         Self::Candle(err.to_string())
@@ -165,6 +171,7 @@ pub trait TextEmbedder {
 }
 
 /// Motor neuronal real basado en `candle` (`BertModel` sobre `safetensors`) con truncado Matryoshka a 256d.
+#[cfg(feature = "candle")]
 pub struct CandleBertEmbedder {
     model: BertModel,
     tokenizer: Tokenizer,
@@ -173,6 +180,7 @@ pub struct CandleBertEmbedder {
     use_e5_prefix: bool,
 }
 
+#[cfg(feature = "candle")]
 impl CandleBertEmbedder {
     /// Carga un modelo BERT/MiniLM/E5 desde disco (`config.json`, `tokenizer.json`, `model.safetensors`),
     /// verificando previamente sus sumas SHA-256 si se proporciona `profile_spec`.
@@ -294,6 +302,7 @@ impl CandleBertEmbedder {
     }
 }
 
+#[cfg(feature = "candle")]
 impl TextEmbedder for CandleBertEmbedder {
     fn embed_query(&self, query: &str) -> Result<EmbeddingVec, EmbedError> {
         self.encode_internal(query, Some("query: "))
@@ -521,17 +530,15 @@ const CULINARY_CONCEPT_CLUSTERS: &[&[&str]] = &[
     ],
 ];
 
-/// Motor determinista ligero ejecutado sobre tensores `candle` en CPU (`< 0.5 ms`, 0 descargas).
-/// Combina proyección tensorial de *feature hashing* léxico (palabras, bigramas y 4-gramas) con
+/// Motor determinista ligero en Rust puro (`< 0.5 ms`, 0 descargas).
+/// Combina proyección matricial de *feature hashing* léxico (palabras, bigramas y 4-gramas) con
 /// coordenadas semánticas culinarias, produciendo vectores unitarios `FLOAT[256]`.
 pub struct DeterministicEmbedder {
-    projection: Tensor, // [FEATURE_HASH_DIM, EMBEDDING_DIM]
-    device: Device,
+    projection: Vec<f32>, // [FEATURE_HASH_DIM, EMBEDDING_DIM] en orden por filas
 }
 
 impl DeterministicEmbedder {
     pub fn new() -> Result<Self, EmbedError> {
-        let device = Device::Cpu;
         // Matriz pseudo-ortogonal determinista generada con SplitMix64 fijo (reproducible en iOS/Android/Web/Linux)
         let mut weights = Vec::with_capacity(FEATURE_HASH_DIM * EMBEDDING_DIM);
         let mut state: u64 = 0xC0C1_4A4E_2026_0256;
@@ -543,8 +550,9 @@ impl DeterministicEmbedder {
             let signed = ((unit * 2.0) - 1.0) as f32;
             weights.push(signed * scale);
         }
-        let projection = Tensor::from_vec(weights, (FEATURE_HASH_DIM, EMBEDDING_DIM), &device)?;
-        Ok(Self { projection, device })
+        Ok(Self {
+            projection: weights,
+        })
     }
 
     fn embed_text(&self, raw_text: &str) -> Result<EmbeddingVec, EmbedError> {
@@ -607,10 +615,17 @@ impl DeterministicEmbedder {
             }
         }
 
-        // Proyección matricial con Candle: [1, 512] x [512, 256] -> [1, 256]
-        let feat_tensor = Tensor::from_vec(features, (1, FEATURE_HASH_DIM), &self.device)?;
-        let projected = feat_tensor.matmul(&self.projection)?.squeeze(0)?;
-        let raw_vec: Vec<f32> = projected.to_vec1()?;
+        // Proyección matricial determinista: [1, 512] x [512, 256] -> [256]
+        let mut raw_vec = [0.0_f32; EMBEDDING_DIM];
+        for (row_idx, &feat_val) in features.iter().enumerate() {
+            if feat_val == 0.0 {
+                continue;
+            }
+            let row = &self.projection[row_idx * EMBEDDING_DIM..(row_idx + 1) * EMBEDDING_DIM];
+            for (out, &w) in raw_vec.iter_mut().zip(row.iter()) {
+                *out += feat_val * w;
+            }
+        }
         Ok(l2_normalize_256(&raw_vec))
     }
 }
@@ -625,8 +640,9 @@ impl TextEmbedder for DeterministicEmbedder {
     }
 }
 
-/// Fachada unificada de embeddings locales (`Candle` neuronal o `Candle` determinista ligero).
+/// Fachada unificada de embeddings locales (`Candle` neuronal opcional o determinista ligero).
 pub enum LocalEmbedder {
+    #[cfg(feature = "candle")]
     CandleBert(Box<CandleBertEmbedder>),
     Deterministic(DeterministicEmbedder),
 }
@@ -638,6 +654,7 @@ impl LocalEmbedder {
     }
 
     /// Carga un perfil concreto desde `assets/models/` verificando sus sumas SHA-256 contra `manifest.json`.
+    #[cfg(feature = "candle")]
     pub fn load_verified_profile(
         models_root: impl AsRef<Path>,
         profile_name: Option<&str>,
@@ -654,26 +671,53 @@ impl LocalEmbedder {
         Ok(Self::CandleBert(Box::new(bert)))
     }
 
+    /// Devuelve un error explícito si la característica `candle` no fue habilitada en compilación.
+    #[cfg(not(feature = "candle"))]
+    pub fn load_verified_profile(
+        _models_root: impl AsRef<Path>,
+        _profile_name: Option<&str>,
+    ) -> Result<Self, EmbedError> {
+        Err(EmbedError::Candle(
+            "el motor neuronal 'candle' no está habilitado en esta compilación".to_string(),
+        ))
+    }
+
     /// Intenta cargar el modelo neuronal verificado desde `models_root` y, si aún no se han descargado los pesos,
     /// degrada limpiamente al motor determinista offline `FLOAT[256]`.
     pub fn auto_load(models_root: impl AsRef<Path>) -> Result<Self, EmbedError> {
-        match Self::load_verified_profile(models_root, None) {
-            Ok(neural) => Ok(neural),
-            Err(EmbedError::MissingModelFile(_) | EmbedError::Io(_)) => {
-                Self::deterministic_offline()
+        #[cfg(feature = "candle")]
+        {
+            match Self::load_verified_profile(models_root, None) {
+                Ok(neural) => Ok(neural),
+                Err(EmbedError::MissingModelFile(_) | EmbedError::Io(_)) => {
+                    Self::deterministic_offline()
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
+        }
+        #[cfg(not(feature = "candle"))]
+        {
+            let _ = models_root;
+            Self::deterministic_offline()
         }
     }
 
     pub const fn is_neural(&self) -> bool {
-        matches!(self, Self::CandleBert(_))
+        #[cfg(feature = "candle")]
+        {
+            matches!(self, Self::CandleBert(_))
+        }
+        #[cfg(not(feature = "candle"))]
+        {
+            false
+        }
     }
 }
 
 impl TextEmbedder for LocalEmbedder {
     fn embed_query(&self, query: &str) -> Result<EmbeddingVec, EmbedError> {
         match self {
+            #[cfg(feature = "candle")]
             Self::CandleBert(m) => m.embed_query(query),
             Self::Deterministic(d) => d.embed_query(query),
         }
@@ -681,6 +725,7 @@ impl TextEmbedder for LocalEmbedder {
 
     fn embed_passage(&self, passage: &str) -> Result<EmbeddingVec, EmbedError> {
         match self {
+            #[cfg(feature = "candle")]
             Self::CandleBert(m) => m.embed_passage(passage),
             Self::Deterministic(d) => d.embed_passage(passage),
         }
@@ -754,6 +799,7 @@ pub fn cosine_similarity(a: &EmbeddingVec, b: &EmbeddingVec) -> f32 {
     }
 }
 
+#[cfg(feature = "candle")]
 fn matryoshka_truncate_and_normalize(raw: &[f32], hidden_size: usize) -> EmbeddingVec {
     let mut slice = [0.0_f32; EMBEDDING_DIM];
     if raw.len() >= EMBEDDING_DIM {
@@ -825,6 +871,7 @@ fn accumulate_hashed_feature(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "candle")]
     use candle_nn::VarMap;
 
     #[test]
@@ -862,6 +909,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "candle")]
     #[test]
     fn candle_bert_pipeline_runs_forward_pooling_and_matryoshka_256d_on_cpu() {
         let device = Device::Cpu;

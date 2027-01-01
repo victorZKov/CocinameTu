@@ -3,9 +3,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use recetario_crypto::BLAKE3_HASH_BYTES;
+pub use recetario_domain::relay_protocol::{current_unix_seconds, MailboxItemMeta};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -120,15 +121,6 @@ pub enum DeleteOutcome {
 pub struct StoredMailboxItem {
     pub item_id: String,
     pub sealed_envelope: Vec<u8>,
-    pub created_at_unix: i64,
-    pub expires_at_unix: i64,
-}
-
-/// Metadatos de un sobre de buzón. No incluyen su contenido, que se descarga sobre a sobre.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MailboxItemMeta {
-    pub item_id: String,
-    pub size_bytes: u64,
     pub created_at_unix: i64,
     pub expires_at_unix: i64,
 }
@@ -2309,11 +2301,4 @@ fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mu
             *removed += 1;
         }
     }
-}
-
-pub fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
 }

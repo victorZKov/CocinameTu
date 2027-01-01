@@ -28,7 +28,7 @@ use recetario_crypto::{
     XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_domain::{new_uuid_v7, MAX_PUBLIC_HINT_TITLE_CHARS};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use print::is_sha256_hex;
@@ -44,6 +44,11 @@ pub use qr_sync::{
     DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_CHANNEL_IDLE_TTL, DEFAULT_SYNC_MAX_CHANNELS,
     DEFAULT_SYNC_MAX_CHANNEL_BYTES, DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_SYNC_REVOKED_CHANNEL_TTL,
     SYNC_PURGE_INTERVAL,
+};
+pub use recetario_domain::relay_protocol::{
+    ApiErrorBody, ListMailboxItemsResponse, PostMailboxItemResponse, PrintFileUploadResponse,
+    RegisterMailboxRequest, RegisterMailboxResponse, ShareUploadQuery, ShareUploadResponse,
+    DELETE_SECRET_BYTES, DELETE_SECRET_HEADER,
 };
 pub use server::{
     serve_relay, ServerLimits, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
@@ -75,10 +80,6 @@ pub const MAX_SHARE_TTL_SECONDS: i64 = 365 * 86_400;
 pub const DEFAULT_PRINT_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Intervalo de la purga periódica de recursos caducados (6 horas, `SHARING_SPEC.md` §4).
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
-/// Cabecera con el secreto de borrado en base64url (`DELETE /v1/share/{id}` y confirmación de buzón).
-pub const DELETE_SECRET_HEADER: &str = "x-delete-secret";
-/// Longitud en bytes del secreto de borrado que genera el cliente.
-pub const DELETE_SECRET_BYTES: usize = 32;
 /// Subidas (enlaces, buzones, sobres y PDF) permitidas por IP y minuto con la configuración por defecto.
 pub const DEFAULT_UPLOADS_PER_MINUTE: u32 = 30;
 /// PDF de imprenta que el servidor recibe a la vez. Cada uno ocupa en memoria hasta
@@ -275,75 +276,12 @@ impl RelayAppState {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApiErrorBody {
-    pub error: String,
-    pub detail: String,
-}
-
 pub(crate) fn json_error(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
     let body = ApiErrorBody {
         error: error.to_string(),
         detail: detail.into(),
     };
     (status, Json(body)).into_response()
-}
-
-/// Parámetros opcionales de `POST /v1/share`.
-#[derive(Debug, Deserialize, Default)]
-pub struct ShareUploadQuery {
-    pub ttl_seconds: Option<i64>,
-    /// `base64url(BLAKE3(delete_secret))`. Sin él, el enlace no se puede anular antes de caducar.
-    pub delete_hash: Option<String>,
-    /// Título que el emisor acepta mostrar en claro en la vista previa OpenGraph (máx. 70 caracteres).
-    pub public_hint_title: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ShareUploadResponse {
-    pub id: String,
-    pub size_bytes: usize,
-    pub expires_at_unix: i64,
-    /// `true` si el enlace se subió con `delete_hash` y admite `DELETE /v1/share/{id}`.
-    #[serde(default)]
-    pub revocable: bool,
-    /// Título en claro guardado para la vista previa, tal como quedó tras normalizarlo.
-    #[serde(default)]
-    pub public_hint_title: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RegisterMailboxRequest {
-    pub box_id: String,
-    pub xwing_pubkey_b64: String,
-    /// `base64url(BLAKE3(owner_token))`. Permite al organizador confirmar la recepción de un sobre con
-    /// `DELETE /v1/mailbox/{box_id}/items/{item_id}` para que el servidor lo borre.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_token_hash_b64: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RegisterMailboxResponse {
-    pub box_id: String,
-    pub pubkey_bytes: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PostMailboxItemResponse {
-    pub item_id: String,
-    pub box_id: String,
-    pub size_bytes: usize,
-}
-
-/// Respuesta de `GET /v1/mailbox/{box_id}/items`: una página de metadatos, sin el contenido de
-/// los sobres. Cada sobre se descarga con `GET /v1/mailbox/{box_id}/items/{item_id}`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ListMailboxItemsResponse {
-    pub box_id: String,
-    pub items: Vec<MailboxItemMeta>,
-    /// Valor que hay que enviar como `after` para pedir la página siguiente. Ausente si no hay más.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_after: Option<String>,
 }
 
 /// Parámetros de `GET /v1/mailbox/{box_id}/items`.
@@ -353,15 +291,6 @@ struct ListMailboxItemsQuery {
     limit: Option<usize>,
     /// `item_id` del último sobre de la página anterior.
     after: Option<String>,
-}
-
-/// Respuesta de `PUT /v1/print/files/{order_id}/{interior|cover}.pdf`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PrintFileUploadResponse {
-    pub order_id: String,
-    pub file_name: String,
-    pub size_bytes: usize,
-    pub expires_at_unix: i64,
 }
 
 /// Construye el `Router` completo del relay ciego en Axum (`SPEC.md` §7, `SHARING_SPEC.md` §3-§4).

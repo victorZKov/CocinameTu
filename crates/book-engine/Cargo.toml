@@ -5,12 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["pdf"]
+pdf = ["dep:image", "dep:typst", "dep:typst-assets", "dep:typst-pdf"]
+
 [dependencies]
-image.workspace = true
+image = { workspace = true, optional = true }
 recetario-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-typst.workspace = true
-typst-assets.workspace = true
-typst-pdf.workspace = true
+typst = { workspace = true, optional = true }
+typst-assets = { workspace = true, optional = true }
+typst-pdf = { workspace = true, optional = true }

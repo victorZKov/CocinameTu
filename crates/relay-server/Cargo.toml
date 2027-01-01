@@ -13,6 +13,7 @@ getrandom.workspace = true
 http-body.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+recetario-book-engine.workspace = true
 recetario-crypto.workspace = true
 recetario-domain.workspace = true
 rusqlite.workspace = true

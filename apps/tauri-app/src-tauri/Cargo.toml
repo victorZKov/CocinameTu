@@ -17,7 +17,7 @@ desktop-wry = ["tauri/wry"]
 
 [dependencies]
 base64.workspace = true
-recetario-book-engine.workspace = true
+recetario-book-engine = { workspace = true, features = ["pdf"] }
 recetario-crypto.workspace = true
 recetario-db.workspace = true
 recetario-domain.workspace = true
@@ -25,11 +25,10 @@ recetario-heuristic-nlp.workspace = true
 recetario-importer.workspace = true
 recetario-local-embed.workspace = true
 recetario-nutrition.workspace = true
-recetario-relay-server.workspace = true
 recetario-sync-backup.workspace = true
 reqwest.workspace = true
 rqrr.workspace = true
-seed-builder.workspace = true
+seed-builder = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
@@ -44,5 +43,6 @@ tauri-build.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+recetario-relay-server.workspace = true
 tokio.workspace = true
 wasm-web.workspace = true

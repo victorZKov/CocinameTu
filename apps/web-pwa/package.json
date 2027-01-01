@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "wasm": "cargo build --locked -p wasm-web --target wasm32-unknown-unknown --release && cargo run --locked -p seed-builder --bin build_pwa_wasm",
+    "wasm": "cargo build --locked -p wasm-web --target wasm32-unknown-unknown --release && cargo run --locked -p seed-builder --bin build_pwa_wasm --features wasm-pack",
     "dev": "pnpm run wasm && vite",
     "precheck": "test -f src/wasm-pkg/wasm_web.js || pnpm run wasm",
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
