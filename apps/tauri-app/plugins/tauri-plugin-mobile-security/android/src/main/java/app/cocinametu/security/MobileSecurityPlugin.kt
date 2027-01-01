@@ -2,6 +2,7 @@ package app.cocinametu.security
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -64,8 +65,7 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
     fun status(invoke: Invoke) {
         val manager = BiometricManager.from(activity)
         val canAuth = manager.canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            allowedAuthenticators(Build.VERSION.SDK_INT)
         ) == BiometricManager.BIOMETRIC_SUCCESS
 
         val ret = JSObject()
@@ -216,12 +216,18 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle(title)
                 .setSubtitle(reason)
-                .setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                )
+                .setAllowedAuthenticators(allowedAuthenticators(Build.VERSION.SDK_INT))
                 .build()
             prompt.authenticate(info)
         }
     }
 }
+
+internal fun allowedAuthenticators(sdkInt: Int): Int =
+    if (sdkInt >= Build.VERSION_CODES.R) {
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    } else {
+        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    }
