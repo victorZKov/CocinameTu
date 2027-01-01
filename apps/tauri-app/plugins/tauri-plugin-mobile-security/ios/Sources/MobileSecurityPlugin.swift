@@ -40,8 +40,6 @@ struct ShareFileArgs: Decodable {
 }
 
 final class MobileSecurityPlugin: Plugin {
-    private let keychainService = "app.cocinametu.vault"
-
     @objc public func status(_ invoke: Invoke) {
         let context = LAContext()
         var error: NSError?
@@ -63,7 +61,7 @@ final class MobileSecurityPlugin: Plugin {
             invoke.resolve([
                 "biometricsAvailable": canAuth,
                 "biometricKind": kind,
-                "secureStorageAvailable": true,
+                "secureStorageAvailable": canAuth,
                 "wakeLockActive": wakeLock
             ])
         }
@@ -82,31 +80,16 @@ final class MobileSecurityPlugin: Plugin {
 
     @objc public func vaultStoreSecret(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(StoreSecretArgs.self)
-        authenticateUser(reason: args.reason) { [weak self] success in
-            guard let self = self, success else {
+        guard let access = VaultKeychain.accessControl() else {
+            invoke.reject("not_available")
+            return
+        }
+        authenticateUser(reason: args.reason) { success in
+            guard success else {
                 invoke.reject("biometric_rejected")
                 return
             }
-            guard let secretData = args.secret.data(using: .utf8) else {
-                invoke.reject("invalid_utf8")
-                return
-            }
-
-            let deleteQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: self.keychainService,
-                kSecAttrAccount as String: args.keyId
-            ]
-            SecItemDelete(deleteQuery as CFDictionary)
-
-            let addQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: self.keychainService,
-                kSecAttrAccount as String: args.keyId,
-                kSecValueData as String: secretData,
-                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            ]
-            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            let status = VaultKeychain.store(keyId: args.keyId, secret: args.secret, access: access)
             if status == errSecSuccess {
                 invoke.resolve()
             } else {
@@ -117,28 +100,23 @@ final class MobileSecurityPlugin: Plugin {
 
     @objc public func vaultReadSecret(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(ReadSecretArgs.self)
-        authenticateUser(reason: args.reason) { [weak self] success in
-            guard let self = self, success else {
-                invoke.reject("biometric_rejected")
-                return
-            }
-
-            let query: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: self.keychainService,
-                kSecAttrAccount as String: args.keyId,
-                kSecReturnData as String: true,
-                kSecMatchLimit as String: kSecMatchLimitOne
-            ]
-            var item: CFTypeRef?
-            let status = SecItemCopyMatching(query as CFDictionary, &item)
-            if status == errSecItemNotFound {
+        let context = LAContext()
+        context.localizedReason = args.reason
+        // El sistema pide la cara, la huella o el código durante la lectura, que espera a la respuesta.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (status, data) = VaultKeychain.read(keyId: args.keyId, context: context)
+            switch status {
+            case errSecItemNotFound:
                 invoke.resolve(["secret": NSNull()])
-            } else if status == errSecSuccess,
-                      let data = item as? Data,
-                      let value = String(data: data, encoding: .utf8) {
+            case errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed:
+                invoke.reject("biometric_rejected")
+            case errSecSuccess:
+                guard let data = data, let value = String(data: data, encoding: .utf8) else {
+                    invoke.reject("invalid_utf8")
+                    return
+                }
                 invoke.resolve(["secret": value])
-            } else {
+            default:
                 invoke.reject("keychain_error_\(status)")
             }
         }
@@ -146,12 +124,7 @@ final class MobileSecurityPlugin: Plugin {
 
     @objc public func vaultDeleteSecret(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(DeleteSecretArgs.self)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: args.keyId
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = VaultKeychain.delete(keyId: args.keyId)
         invoke.resolve(["deleted": status == errSecSuccess])
     }
 
