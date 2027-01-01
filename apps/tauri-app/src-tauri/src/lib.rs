@@ -16,7 +16,7 @@ use std::time::Instant;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use recetario_book_engine::{
-    compile_book_pdfs, compute_cover_dimensions, BindingType, BookCurationOptions, BookProjectSpec,
+    compile_book_pdfs, inspect_image_dimensions, BindingType, BookPhotoAsset, BookProjectSpec,
     BookTemplateStyle, CuratableRecipe, TrimSize,
 };
 use recetario_crypto::{
@@ -809,50 +809,11 @@ impl TauriCoreState {
             .db
             .list_active_recipes()
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        let curatables: Vec<CuratableRecipe> = stored
-            .into_iter()
-            .map(|s| CuratableRecipe {
-                doc: s.doc,
-                family_rating: s.family_rating,
-                times_cooked: s.times_cooked,
-                family_author: None,
-                cover_photo: None,
-            })
-            .collect();
-
-        let chapters = if let Some(custom) = chapters_override.filter(|c| !c.is_empty()) {
-            custom
-        } else {
-            let plan = recetario_book_engine::curate_book_chapters(
-                &curatables,
-                &BookCurationOptions {
-                    theme_title: Some(spec.title.clone()),
-                    ..BookCurationOptions::default()
-                },
-                assistant,
-            )
+        let curatables =
+            build_curatable_recipes(stored, &guard.cover_images, guard.media_dir.as_deref());
+        let project = build_book_project_spec(spec, chapters_override);
+        let bundle = compile_book_pdfs(&project, &curatables, assistant)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
-            plan.outline
-                .chapters
-                .into_iter()
-                .map(|c| BookChapterDto {
-                    title: c.title,
-                    subtitle: c.subtitle,
-                    recipe_ids: c.recipe_ids,
-                })
-                .collect()
-        };
-
-        let estimated_pages = u32::try_from((curatables.len() + 4).max(6)).unwrap_or(12);
-        let (trim_w, trim_h) = spec.trim_size.dimensions_mm();
-        let cover_dims = compute_cover_dimensions(
-            trim_w,
-            trim_h,
-            estimated_pages,
-            spec.paper_ppi,
-            spec.binding_type,
-        )
-        .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
 
         Ok(BookPreviewDto {
             title: spec.title.clone(),
@@ -862,14 +823,34 @@ impl TauriCoreState {
             trim_size: spec.trim_size,
             paper_ppi: spec.paper_ppi,
             template_style: spec.template_style,
-            estimated_pages,
-            spine_width_mm: cover_dims.spine_width_mm,
-            gutter_mm: spec.binding_type.gutter_mm(),
-            chapters,
-            audited_photos: guard.cover_images.len(),
-            minimum_observed_dpi: Some(300.0),
-            all_photos_pass_dpi: true,
-            dpi_warnings: Vec::new(),
+            estimated_pages: bundle.interior_page_count,
+            spine_width_mm: bundle.cover_dimensions.spine_width_mm,
+            gutter_mm: bundle.interior_dimensions.gutter_mm,
+            chapters: bundle
+                .outline
+                .chapters
+                .into_iter()
+                .map(|c| BookChapterDto {
+                    title: c.title,
+                    subtitle: c.subtitle,
+                    recipe_ids: c.recipe_ids,
+                })
+                .collect(),
+            audited_photos: bundle.dpi_report.audited_photos,
+            minimum_observed_dpi: bundle.dpi_report.minimum_observed_dpi,
+            all_photos_pass_dpi: bundle.dpi_report.all_pass_threshold,
+            dpi_warnings: bundle
+                .dpi_report
+                .warnings
+                .into_iter()
+                .map(|w| DpiWarningDto {
+                    recipe_id: w.recipe_id,
+                    recipe_title: w.recipe_title,
+                    effective_dpi: w.effective_dpi,
+                    minimum_required_dpi: w.minimum_required_dpi,
+                    message_es: w.message_es,
+                })
+                .collect(),
         })
     }
 
@@ -895,50 +876,9 @@ impl TauriCoreState {
             .db
             .list_active_recipes()
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        let curatables: Vec<CuratableRecipe> = stored
-            .into_iter()
-            .map(|s| CuratableRecipe {
-                doc: s.doc,
-                family_rating: s.family_rating,
-                times_cooked: s.times_cooked,
-                family_author: None,
-                cover_photo: None,
-            })
-            .collect();
-
-        let custom_outline = chapters_override
-            .filter(|c| !c.is_empty())
-            .map(|chs| BookOutline {
-                book_title_suggestion: Some(spec.title.clone()),
-                chapters: chs
-                    .into_iter()
-                    .map(|c| BookChapterPlan {
-                        title: c.title,
-                        subtitle: c.subtitle,
-                        recipe_ids: c.recipe_ids,
-                    })
-                    .collect(),
-            });
-
-        let project = BookProjectSpec {
-            title: spec.title.clone(),
-            subtitle: if spec.subtitle.trim().is_empty() {
-                None
-            } else {
-                Some(spec.subtitle.clone())
-            },
-            dedication: if spec.dedication.trim().is_empty() {
-                None
-            } else {
-                Some(spec.dedication.clone())
-            },
-            trim_size: spec.trim_size,
-            binding_type: spec.binding_type,
-            paper_ppi: spec.paper_ppi,
-            template_style: spec.template_style,
-            custom_outline,
-        };
-
+        let curatables =
+            build_curatable_recipes(stored, &guard.cover_images, guard.media_dir.as_deref());
+        let project = build_book_project_spec(spec, chapters_override);
         let bundle = compile_book_pdfs(&project, &curatables, assistant)
             .map_err(|e| TauriBoundaryError::BookEngine(e.to_string()))?;
 
@@ -1378,6 +1318,97 @@ impl OnDeviceAssistant for UnavailableOnDeviceAssistant {
         _user_theme: &str,
     ) -> Result<BookOutline, LocalAiError> {
         Err(LocalAiError::NotSupported)
+    }
+}
+
+fn photo_asset_from_data_url(recipe_id: &str, data_url: &str) -> Option<BookPhotoAsset> {
+    let (ext, b64_body) = [
+        ("jpeg", "jpg"),
+        ("jpg", "jpg"),
+        ("png", "png"),
+        ("webp", "webp"),
+        ("gif", "gif"),
+    ]
+    .iter()
+    .find_map(|(mime_sub, ext)| {
+        let rest = data_url
+            .strip_prefix("data:image/")?
+            .strip_prefix(mime_sub)?;
+        let body = rest.strip_prefix(";base64,")?;
+        Some((*ext, body))
+    })?;
+    let bytes = BASE64_STD.decode(b64_body).ok()?;
+    let (width_px, height_px) = inspect_image_dimensions(&bytes).unwrap_or((0, 0));
+    Some(BookPhotoAsset {
+        media_id: format!("cover-{recipe_id}"),
+        recipe_id: recipe_id.to_string(),
+        width_px,
+        height_px,
+        image_bytes: Some(bytes),
+        format_ext: ext.to_string(),
+    })
+}
+
+fn build_curatable_recipes(
+    stored: Vec<StoredRecipe>,
+    cover_images: &HashMap<String, String>,
+    media_dir: Option<&Path>,
+) -> Vec<CuratableRecipe> {
+    stored
+        .into_iter()
+        .map(|s| {
+            let data_url = cover_images.get(&s.doc.id).cloned().or_else(|| {
+                cover_path(media_dir, &s.doc.id).and_then(|path| fs::read_to_string(path).ok())
+            });
+            let cover_photo = data_url
+                .as_deref()
+                .and_then(|url| photo_asset_from_data_url(&s.doc.id, url));
+            CuratableRecipe {
+                doc: s.doc,
+                family_rating: s.family_rating,
+                times_cooked: s.times_cooked,
+                family_author: None,
+                cover_photo,
+            }
+        })
+        .collect()
+}
+
+fn build_book_project_spec(
+    spec: &BookSpecInputDto,
+    chapters_override: Option<Vec<BookChapterDto>>,
+) -> BookProjectSpec {
+    let custom_outline = chapters_override
+        .filter(|c| !c.is_empty())
+        .map(|chs| BookOutline {
+            book_title_suggestion: Some(spec.title.clone()),
+            chapters: chs
+                .into_iter()
+                .map(|c| BookChapterPlan {
+                    title: c.title,
+                    subtitle: c.subtitle,
+                    recipe_ids: c.recipe_ids,
+                })
+                .collect(),
+        });
+
+    BookProjectSpec {
+        title: spec.title.clone(),
+        subtitle: if spec.subtitle.trim().is_empty() {
+            None
+        } else {
+            Some(spec.subtitle.clone())
+        },
+        dedication: if spec.dedication.trim().is_empty() {
+            None
+        } else {
+            Some(spec.dedication.clone())
+        },
+        trim_size: spec.trim_size,
+        binding_type: spec.binding_type,
+        paper_ppi: spec.paper_ppi,
+        template_style: spec.template_style,
+        custom_outline,
     }
 }
 
@@ -2373,5 +2404,163 @@ mod tests {
             .compile_book_pdfs_cmd_with_assistant(&spec, None, Some(&book_ai))
             .expect("compile ai");
         assert!(compiled_ai.interior_page_count >= 1);
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in chunk_type.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        let len = u32::try_from(data.len()).expect("chunk len");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+    }
+
+    fn make_solid_png_data_url(width: u32, height: u32) -> String {
+        let mut raw_scanlines = Vec::with_capacity((width as usize + 1) * height as usize);
+        for _ in 0..height {
+            raw_scanlines.push(0); // filter: None
+            raw_scanlines.resize(raw_scanlines.len() + width as usize, 180);
+        }
+
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw_scanlines {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler32 = (s2 << 16) | s1;
+
+        let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+        zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression)
+        let mut offset = 0usize;
+        while offset < raw_scanlines.len() {
+            let end = (offset + 65_535).min(raw_scanlines.len());
+            let is_last = u8::from(end == raw_scanlines.len());
+            let block_len = u16::try_from(end - offset).expect("block len");
+            zlib.push(is_last);
+            zlib.extend_from_slice(&block_len.to_le_bytes());
+            zlib.extend_from_slice(&(!block_len).to_le_bytes());
+            zlib.extend_from_slice(&raw_scanlines[offset..end]);
+            offset = end;
+        }
+        zlib.extend_from_slice(&adler32.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]); // 8-bit grayscale
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IDAT", &zlib);
+        push_png_chunk(&mut png, b"IEND", &[]);
+
+        format!("data:image/png;base64,{}", BASE64_STD.encode(&png))
+    }
+
+    #[test]
+    fn book_preview_reports_real_dpi_audit() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let spec = BookSpecInputDto {
+            title: "Libro con Auditoría Real".to_string(),
+            subtitle: "Prueba de fotos".to_string(),
+            dedication: String::new(),
+            binding_type: BindingType::Hardcover,
+            trim_size: TrimSize::Editorial170x240,
+            paper_ppi: 400,
+            template_style: BookTemplateStyle::ClassicFamily,
+        };
+
+        // 1. Sin fotos: audited_photos == 0, minimum_observed_dpi == None, estimated_pages == interior_page_count
+        let preview_no_photos = state
+            .preview_book_studio(&spec, None)
+            .expect("preview without photos");
+        let compiled_no_photos = state
+            .compile_book_pdfs_cmd(&spec, None)
+            .expect("compile without photos");
+        assert_eq!(preview_no_photos.audited_photos, 0);
+        assert_eq!(preview_no_photos.minimum_observed_dpi, None);
+        assert!(preview_no_photos.all_photos_pass_dpi);
+        assert!(preview_no_photos.dpi_warnings.is_empty());
+        assert_eq!(
+            preview_no_photos.estimated_pages,
+            compiled_no_photos.interior_page_count
+        );
+
+        // 2. Foto 200x200 px: all_photos_pass_dpi == false, audited_photos == 1, aviso con el título
+        let target_recipe = state.list_recipes().expect("list").remove(0);
+        let low_res_url = make_solid_png_data_url(200, 200);
+        state
+            .attach_photo_data_url(&target_recipe.doc.id, low_res_url)
+            .expect("attach 200x200");
+
+        let preview_low_res = state
+            .preview_book_studio(&spec, None)
+            .expect("preview low res");
+        let compiled_low_res = state
+            .compile_book_pdfs_cmd(&spec, None)
+            .expect("compile low res");
+        assert_eq!(preview_low_res.audited_photos, 1);
+        assert!(!preview_low_res.all_photos_pass_dpi);
+        assert!(preview_low_res
+            .minimum_observed_dpi
+            .is_some_and(|dpi| dpi < 220.0));
+        assert_eq!(preview_low_res.dpi_warnings.len(), 1);
+        assert_eq!(
+            preview_low_res.dpi_warnings[0].recipe_title,
+            target_recipe.doc.title
+        );
+        assert!(preview_low_res.dpi_warnings[0]
+            .message_es
+            .contains(&target_recipe.doc.title));
+        assert_eq!(
+            preview_low_res.estimated_pages,
+            compiled_low_res.interior_page_count
+        );
+
+        // 3. Foto válida (1200x600 px >= 220 DPI): pasa auditoría y el PDF interior classic_family contiene imagen
+        let high_res_url = make_solid_png_data_url(1200, 600);
+        state
+            .attach_photo_data_url(&target_recipe.doc.id, high_res_url)
+            .expect("attach 1200x600");
+
+        let preview_high_res = state
+            .preview_book_studio(&spec, None)
+            .expect("preview high res");
+        let compiled_high_res = state
+            .compile_book_pdfs_cmd(&spec, None)
+            .expect("compile high res");
+        assert_eq!(preview_high_res.audited_photos, 1);
+        assert!(preview_high_res.all_photos_pass_dpi);
+        assert!(preview_high_res.dpi_warnings.is_empty());
+        assert!(preview_high_res
+            .minimum_observed_dpi
+            .is_some_and(|dpi| dpi >= 220.0));
+        assert_eq!(
+            preview_high_res.estimated_pages,
+            compiled_high_res.interior_page_count
+        );
+
+        let interior_pdf = BASE64_STD
+            .decode(&compiled_high_res.interior_pdf_b64)
+            .expect("decode pdf");
+        assert!(interior_pdf.starts_with(b"%PDF-1."));
+        assert!(
+            interior_pdf
+                .windows(b"/Subtype /Image".len())
+                .any(|w| w == b"/Subtype /Image"),
+            "el PDF interior de classic_family debe incluir el objeto de imagen"
+        );
     }
 }
