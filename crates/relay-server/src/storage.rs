@@ -170,7 +170,11 @@ pub struct PurgeReport {
     pub mailbox_items_removed: u64,
     pub print_orders_removed: u64,
     pub stale_temp_files_removed: u64,
+    #[serde(default)]
+    pub orphan_files_removed: u64,
     pub bytes_freed: u64,
+    #[serde(default)]
+    pub orphan_bytes_freed: u64,
     /// Recursos caducados cuyo fichero no se pudo borrar; se reintentan en la siguiente pasada.
     pub failed_removals: u64,
 }
@@ -181,7 +185,15 @@ impl PurgeReport {
             || self.mailbox_items_removed > 0
             || self.print_orders_removed > 0
             || self.stale_temp_files_removed > 0
+            || self.orphan_files_removed > 0
     }
+}
+
+/// Resumen de ficheros heredados o con formato ajeno a la estructura actual (no se borran).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyFilesReport {
+    pub file_count: u64,
+    pub total_bytes: u64,
 }
 
 /// Abstracción de almacenamiento ciego (el servidor jamás conoce claves de descifrado ni texto plano).
@@ -817,11 +829,31 @@ impl FilesystemBlindStorage {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(INDEX_SCHEMA_SQL)?;
 
-        Ok(Self {
+        let store = Self {
             root: base,
             index: Mutex::new(conn),
             max_total_bytes,
-        })
+        };
+        let legacy = store.scan_legacy_files();
+        if legacy.file_count > 0 {
+            eprintln!(
+                "Aviso: se detectaron {} ficheros con formato anterior o no reconocido en {} ({} bytes); no se borran automáticamente.",
+                legacy.file_count,
+                store.root.display(),
+                legacy.total_bytes
+            );
+        }
+        Ok(store)
+    }
+
+    /// Recorre el almacén local y contabiliza los ficheros cuya ruta o extensión no coincide con
+    /// el esquema actual (por ejemplo `shares/{id}.json` anterior a la Fase 7). Nunca borra nada.
+    pub fn scan_legacy_files(&self) -> LegacyFilesReport {
+        let mut report = LegacyFilesReport::default();
+        scan_legacy_shares(&self.root.join("shares"), &mut report);
+        scan_legacy_mailboxes(&self.root.join("mailboxes"), &mut report);
+        scan_legacy_print(&self.root.join("print"), &mut report);
+        report
     }
 
     pub fn root(&self) -> &Path {
@@ -998,6 +1030,177 @@ impl FilesystemBlindStorage {
         }
 
         Ok(report)
+    }
+
+    /// Concilia disco e índice borrando `.bin` y `.pdf` huérfanos (sin fila en `index.sqlite`)
+    /// cuya antigüedad supere [`STALE_TEMP_FILE_SECONDS`]. Debe llamarse con `conn` bloqueado.
+    fn reconcile_orphan_blobs_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+        report: &mut PurgeReport,
+    ) -> Result<(), StorageError> {
+        self.reconcile_orphan_shares_locked(conn, now_unix, report)?;
+        self.reconcile_orphan_mailbox_items_locked(conn, now_unix, report)?;
+        self.reconcile_orphan_print_files_locked(conn, now_unix, report)?;
+        Ok(())
+    }
+
+    fn reconcile_orphan_shares_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+        report: &mut PurgeReport,
+    ) -> Result<(), StorageError> {
+        let Ok(shards) = fs::read_dir(self.root.join("shares")) else {
+            return Ok(());
+        };
+        for shard_entry in shards.flatten() {
+            let Ok(ft) = shard_entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let shard_name = shard_entry.file_name();
+            let shard_name = shard_name.to_string_lossy();
+            let Ok(files) = fs::read_dir(shard_entry.path()) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let Ok(file_ft) = file_entry.file_type() else {
+                    continue;
+                };
+                if !file_ft.is_file() {
+                    continue;
+                }
+                let file_name = file_entry.file_name();
+                let file_name = file_name.to_string_lossy();
+                if is_temp_file_name(&file_name) {
+                    continue;
+                }
+                let Some(share_id) = file_name.strip_suffix(".bin") else {
+                    continue;
+                };
+                let indexed = is_safe_identifier(share_id)
+                    && share_id.get(..2) == Some(shard_name.as_ref())
+                    && conn
+                        .query_row("SELECT 1 FROM shares WHERE id = ?1", [share_id], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                if !indexed {
+                    try_remove_stale_orphan(&file_entry.path(), now_unix, report);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_orphan_mailbox_items_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+        report: &mut PurgeReport,
+    ) -> Result<(), StorageError> {
+        let Ok(mailboxes) = fs::read_dir(self.root.join("mailboxes")) else {
+            return Ok(());
+        };
+        for box_entry in mailboxes.flatten() {
+            let Ok(ft) = box_entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let box_id = box_entry.file_name();
+            let box_id = box_id.to_string_lossy();
+            let Ok(items) = fs::read_dir(box_entry.path().join("items")) else {
+                continue;
+            };
+            for item_entry in items.flatten() {
+                let Ok(item_ft) = item_entry.file_type() else {
+                    continue;
+                };
+                if !item_ft.is_file() {
+                    continue;
+                }
+                let file_name = item_entry.file_name();
+                let file_name = file_name.to_string_lossy();
+                if is_temp_file_name(&file_name) {
+                    continue;
+                }
+                let Some(item_id) = file_name.strip_suffix(".bin") else {
+                    continue;
+                };
+                let indexed = is_safe_identifier(&box_id)
+                    && is_safe_identifier(item_id)
+                    && conn
+                        .query_row(
+                            "SELECT 1 FROM mailbox_items WHERE box_id = ?1 AND item_id = ?2",
+                            params![box_id.as_ref(), item_id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                if !indexed {
+                    try_remove_stale_orphan(&item_entry.path(), now_unix, report);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_orphan_print_files_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+        report: &mut PurgeReport,
+    ) -> Result<(), StorageError> {
+        let Ok(orders) = fs::read_dir(self.root.join("print")) else {
+            return Ok(());
+        };
+        for order_entry in orders.flatten() {
+            let Ok(ft) = order_entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let order_id = order_entry.file_name();
+            let order_id = order_id.to_string_lossy();
+            let Ok(files) = fs::read_dir(order_entry.path()) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let Ok(file_ft) = file_entry.file_type() else {
+                    continue;
+                };
+                if !file_ft.is_file() {
+                    continue;
+                }
+                let file_name = file_entry.file_name();
+                let file_name = file_name.to_string_lossy();
+                if is_temp_file_name(&file_name) || !file_name.ends_with(".pdf") {
+                    continue;
+                }
+                let indexed = is_safe_identifier(&order_id)
+                    && PrintFileKind::from_file_name(&file_name).is_some_and(|kind| {
+                        conn.query_row(
+                            "SELECT 1 FROM print_files WHERE order_id = ?1 AND kind = ?2",
+                            params![order_id.as_ref(), kind.index_key()],
+                            |_| Ok(()),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    });
+                if !indexed {
+                    try_remove_stale_orphan(&file_entry.path(), now_unix, report);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1435,7 +1638,9 @@ impl BlindStorage for FilesystemBlindStorage {
 
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
         let conn = self.lock_index()?;
-        self.purge_expired_locked(&conn, now_unix)
+        let mut report = self.purge_expired_locked(&conn, now_unix)?;
+        self.reconcile_orphan_blobs_locked(&conn, now_unix, &mut report)?;
+        Ok(report)
     }
 
     fn used_bytes(&self) -> Result<u64, StorageError> {
@@ -1499,6 +1704,184 @@ fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+fn is_temp_file_name(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
+fn file_mtime_and_size(path: &Path) -> Option<(i64, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| to_i64(elapsed.as_secs()))?;
+    Some((mtime, meta.len()))
+}
+
+fn is_older_than_stale_threshold(mtime_unix: i64, now_unix: i64) -> bool {
+    mtime_unix.saturating_add(STALE_TEMP_FILE_SECONDS) <= now_unix
+}
+
+fn try_remove_stale_orphan(path: &Path, now_unix: i64, report: &mut PurgeReport) {
+    let Some((mtime_unix, size_bytes)) = file_mtime_and_size(path) else {
+        return;
+    };
+    if !is_older_than_stale_threshold(mtime_unix, now_unix) {
+        return;
+    }
+    if fs::remove_file(path).is_ok() {
+        report.orphan_files_removed += 1;
+        report.orphan_bytes_freed += size_bytes;
+    } else {
+        report.failed_removals += 1;
+    }
+}
+
+fn record_legacy_file(path: &Path, report: &mut LegacyFilesReport) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.is_file() {
+            report.file_count += 1;
+            report.total_bytes += meta.len();
+        }
+    }
+}
+
+fn scan_legacy_shares(dir: &Path, report: &mut LegacyFilesReport) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !is_temp_file_name(&name) {
+                record_legacy_file(&path, report);
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                if !sub_ft.is_file() {
+                    continue;
+                }
+                let name = sub.file_name();
+                let name = name.to_string_lossy();
+                if !is_temp_file_name(&name) && !name.ends_with(".bin") {
+                    record_legacy_file(&sub.path(), report);
+                }
+            }
+        }
+    }
+}
+
+fn scan_legacy_mailboxes(dir: &Path, report: &mut LegacyFilesReport) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !is_temp_file_name(&name) {
+                record_legacy_file(&path, report);
+            }
+            continue;
+        }
+        if !ft.is_dir() {
+            continue;
+        }
+        let Ok(box_entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        for box_entry in box_entries.flatten() {
+            let Ok(box_ft) = box_entry.file_type() else {
+                continue;
+            };
+            let box_path = box_entry.path();
+            if box_ft.is_file() {
+                let name = box_entry.file_name();
+                let name = name.to_string_lossy();
+                if !is_temp_file_name(&name) && name != "pubkey.bin" {
+                    record_legacy_file(&box_path, report);
+                }
+            } else if box_ft.is_dir() && box_entry.file_name() == "items" {
+                let Ok(items) = fs::read_dir(&box_path) else {
+                    continue;
+                };
+                for item in items.flatten() {
+                    let Ok(item_ft) = item.file_type() else {
+                        continue;
+                    };
+                    if !item_ft.is_file() {
+                        continue;
+                    }
+                    let name = item.file_name();
+                    let name = name.to_string_lossy();
+                    if !is_temp_file_name(&name) && !name.ends_with(".bin") {
+                        record_legacy_file(&item.path(), report);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_legacy_print(dir: &Path, report: &mut LegacyFilesReport) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !is_temp_file_name(&name) {
+                record_legacy_file(&path, report);
+            }
+            continue;
+        }
+        if ft.is_dir() {
+            let Ok(files) = fs::read_dir(&path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let Ok(file_ft) = file.file_type() else {
+                    continue;
+                };
+                if !file_ft.is_file() {
+                    continue;
+                }
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if !is_temp_file_name(&name) && !name.ends_with(".pdf") {
+                    record_legacy_file(&file.path(), report);
+                }
+            }
+        }
+    }
+}
+
 /// Borra los temporales `.nombre.<aleatorio>.tmp` que quedaron de una escritura interrumpida hace más
 /// de una hora. Recorre como mucho `max_depth` niveles de subdirectorios.
 fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mut u64) {
@@ -1519,17 +1902,11 @@ fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mu
 
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with('.') && name.ends_with(".tmp")) {
+        if !is_temp_file_name(&name) {
             continue;
         }
-        let modified_unix = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| to_i64(elapsed.as_secs()));
-        let is_stale = modified_unix
-            .is_some_and(|mtime| mtime.saturating_add(STALE_TEMP_FILE_SECONDS) <= now_unix);
+        let is_stale = file_mtime_and_size(&path)
+            .is_some_and(|(mtime, _)| is_older_than_stale_threshold(mtime, now_unix));
         if is_stale && fs::remove_file(&path).is_ok() {
             *removed += 1;
         }
