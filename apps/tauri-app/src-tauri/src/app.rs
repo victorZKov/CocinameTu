@@ -1,6 +1,6 @@
 //! Arranque de la aplicación gráfica, común a escritorio, iOS y Android.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use tauri::{AppHandle, Manager, State};
@@ -157,12 +157,107 @@ async fn cmd_pair_web_qr(
         .await
 }
 
-/// Carpeta de datos. En móvil, `HOME` no es fiable: se usa la carpeta privada de la app.
-fn data_root(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if cfg!(mobile) {
-        return Ok(app.path().app_data_dir()?);
+const DB_FILENAME: &str = "recetario.sqlite";
+const LEGACY_DIR_NAME: &str = ".cocinametu";
+
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(app.path().home_dir()?.join(".cocinametu"))
+    Ok(())
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = dst.with_file_name(format!(".{name}.migrating"));
+    std::fs::copy(src, &tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn copy_dir_recursive_non_destructive(src_dir: &Path, dst_dir: &Path) -> std::io::Result<()> {
+    ensure_private_dir(dst_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive_non_destructive(&src_path, &dst_path)?;
+        } else if file_type.is_file() && !dst_path.exists() {
+            copy_file_atomic(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Resuelve la carpeta de datos estándar de la plataforma (`app_data_dir`) con permisos privados
+/// (`0o700` en Unix). Si `app_data_dir/recetario.sqlite` aún no existe pero sí existe
+/// `legacy_home_dir/.cocinametu/recetario.sqlite`, migra los archivos de datos sin borrar los
+/// originales.
+pub fn resolve_and_migrate_data_root(
+    app_data_dir: PathBuf,
+    legacy_home_dir: Option<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    ensure_private_dir(&app_data_dir)?;
+    let target_db = app_data_dir.join(DB_FILENAME);
+    if target_db.exists() {
+        return Ok(app_data_dir);
+    }
+
+    let Some(legacy_dir) = legacy_home_dir.map(|home| home.join(LEGACY_DIR_NAME)) else {
+        return Ok(app_data_dir);
+    };
+    let legacy_db = legacy_dir.join(DB_FILENAME);
+    if !legacy_db.is_file() {
+        return Ok(app_data_dir);
+    }
+
+    // Copiamos primero los archivos auxiliares (`-wal`, `-shm`, `inicio.json`, `media/`, …) y
+    // dejamos `recetario.sqlite` como último paso atómico: si se interrumpe a medias, el próximo
+    // arranque volverá a detectar ausente `app_data_dir/recetario.sqlite` y completará la copia.
+    for entry in std::fs::read_dir(&legacy_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == DB_FILENAME {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = app_data_dir.join(&name);
+        if file_type.is_dir() {
+            copy_dir_recursive_non_destructive(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            copy_file_atomic(&src_path, &dst_path)?;
+        }
+    }
+    copy_file_atomic(&legacy_db, &target_db)?;
+    Ok(app_data_dir)
+}
+
+/// Carpeta de datos estándar de la plataforma (`app_data_dir`), migrando desde `.cocinametu` si procede.
+fn data_root(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let app_data_dir = app.path().app_data_dir()?;
+    let legacy_home_dir = if cfg!(mobile) {
+        None
+    } else {
+        app.path().home_dir().ok()
+    };
+    Ok(resolve_and_migrate_data_root(
+        app_data_dir,
+        legacy_home_dir,
+    )?)
 }
 
 /// Construye y ejecuta la aplicación. Devuelve el error de arranque en vez de ocultarlo.
@@ -239,5 +334,182 @@ pub fn try_run() -> tauri::Result<()> {
 pub fn run() {
     if let Err(err) = try_run() {
         eprintln!("CocinameTu: error al arrancar la aplicación: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_domain::new_uuid_v7;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("cocinametu-app-test-{label}-{}", new_uuid_v7()))
+    }
+
+    #[test]
+    fn resolve_and_migrate_data_root_handles_all_four_cases_and_sets_private_permissions() {
+        // 1. "ninguno": ni el nuevo ni el legado existen -> crea app_data_dir con 0o700.
+        let base_none = temp_dir("none");
+        let app_none = base_none.join("app_data");
+        let resolved =
+            resolve_and_migrate_data_root(app_none.clone(), Some(base_none.join("home")))
+                .expect("resolve none");
+        assert_eq!(resolved, app_none);
+        assert!(app_none.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&app_none)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&base_none);
+
+        // 2. "solo nuevo": app_data_dir/recetario.sqlite ya existe y no hay legado.
+        let base_new = temp_dir("new-only");
+        let app_new = base_new.join("app_data");
+        std::fs::create_dir_all(&app_new).expect("create app_new");
+        std::fs::write(app_new.join(DB_FILENAME), b"new-sqlite").expect("write new");
+        let resolved =
+            resolve_and_migrate_data_root(app_new.clone(), None).expect("resolve new only");
+        assert_eq!(resolved, app_new);
+        assert_eq!(
+            std::fs::read(app_new.join(DB_FILENAME)).expect("read new"),
+            b"new-sqlite"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&app_new)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&base_new);
+
+        // 3. "ambos": app_data_dir/recetario.sqlite prevalece y no se sobrescribe con legado.
+        let base_both = temp_dir("both");
+        let app_both = base_both.join("app_data");
+        let home_both = base_both.join("home");
+        let legacy_both = home_both.join(LEGACY_DIR_NAME);
+        std::fs::create_dir_all(&app_both).expect("create app_both");
+        std::fs::create_dir_all(&legacy_both).expect("create legacy_both");
+        std::fs::write(app_both.join(DB_FILENAME), b"current-new-db").expect("write current");
+        std::fs::write(legacy_both.join(DB_FILENAME), b"stale-legacy-db").expect("write legacy");
+        let resolved =
+            resolve_and_migrate_data_root(app_both.clone(), Some(home_both)).expect("resolve both");
+        assert_eq!(resolved, app_both);
+        assert_eq!(
+            std::fs::read(app_both.join(DB_FILENAME)).expect("read new"),
+            b"current-new-db"
+        );
+        assert_eq!(
+            std::fs::read(legacy_both.join(DB_FILENAME)).expect("legacy untouched"),
+            b"stale-legacy-db"
+        );
+        let _ = std::fs::remove_dir_all(&base_both);
+
+        // 4. "solo antiguo": migra recetario.sqlite, -wal, -shm, inicio.json y media/ sin borrar origen.
+        let base_legacy = temp_dir("legacy-only");
+        let app_legacy = base_legacy.join("app_data");
+        let home_legacy = base_legacy.join("home");
+        let legacy_dir = home_legacy.join(LEGACY_DIR_NAME);
+        let legacy_media = legacy_dir.join("media");
+        std::fs::create_dir_all(&legacy_media).expect("create legacy media");
+        std::fs::write(legacy_dir.join(DB_FILENAME), b"legacy-db").expect("write db");
+        std::fs::write(legacy_dir.join("recetario.sqlite-wal"), b"legacy-wal").expect("write wal");
+        std::fs::write(legacy_dir.join("recetario.sqlite-shm"), b"legacy-shm").expect("write shm");
+        std::fs::write(legacy_dir.join("inicio.json"), br#"{"done":true}"#).expect("write setup");
+        std::fs::write(legacy_media.join("portada.webp"), b"RIFFWEBP").expect("write media");
+
+        let resolved = resolve_and_migrate_data_root(app_legacy.clone(), Some(home_legacy))
+            .expect("resolve legacy only");
+        assert_eq!(resolved, app_legacy);
+        assert_eq!(
+            std::fs::read(app_legacy.join(DB_FILENAME)).expect("migrated db"),
+            b"legacy-db"
+        );
+        assert_eq!(
+            std::fs::read(app_legacy.join("recetario.sqlite-wal")).expect("migrated wal"),
+            b"legacy-wal"
+        );
+        assert_eq!(
+            std::fs::read(app_legacy.join("recetario.sqlite-shm")).expect("migrated shm"),
+            b"legacy-shm"
+        );
+        assert_eq!(
+            std::fs::read(app_legacy.join("inicio.json")).expect("migrated setup"),
+            br#"{"done":true}"#
+        );
+        assert_eq!(
+            std::fs::read(app_legacy.join("media").join("portada.webp")).expect("migrated media"),
+            b"RIFFWEBP"
+        );
+        // Migración no destructiva: el directorio legado conserva sus datos intactos.
+        assert!(legacy_dir.join(DB_FILENAME).is_file());
+        assert!(legacy_media.join("portada.webp").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = std::fs::metadata(&app_legacy)
+                .expect("metadata root")
+                .permissions()
+                .mode()
+                & 0o777;
+            let media_mode = std::fs::metadata(app_legacy.join("media"))
+                .expect("metadata media")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(root_mode, 0o700);
+            assert_eq!(media_mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&base_legacy);
+    }
+
+    #[test]
+    fn resolve_and_migrate_data_root_preserves_real_sqlite_recipes_across_migration() {
+        let base = temp_dir("real-sqlite");
+        let home = base.join("home");
+        let legacy_dir = home.join(LEGACY_DIR_NAME);
+        let app_data = base.join("app_data");
+        std::fs::create_dir_all(&legacy_dir).expect("create legacy");
+
+        let legacy_state = TauriCoreState::open_at_path(
+            legacy_dir.join(DB_FILENAME),
+            Some(legacy_dir.join("media")),
+        )
+        .expect("open legacy state");
+        let saved = legacy_state
+            .capture_from_ocr_text(
+                "Sopa de ajo (2 personas)\nIngredientes:\n- 4 dientes de ajo\n- 100 g de pan\nPreparación:\n1. Dorar el ajo y cocer 15 minutos.",
+            )
+            .expect("save recipe in legacy");
+        drop(legacy_state);
+
+        let migrated_root =
+            resolve_and_migrate_data_root(app_data.clone(), Some(home)).expect("migrate real db");
+        assert_eq!(migrated_root, app_data);
+
+        let new_state = TauriCoreState::open_at_path(
+            migrated_root.join(DB_FILENAME),
+            Some(migrated_root.join("media")),
+        )
+        .expect("open migrated state");
+        let recipes = new_state.list_recipes().expect("list migrated recipes");
+        assert!(
+            recipes
+                .iter()
+                .any(|r| r.doc.id == saved.doc.id && r.doc.title == "Sopa de ajo"),
+            "migrated db must keep existing recipe"
+        );
+        assert!(legacy_dir.join(DB_FILENAME).is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
