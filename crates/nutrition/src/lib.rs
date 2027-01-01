@@ -399,21 +399,139 @@ impl FoodCatalogIndex {
         }
 
         // 3. Subfrase más específica contenida en límites de palabra
-        for target in [&norm, &singular, &cleaned] {
-            if target.is_empty() {
+        let cleaned_sing = if cleaned.is_empty() {
+            String::new()
+        } else {
+            spanish_singularize_phrase(&cleaned)
+        };
+        for (phrase, idx) in &self.sorted_phrases {
+            if phrase.len() < 3 && phrase != "te" {
                 continue;
             }
-            for (phrase, idx) in &self.sorted_phrases {
-                if phrase.len() < 3 && phrase != "te" {
-                    continue;
-                }
-                if contains_whole_phrase(target, phrase) {
+            for target in [&norm, &singular, &cleaned, &cleaned_sing] {
+                if !target.is_empty() && contains_whole_phrase(target, phrase) {
                     return Some(&self.entries[*idx]);
                 }
             }
         }
 
         None
+    }
+
+    /// Devuelve todas las entradas del catálogo contenidas como frases completas en `raw_text`,
+    /// priorizando las coincidencias más específicas (mayor número de palabras y longitud)
+    /// sin volver a emparejar subfrases ya cubiertas por una coincidencia más específica.
+    pub fn resolve_all_foods(&self, raw_text: &str) -> Vec<&FoodCatalogEntry> {
+        let norm = normalize_search_text(raw_text);
+        if norm.is_empty() {
+            return Vec::new();
+        }
+
+        let norm_words: Vec<&str> = norm.split_whitespace().collect();
+        if norm_words.is_empty() {
+            return Vec::new();
+        }
+        let sing_words: Vec<String> = norm_words
+            .iter()
+            .map(|w| spanish_singularize_word(w))
+            .collect();
+
+        let connectors = [
+            "de", "del", "la", "el", "los", "las", "en", "para", "al", "con", "sin", "y",
+        ];
+        let mut cleaned_pairs: Vec<(usize, &str)> = norm_words
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, tok)| !DESCRIPTOR_STOPWORDS.contains(tok))
+            .collect();
+        while cleaned_pairs
+            .first()
+            .is_some_and(|(_, tok)| connectors.contains(tok))
+        {
+            cleaned_pairs.remove(0);
+        }
+        while cleaned_pairs
+            .last()
+            .is_some_and(|(_, tok)| connectors.contains(tok))
+        {
+            cleaned_pairs.pop();
+        }
+        let cleaned_sing: Vec<String> = cleaned_pairs
+            .iter()
+            .map(|(_, tok)| spanish_singularize_word(tok))
+            .collect();
+
+        let mut covered = vec![false; norm_words.len()];
+        let mut matched_indices = Vec::new();
+
+        for (phrase, idx) in &self.sorted_phrases {
+            if phrase.len() < 3 && phrase != "te" {
+                continue;
+            }
+            let needle_words: Vec<&str> = phrase.split_whitespace().collect();
+            let n = needle_words.len();
+            if n == 0 || n > norm_words.len() {
+                continue;
+            }
+
+            let mut matched = false;
+
+            // 1. Coincidencia sobre palabras normalizadas o singularizadas
+            for start in 0..=norm_words.len() - n {
+                let end = start + n;
+                if covered[start..end].iter().any(|&c| c) {
+                    continue;
+                }
+                let matches_norm = &norm_words[start..end] == needle_words.as_slice();
+                let matches_sing = !matches_norm
+                    && sing_words[start..end]
+                        .iter()
+                        .map(String::as_str)
+                        .eq(needle_words.iter().copied());
+                if matches_norm || matches_sing {
+                    covered[start..end].fill(true);
+                    matched = true;
+                }
+            }
+
+            // 2. Coincidencia tras limpiar descriptores culinarios (por ejemplo, "harina fina de almendra")
+            if !matched && n <= cleaned_pairs.len() {
+                for start in 0..=cleaned_pairs.len() - n {
+                    let end = start + n;
+                    if cleaned_pairs[start..end]
+                        .iter()
+                        .any(|(orig_idx, _)| covered[*orig_idx])
+                    {
+                        continue;
+                    }
+                    let matches_cleaned = cleaned_pairs[start..end]
+                        .iter()
+                        .map(|(_, w)| *w)
+                        .eq(needle_words.iter().copied());
+                    let matches_cleaned_sing = !matches_cleaned
+                        && cleaned_sing[start..end]
+                            .iter()
+                            .map(String::as_str)
+                            .eq(needle_words.iter().copied());
+                    if matches_cleaned || matches_cleaned_sing {
+                        for (orig_idx, _) in &cleaned_pairs[start..end] {
+                            covered[*orig_idx] = true;
+                        }
+                        matched = true;
+                    }
+                }
+            }
+
+            if matched && !matched_indices.contains(idx) {
+                matched_indices.push(*idx);
+            }
+        }
+
+        matched_indices
+            .into_iter()
+            .map(|idx| &self.entries[idx])
+            .collect()
     }
 }
 
@@ -642,13 +760,21 @@ pub fn analyze_recipe_nutrition(
                 .and_then(|qty| convert_to_grams(qty, ing.quantity_unit.as_deref(), food).ok())
         });
 
-        let mut ing_allergens = Vec::new();
+        let mut ing_allergen_set = BTreeSet::new();
         if let Some(entry) = food {
             for allergen in &entry.allergens {
-                allergen_set.insert(allergen.clone());
-                ing_allergens.push(allergen.clone());
+                ing_allergen_set.insert(allergen.clone());
             }
         }
+        for entry in catalog.resolve_all_foods(&ing.display_text) {
+            for allergen in &entry.allergens {
+                ing_allergen_set.insert(allergen.clone());
+            }
+        }
+        for allergen in &ing_allergen_set {
+            allergen_set.insert(allergen.clone());
+        }
+        let ing_allergens: Vec<String> = ing_allergen_set.into_iter().collect();
 
         if !ing.optional {
             countable_total += 1;
@@ -1045,5 +1171,65 @@ mod tests {
         );
         assert_eq!(gf.len(), 1);
         assert_eq!(gf[0].matched_food_id, "harina_trigo");
+    }
+
+    #[test]
+    fn resolve_all_foods_unions_disjoint_allergens_and_shadows_covered_subphrases() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+
+        // 1. Frase compuesta propia del catálogo: "mantequilla de cacahuete" no debe arrastrar "milk"
+        let pb = catalog.resolve_all_foods("2 cucharadas de mantequilla de cacahuete");
+        let pb_ids: Vec<&str> = pb.iter().map(|f| f.food_id.as_str()).collect();
+        assert_eq!(pb_ids, vec!["mantequilla_cacahuete"]);
+
+        // 2. Dos alimentos distintos en el mismo texto: deben declararse ambos alérgenos
+        let doc = RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: "Tostada con mantequilla y cacahuete".to_string(),
+            author_note: None,
+            servings_base: 1,
+            prep_minutes: 5,
+            cook_minutes: 0,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Starter,
+            flavors: FlavorProfile::default(),
+            ingredients: vec![IngredientItem {
+                id: new_uuid_v7(),
+                display_text: "tostada de pan con mantequilla y cacahuete".to_string(),
+                canonical_food_id: None,
+                quantity_value: Some(50.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: Some(50.0),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            }],
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Untar y servir.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+
+        let report = analyze_recipe_nutrition(&doc, &catalog).expect("nutrition ok");
+        assert_eq!(
+            report.allergens,
+            vec![
+                "gluten".to_string(),
+                "milk".to_string(),
+                "peanuts".to_string()
+            ]
+        );
+
+        // 3. "harina fina de almendras" resuelve a harina_almendra sin añadir gluten de "harina"
+        let almond_flour = catalog.resolve_all_foods("150 g de harina fina de almendras");
+        assert_eq!(
+            almond_flour
+                .iter()
+                .map(|f| f.food_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["harina_almendra"]
+        );
     }
 }

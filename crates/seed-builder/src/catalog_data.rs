@@ -81,6 +81,7 @@ pub fn default_food_catalog() -> Vec<FoodCatalogEntry> {
         food("aceite_oliva_suave", "Aceite de oliva suave", "aceite suave,aceite", 0.91, None, Fat, [0.0, 0.0, 0.0, 0.5, 0.2, 0.0], [884.0, 0.0, 0.0, 0.0, 100.0, 14.0, 0.0, 2.0], &[], "NDB:04053"),
         food("aceite_girasol", "Aceite de girasol", "girasol", 0.92, None, Fat, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [884.0, 0.0, 0.0, 0.0, 100.0, 11.0, 0.0, 0.0], &[], "NDB:04506"),
         food("mantequilla", "Mantequilla", "mantequilla sin sal,mantequilla en pomada", 0.91, None, Fat, [0.8, 0.5, 0.0, 0.0, 1.0, 0.0], [717.0, 0.9, 0.1, 0.1, 81.0, 51.0, 0.0, 11.0], &["milk"], "NDB:01145"),
+        food("mantequilla_cacahuete", "Mantequilla de cacahuete", "crema de cacahuete,crema de mani", 1.05, None, Fat, [1.0, 0.6, 0.0, 0.2, 1.6, 0.0], [588.0, 25.1, 20.0, 9.2, 50.4, 10.3, 6.0, 426.0], &["peanuts"], "NDB:16098"),
         food("manteca_cerdo", "Manteca de cerdo", "manteca,manteca iberica", 0.90, None, Fat, [0.0, 0.2, 0.0, 0.0, 1.2, 0.0], [898.0, 0.0, 0.0, 0.0, 99.7, 39.0, 0.0, 0.0], &[], "NDB:04002"),
         food("margarina", "Margarina vegetal", "margarina", 0.91, None, Fat, [0.2, 0.8, 0.0, 0.0, 0.2, 0.0], [717.0, 0.2, 0.7, 0.0, 80.0, 18.0, 0.0, 350.0], &[], "NDB:04610"),
         food("aceite_sesamo", "Aceite de sésamo", "aceite de ajonjoli", 0.92, None, Fat, [0.3, 0.0, 0.0, 0.8, 1.8, 0.0], [884.0, 0.0, 0.0, 0.0, 100.0, 14.2, 0.0, 0.0], &["sesame"], "NDB:04058"),
@@ -105,6 +106,8 @@ pub fn default_food_catalog() -> Vec<FoodCatalogEntry> {
         food("requeson", "Requesón o queso fresco", "queso fresco,queso de burgos,cuajada,ricotta", 1.02, None, Dairy, [0.9, 1.0, 0.5, 0.0, 1.0, 0.0], [174.0, 11.3, 3.0, 0.3, 13.0, 8.3, 0.0, 84.0], &["milk"], "NDB:01036"),
         food("queso_parmesano", "Queso parmesano", "parmesano,grana padano,pecorino", 0.50, None, Dairy, [0.2, 4.2, 0.4, 0.3, 5.0, 0.0], [431.0, 38.5, 4.1, 0.9, 28.6, 18.0, 0.0, 1529.0], &["milk"], "NDB:01032"),
         food("bebida_avena", "Bebida vegetal de avena", "leche de avena,bebida vegetal", 1.02, None, Liquid, [1.5, 0.3, 0.0, 0.0, 0.2, 0.0], [45.0, 1.0, 7.0, 4.2, 1.3, 0.2, 0.8, 40.0], &["gluten"], "FDC:2257044"),
+        food("leche_coco", "Leche de coco", "bebida de coco", 1.00, None, Liquid, [1.2, 0.0, 0.0, 0.0, 0.2, 0.0], [230.0, 2.3, 5.5, 3.3, 23.8, 21.1, 2.2, 15.0], &[], "NDB:12117"),
+        food("leche_almendra", "Leche de almendra", "bebida de almendra,bebida vegetal de almendra,leche de almendras", 1.01, None, Liquid, [0.6, 0.1, 0.0, 0.2, 0.1, 0.0], [15.0, 0.6, 0.6, 0.0, 1.1, 0.1, 0.3, 60.0], &["nuts"], "NDB:14091"),
 
         // --- 3. CEREALES, HARINAS, PAN Y PASTAS (19) ---
         food("harina_trigo", "Harina de trigo", "harina,harina comun,harina de reposteria,harina todo uso", 0.55, None, Flour, [0.5, 0.0, 0.0, 0.0, 0.3, 0.0], [364.0, 10.3, 76.3, 0.3, 1.0, 0.2, 2.7, 2.0], &["gluten"], "NDB:20081"),
