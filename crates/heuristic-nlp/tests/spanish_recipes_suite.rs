@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use recetario_db::{Database, SaveRecipeInput};
 use recetario_domain::{DishCategory, ExtractionEngine, ScalingMode, SourceType, SubstitutionGoal};
-use recetario_heuristic_nlp::parse_ocr_recipe;
+use recetario_heuristic_nlp::{parse_ocr_recipe, parse_timer_seconds};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
 
 struct RecipeFixture {
@@ -950,4 +950,32 @@ fn sub_headers_are_not_ingredients() {
         "debe conservar 'Sal: 1 pizca' como ingrediente: {:?}",
         doc_extra.ingredients
     );
+}
+
+#[test]
+fn huge_hour_and_half_does_not_overflow() {
+    let secs = parse_timer_seconds("Dejar curar 2000000 horas y media");
+    assert_eq!(secs, Some(u32::MAX));
+}
+
+#[test]
+fn sum_of_step_timers_does_not_overflow() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Jamón curado\nIngredientes:\n- 1 kg de sal\nPreparación:\n1. Dejar curar 700000 horas.\n2. Dejar secar 700000 horas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 2);
+}
+
+#[test]
+fn prep_plus_cook_does_not_overflow() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Jamón curado\nIngredientes:\n- 1 kg de sal\n- 1 jamon\n- 2 ajos\n- 1 cebolla\n- 2 tomates\n- 1 pimiento\n- 3 huevos\n- 100 g de harina\n- 1 limon\n- 200 g de arroz\n- 1 zanahoria\n- 1 puerro\n- 100 g de azucar\n- 1 l de leche\n- 1 patata\nPreparación:\n1. Dejar curar 1092 horas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.cook_minutes, 65_520);
 }
