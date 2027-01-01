@@ -62,6 +62,7 @@ use tauri_plugin_local_ai::{
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_local_ocr::DesktopOcrEngine;
 use tauri_plugin_local_ocr::{LocalOcr, LocalOcrError, OcrImageRequest, OcrRecognitionResponse};
+use tauri_plugin_mobile_security::{BiometricKind, SecurityStatus};
 use thiserror::Error;
 
 pub use sharing::{
@@ -73,6 +74,8 @@ pub use sharing::{
 };
 
 const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
+/// Estado del asistente cuando no hay ningún modelo del sistema disponible.
+const NO_MODEL_AI_STATUS: &str = "Motor determinista (sin modelo)";
 
 fn format_unix_to_iso8601_utc(unix_seconds: i64) -> String {
     let days = unix_seconds.div_euclid(86_400);
@@ -287,6 +290,34 @@ pub struct BackupStatusDto {
     pub last_backup_iso: Option<String>,
     pub active_recipes_count: usize,
     pub mailbox_invite_url: Option<String>,
+}
+
+impl BackupStatusDto {
+    /// Completa el estado con lo que los plugins dicen de este dispositivo. El núcleo no lo sabe y
+    /// por sí solo responde que no hay biometría ni modelo.
+    #[must_use]
+    pub fn with_device(
+        mut self,
+        security: Option<&SecurityStatus>,
+        ai: &LocalAiCapability,
+    ) -> Self {
+        self.biometric_available = security.is_some_and(|status| {
+            status.biometrics_available
+                && matches!(
+                    status.biometric_kind,
+                    BiometricKind::FaceId
+                        | BiometricKind::TouchId
+                        | BiometricKind::AndroidBiometric
+                )
+        });
+        self.local_ai_status = match ai {
+            LocalAiCapability::AppleFoundationModels => "Modelo de Apple en el dispositivo",
+            LocalAiCapability::AndroidGeminiNano => "Modelo Gemini Nano en el dispositivo",
+            LocalAiCapability::Unavailable(_) => NO_MODEL_AI_STATUS,
+        }
+        .to_string();
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1390,8 +1421,8 @@ impl TauriCoreState {
             .len();
         Ok(BackupStatusDto {
             runtime_label: "Tauri v2 · SQLite Local Nativo".to_string(),
-            local_ai_status: "Motor Determinista Rust + Orquestador NPU Local".to_string(),
-            biometric_available: true,
+            local_ai_status: NO_MODEL_AI_STATUS.to_string(),
+            biometric_available: false,
             wake_lock_active: guard.wake_lock_active,
             last_backup_iso: guard.last_backup_iso.clone(),
             active_recipes_count: count,
@@ -1616,8 +1647,8 @@ impl TauriCoreState {
 
         Ok(BackupStatusDto {
             runtime_label: "Tauri v2 · SQLite Local Nativo".to_string(),
-            local_ai_status: "Motor Determinista Rust + Orquestador NPU Local".to_string(),
-            biometric_available: true,
+            local_ai_status: NO_MODEL_AI_STATUS.to_string(),
+            biometric_available: false,
             wake_lock_active,
             last_backup_iso: last_backup_iso.clone(),
             active_recipes_count: active.len(),
@@ -3176,6 +3207,36 @@ pub mod commands {
         state: State<'_, TauriCoreState>,
     ) -> Result<SyncPullResultDto, TauriBoundaryError> {
         state.pull_linked_browsers_sync().await
+    }
+}
+
+#[cfg(test)]
+mod device_status_tests {
+    use super::*;
+    use tauri_plugin_mobile_security::DesktopSecurityEngine;
+
+    #[test]
+    fn backup_status_reports_real_biometric_capability() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("estado");
+        let core = state.get_backup_status().expect("status");
+        assert!(!core.biometric_available);
+        assert_eq!(core.local_ai_status, NO_MODEL_AI_STATUS);
+
+        let no_model = LocalAiCapability::Unavailable("sin NPU".to_string());
+        let desktop = DesktopSecurityEngine::new().status().expect("simulador");
+        let on_desktop = core.clone().with_device(Some(&desktop), &no_model);
+        assert!(!on_desktop.biometric_available);
+
+        let phone = SecurityStatus {
+            biometric_kind: BiometricKind::FaceId,
+            ..desktop
+        };
+        let on_phone = core.with_device(Some(&phone), &LocalAiCapability::AppleFoundationModels);
+        assert!(on_phone.biometric_available);
+        assert_eq!(
+            on_phone.local_ai_status,
+            "Modelo de Apple en el dispositivo"
+        );
     }
 }
 

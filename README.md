@@ -51,7 +51,7 @@ CocinameTu/
 │   │   └── plugins/
 │   │       ├── tauri-plugin-local-ocr/      # VisionKit (Swift) / ML Kit Text v2 (Kotlin) + fallback escritorio
 │   │       ├── tauri-plugin-local-ai/       # FoundationModels / Gemini Nano (AICore) + LocalAiOrchestrator
-│   │       └── tauri-plugin-mobile-security/# Keychain/FaceID, AndroidKeyStore/BiometricPrompt y WakeLock
+│   │       └── tauri-plugin-mobile-security/# FaceID/BiometricPrompt, WakeLock y menú de enviar (bóveda de claves sin conectar)
 │   └── web-pwa/                # Web cocinametu.es (/ portada, /s/#key receta recibida, /app recetario, /tecnico, /privacidad, /aviso-legal)
 └── crates/
     ├── domain/                 # RecipeDocV1, validación estricta y escalado no lineal
@@ -173,7 +173,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 0:** Inicialización limpia del workspace, higiene Open Source y CI en runner local.
 - [x] **Fase 1:** Dominio (`RecipeDocV1`), escalado no lineal, SQLite + FTS5 sin tildes, catálogo nutricional español/mediterráneo, motor nutricional determinista y parser OCR `heuristic-nlp` validado contra 20 recetas caseras reales.
 - [x] **Fase 2:** Embeddings semánticos locales (`candle` 256d + `recipes_vec` + fusión RRF) e importador Web `schema.org/Recipe` + limpiador OCR.
-- [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust y seguridad biométrica + `WakeLock`.
+- [x] **Fase 3:** Plugins móviles Tauri v2 de OCR nativo, IA local del SO con orquestador de fallback a Rust, identificación biométrica + `WakeLock`. La bóveda de claves del plugin de seguridad no está conectada a la app.
 - [x] **Fase 4:** Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519 + ML-DSA-65`), snapshots `.tar.zst` (`Argon2id`) / WebDAV, `wasm-web` y `relay-server` ciego en Axum. El cliente S3 de esta fase se retiró en la Fase 7.
 - [x] **Fase 5:** Interfaz Svelte 5 "Mercado Fresco Pop" + Tauri v2 (Modo Cocina con `WakeLock`, 3 anillos SVG, `GiantTimerRing`) y motor editorial Typst (`interior.pdf` + `cover.pdf` con auditoría `>= 220 DPI`, sangrado 3 mm y lomo exacto).
 - [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.

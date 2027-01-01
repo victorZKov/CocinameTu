@@ -4,11 +4,14 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_local_ai::{LocalAiExt, OnDeviceAssistant};
 use tauri_plugin_local_ocr::LocalOcrExt;
 use tauri_plugin_mobile_security::{BiometricPromptRequest, MobileSecurityExt};
 
 use crate::setup::{self, SetupStore};
-use crate::{commands, dictation, LinkedBrowserDto, TauriBoundaryError, TauriCoreState};
+use crate::{
+    commands, dictation, BackupStatusDto, LinkedBrowserDto, TauriBoundaryError, TauriCoreState,
+};
 
 /// Fallo con una frase que la interfaz muestra tal cual.
 pub(crate) fn message_error(code: &str, message: &str) -> TauriBoundaryError {
@@ -37,6 +40,39 @@ fn cmd_set_cooking_wake_lock(
         .map_err(|e| TauriBoundaryError::Capture(e.to_string()))?
         .enabled;
     state.set_cooking_wake_lock(active)
+}
+
+/// Añade al estado lo que los plugins dicen de este dispositivo.
+fn with_device_status(app: &AppHandle, status: BackupStatusDto) -> BackupStatusDto {
+    status.with_device(
+        app.mobile_security().status().ok().as_ref(),
+        &app.local_ai().assistant().capability(),
+    )
+}
+
+// `async`: preguntar al plugin desde el hilo principal bloquearía la aplicación en iOS.
+#[tauri::command(async)]
+fn cmd_get_backup_status(
+    app: AppHandle,
+    state: State<'_, TauriCoreState>,
+) -> Result<BackupStatusDto, TauriBoundaryError> {
+    Ok(with_device_status(
+        &app,
+        commands::cmd_get_backup_status(state)?,
+    ))
+}
+
+#[tauri::command]
+async fn cmd_restore_backup(
+    app: AppHandle,
+    state: State<'_, TauriCoreState>,
+    bytes_b64: String,
+    passphrase: Option<String>,
+) -> Result<BackupStatusDto, TauriBoundaryError> {
+    let status = commands::cmd_restore_backup(state, bytes_b64, passphrase).await?;
+    tauri::async_runtime::spawn_blocking(move || with_device_status(&app, status))
+        .await
+        .map_err(|_| TauriBoundaryError::StatePoisoned)
 }
 
 /// Abre el menú del móvil para enviar un texto (WhatsApp, correo, mensaje…).
@@ -404,9 +440,9 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_preview_book_studio,
             commands::cmd_compile_book_pdfs,
             commands::cmd_quote_print_order,
-            commands::cmd_get_backup_status,
+            cmd_get_backup_status,
             commands::cmd_export_encrypted_backup,
-            commands::cmd_restore_backup,
+            cmd_restore_backup,
             commands::cmd_create_share_link,
             commands::cmd_list_share_links,
             commands::cmd_revoke_share_link,
