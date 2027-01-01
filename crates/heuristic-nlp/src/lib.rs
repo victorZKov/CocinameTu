@@ -912,7 +912,10 @@ fn extract_quantity_and_unit(
             parse_spanish_number_token(num_raw),
             MeasureUnit::parse_spanish(unit_raw),
         ) {
-            return (Some(q), Some(u), strip_leading_preposition(tail));
+            let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
+            let (extra_qty, extra_consumed) = consume_trailing_unit_fraction(&tail_tokens);
+            let remainder = strip_leading_preposition(&tail_tokens[extra_consumed..].join(" "));
+            return (Some(q + extra_qty), Some(u), remainder);
         }
     }
 
@@ -931,10 +934,34 @@ fn extract_quantity_and_unit(
         final_qty = Some(1.0);
     }
 
-    let food_tokens = &rest_tokens[unit_consumed..];
+    let mut food_tokens = &rest_tokens[unit_consumed..];
+    if unit.is_some() {
+        let (extra_qty, extra_consumed) = consume_trailing_unit_fraction(food_tokens);
+        if extra_consumed > 0 {
+            if let Some(q) = final_qty.as_mut() {
+                *q += extra_qty;
+            }
+            food_tokens = &food_tokens[extra_consumed..];
+        }
+    }
     let remainder = strip_leading_preposition(&food_tokens.join(" "));
 
     (final_qty, unit, remainder)
+}
+
+fn consume_trailing_unit_fraction(tokens: &[&str]) -> (f64, usize) {
+    if tokens.len() >= 2 && normalize_search_text(tokens[0]) == "y" {
+        let second = normalize_search_text(tokens[1]);
+        match second.as_str() {
+            "medio" | "media" => return (0.5, 2),
+            "cuarto" => return (0.25, 2),
+            "un" if tokens.len() >= 3 && normalize_search_text(tokens[2]) == "cuarto" => {
+                return (0.25, 3);
+            }
+            _ => {}
+        }
+    }
+    (0.0, 0)
 }
 
 fn parse_leading_quantity(tokens: &[&str]) -> (Option<f64>, usize) {
@@ -1828,5 +1855,42 @@ mod tests {
         assert_eq!(qty("1.5 kg de patatas"), Some(1.5));
         assert_eq!(qty("1,5 kg de patatas"), Some(1.5));
         assert_eq!(qty("1'5 kg de patatas"), Some(1.5));
+    }
+
+    #[test]
+    fn unit_followed_by_y_medio() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ingrediente = |linea: &str| -> (Option<f64>, Option<String>, Option<f64>) {
+            let item = parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0);
+            (
+                item.quantity_value,
+                item.quantity_unit,
+                item.normalized_grams,
+            )
+        };
+
+        assert_eq!(
+            ingrediente("1 kg y medio de patatas"),
+            (Some(1.5), Some("kg".to_string()), Some(1500.0))
+        );
+        let (qty_leche, unit_leche, grams_leche) = ingrediente("1 litro y medio de leche");
+        assert_eq!(qty_leche, Some(1.5));
+        assert_eq!(unit_leche.as_deref(), Some("l"));
+        assert!(grams_leche.is_some());
+
+        assert_eq!(
+            ingrediente("kilo y medio de mejillones"),
+            (Some(1.5), Some("kg".to_string()), Some(1500.0))
+        );
+        assert_eq!(
+            ingrediente("1 kg y cuarto de harina"),
+            (Some(1.25), Some("kg".to_string()), Some(1250.0))
+        );
+
+        let sal_pimienta =
+            parse_ingredient_line("Sal y pimienta", &catalog).expect("sal y pimienta");
+        assert_eq!(sal_pimienta.len(), 2);
     }
 }
