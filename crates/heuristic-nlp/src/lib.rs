@@ -32,6 +32,7 @@ pub enum HeuristicNlpError {
 }
 
 struct CompiledPatterns {
+    servings_full: Regex,
     servings_prefix: Regex,
     servings_suffix: Regex,
     servings_words: Regex,
@@ -52,6 +53,9 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
     let res = CACHE.get_or_init(|| {
         let build = || -> Result<CompiledPatterns, regex::Error> {
             Ok(CompiledPatterns {
+                servings_full: Regex::new(
+                    r"(?i)\b(?:para|raciones|comensales|porciones)\s*:?\s*(\d{1,2})(?:\s*[-a]\s*\d{1,2})?\s*(?:personas|pers\.?|comensales|raciones|porciones|pax)\b",
+                )?,
                 servings_prefix: Regex::new(
                     r"(?i)\b(?:para|raciones|comensales|porciones|personas)\s*:?\s*(\d{1,2})\b",
                 )?,
@@ -284,8 +288,8 @@ pub fn parse_ocr_recipe(
             continue;
         }
 
-        // 3. Línea exclusivamente de comensales ("Para 4 personas")
-        if is_servings_only_line(line, pat) {
+        // 3. Línea exclusivamente de comensales ("Para 4 personas") — nunca descartar dentro de pasos
+        if section != ParseSection::Steps && is_servings_only_line(line, pat) {
             continue;
         }
 
@@ -532,7 +536,7 @@ fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
     None
 }
 
-fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
+fn extract_servings_in_line(line: &str, pat: &CompiledPatterns) -> Option<u8> {
     let parse_clamped = |s: &str| -> Option<u8> {
         let v: u8 = s.parse().ok()?;
         if (1..=100).contains(&v) {
@@ -542,21 +546,21 @@ fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
         }
     };
 
-    if let Some(cap) = pat.servings_suffix.captures(text) {
+    if let Some(cap) = pat.servings_suffix.captures(line) {
         if let Some(m) = cap.get(1) {
             if let Some(v) = parse_clamped(m.as_str()) {
                 return Some(v);
             }
         }
     }
-    if let Some(cap) = pat.servings_prefix.captures(text) {
+    if let Some(cap) = pat.servings_prefix.captures(line) {
         if let Some(m) = cap.get(1) {
             if let Some(v) = parse_clamped(m.as_str()) {
                 return Some(v);
             }
         }
     }
-    let norm = normalize_search_text(text);
+    let norm = normalize_search_text(line);
     if let Some(cap) = pat.servings_words.captures(&norm) {
         if let Some(m) = cap.get(1) {
             let val = match m.as_str() {
@@ -577,12 +581,25 @@ fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
     None
 }
 
+fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
+    for line in text.lines() {
+        if let Some(v) = extract_servings_in_line(line, pat) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 fn is_servings_only_line(line: &str, pat: &CompiledPatterns) -> bool {
-    let stripped = line.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | ' '));
-    if stripped.split_whitespace().count() > 5 {
+    if extract_servings_in_line(line, pat).is_none() {
         return false;
     }
-    extract_servings(stripped, pat).is_some()
+    let cleaned = pat.servings_full.replace_all(line, " ");
+    let cleaned = pat.servings_suffix.replace_all(&cleaned, " ");
+    let cleaned = pat.servings_prefix.replace_all(&cleaned, " ");
+    let norm = normalize_search_text(&cleaned);
+    let cleaned_words = pat.servings_words.replace_all(&norm, " ");
+    !cleaned_words.chars().any(|c| c.is_alphabetic())
 }
 
 fn clean_recipe_title(line: &str, pat: &CompiledPatterns) -> String {
