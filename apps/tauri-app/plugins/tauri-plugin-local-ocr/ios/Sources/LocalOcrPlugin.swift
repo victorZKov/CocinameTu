@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import Tauri
 import UIKit
 import Vision
@@ -16,7 +17,7 @@ final class LocalOcrPlugin: Plugin {
 
     @objc public func recognizeText(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(RecognizeArgs.self)
-        guard let cgImage = try loadCGImage(args: args) else {
+        guard let (cgImage, orientation) = try loadCGImageAndOrientation(args: args) else {
             invoke.reject("No se pudo decodificar la imagen para VisionKit")
             return
         }
@@ -53,7 +54,11 @@ final class LocalOcrPlugin: Plugin {
         request.usesLanguageCorrection = true
         request.recognitionLanguages = args.languageHints ?? ["es-ES", "en-US"]
 
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(
+            cgImage: cgImage,
+            orientation: orientation,
+            options: [:]
+        )
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try handler.perform([request])
@@ -63,17 +68,39 @@ final class LocalOcrPlugin: Plugin {
         }
     }
 
-    private func loadCGImage(args: RecognizeArgs) throws -> CGImage? {
-        if let b64 = args.imageBase64,
-           let data = Data(base64Encoded: b64),
-           let img = UIImage(data: data) {
-            return img.cgImage
+    private func loadCGImageAndOrientation(
+        args: RecognizeArgs
+    ) throws -> (CGImage, CGImagePropertyOrientation)? {
+        if let b64 = args.imageBase64 {
+            let cleanB64 = b64.components(separatedBy: "base64,").last ?? b64
+            if let data = Data(base64Encoded: cleanB64, options: .ignoreUnknownCharacters),
+               let img = UIImage(data: data),
+               let cgImage = img.cgImage {
+                return (cgImage, cgImageOrientation(from: img.imageOrientation))
+            }
         }
         if let path = args.imagePath,
-           let img = UIImage(contentsOfFile: path) {
-            return img.cgImage
+           let img = UIImage(contentsOfFile: path),
+           let cgImage = img.cgImage {
+            return (cgImage, cgImageOrientation(from: img.imageOrientation))
         }
         return nil
+    }
+
+    private func cgImageOrientation(
+        from uiOrientation: UIImage.Orientation
+    ) -> CGImagePropertyOrientation {
+        switch uiOrientation {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
     }
 }
 
