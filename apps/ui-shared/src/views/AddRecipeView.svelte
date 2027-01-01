@@ -140,22 +140,38 @@
       </li>
     </ul>
   {:else if way === 'photo' && step === 0}
-    <h1>Haz una foto a la receta</h1>
-    <p class="lead">Con buena luz y que se vea la hoja entera. Nosotros copiamos el texto.</p>
-    {#if busy}
-      <p class="reading" role="status">Leyendo la receta…</p>
+    {#if !backend.recognizePhoto}
+      <h1>Lectura de fotos no disponible aquí</h1>
+      <p class="lead">
+        El reconocimiento de texto en fotos funciona en iPhone y Android. En este dispositivo puedes
+        pegar el texto de la receta{backend.canImportLinks ? ' o importarla desde una página web' : ''}.
+      </p>
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => onGo('paste', 0)}>
+        Pegar texto
+      </button>
+      {#if backend.canImportLinks}
+        <button type="button" class="btn-pill btn-plain wide" onclick={() => onGo('web', 0)}>
+          Importar de internet
+        </button>
+      {/if}
     {:else}
-      <label class="btn-pill btn-primary-tangerine main-action photo-button">
-        <Icon name="camera" />
-        Hacer la foto
-        <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
-      </label>
-      <label class="btn-pill btn-plain wide photo-button">
-        Usar una foto que ya tengo
-        <input type="file" accept="image/*" onchange={readPhoto} />
-      </label>
+      <h1>Haz una foto a la receta</h1>
+      <p class="lead">Con buena luz y que se vea la hoja entera. Nosotros copiamos el texto.</p>
+      {#if busy}
+        <p class="reading" role="status">Leyendo la receta…</p>
+      {:else}
+        <label class="btn-pill btn-primary-tangerine main-action photo-button">
+          <Icon name="camera" />
+          Hacer la foto
+          <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
+        </label>
+        <label class="btn-pill btn-plain wide photo-button">
+          Usar una foto que ya tengo
+          <input type="file" accept="image/*" onchange={readPhoto} />
+        </label>
+      {/if}
+      {#if error}<p class="error-text" role="alert">{error}</p>{/if}
     {/if}
-    {#if error}<p class="error-text" role="alert">{error}</p>{/if}
   {:else}
     <form class="page" onsubmit={submit}>
       {#if way === 'write'}

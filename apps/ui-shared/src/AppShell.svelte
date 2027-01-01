@@ -55,7 +55,8 @@
   let ways = $derived<AddWay[]>([
     ...(backend.recognizePhoto ? (['photo'] as const) : []),
     'write',
-    ...(backend.canImportLinks ? (['web'] as const) : (['paste'] as const)),
+    ...(backend.canImportLinks ? (['web'] as const) : []),
+    'paste',
   ]);
   let current = $derived(
     'id' in view ? (recipes.find((item) => item.doc.id === (view as { id: string }).id) ?? null) : null,

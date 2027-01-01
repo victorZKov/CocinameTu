@@ -12,6 +12,8 @@ const TAURI_KIND_FALLBACKS = {
   db: 'No se pudieron leer o guardar tus recetas en el dispositivo.',
   nutrition: 'No se pudo calcular la información nutricional de la receta.',
   capture: 'No se pudo leer o estructurar la receta.',
+  native_image_ocr_unavailable_on_desktop:
+    'La lectura de fotos con cámara solo está disponible en iPhone y Android. En este dispositivo puedes pegar el texto o importar una página web.',
   book_engine: 'No se pudo preparar el libro de recetas.',
   crypto_or_backup: 'No se pudo completar la operación de seguridad o copia.',
   backup_passphrase_required: 'Esta copia tiene contraseña. Escríbela para poder restaurarla.',
