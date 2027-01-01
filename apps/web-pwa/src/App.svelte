@@ -2,6 +2,7 @@
   import { AppShell, prepareCoverForSharing, userMessage } from '@recetario/ui-shared';
   import { downloadBase64File, downloadBytes } from './browserDownload.js';
   import EphemeralBanner from './components/EphemeralBanner.svelte';
+  import InstallBanner from './components/InstallBanner.svelte';
   import SiteFooter from './components/SiteFooter.svelte';
   import SiteHeader from './components/SiteHeader.svelte';
   import VaultRecoveryBanner from './components/VaultRecoveryBanner.svelte';
@@ -216,6 +217,7 @@
 </script>
 
 {#if route.kind === 'app'}
+  <InstallBanner onInstall={() => go('/')} />
   {#if vaultState.vaultCorruptOrUnreadable}
     <VaultRecoveryBanner
       busy={vaultRecoveryBusy}

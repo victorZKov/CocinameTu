@@ -107,8 +107,10 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
     El botón depende de quien entra (`InstallApp.svelte`):
    * Android: Google Play o, mientras no esté, el APK (`/descargas/cocinametu.apk`) con los pasos de instalación.
-   * iPhone: App Store. Mientras no esté, «Usarla sin instalar».
-   * Ordenador: un código QR para abrir la web en el móvil.
+   * iPhone: App Store. Mientras no esté, «Usar la versión web», que dice lo que le falta, y «Descargar para Android».
+   * Ordenador: un código QR para abrir la web en el móvil y «Descargar para Android».
+
+   En Android y en el ordenador la versión web solo está en el menú, porque no permite dictar, hacer fotos a las recetas ni preparar el libro. En Android, `/app` enseña arriba un aviso para instalar la aplicación (`InstallBanner.svelte`).
 
    Las direcciones de las tiendas están en `apps/web-pwa/src/appLinks.ts`. No se enseña el botón de una tienda sin ficha publicada.
 2. **Lo técnico va solo en `/tecnico`**, al final del menú. La portada no habla de cifrado, código abierto ni arquitectura.

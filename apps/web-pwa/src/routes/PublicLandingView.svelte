@@ -46,7 +46,7 @@
           {
             ask: '¿Hay aplicación para iPhone?',
             answer:
-              'Todavía no está en la App Store. Mientras llega, puedes usarla sin instalar: escribes o pegas tus recetas y cocinas con ellas.',
+              'Todavía no está en la App Store. Mientras llega, puedes usar la versión web: escribes o pegas tus recetas y cocinas con ellas. No permite dictar, hacer fotos a las recetas ni preparar el libro.',
           },
         ]),
   ];

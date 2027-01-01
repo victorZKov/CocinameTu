@@ -13,16 +13,6 @@
   let started = $state(false);
 </script>
 
-{#snippet tryButton(main: boolean)}
-  <button
-    type="button"
-    class="btn-pill main-action {main ? 'btn-primary-tangerine' : 'btn-neutral'}"
-    onclick={onTry}
-  >
-    Usarla sin instalar
-  </button>
-{/snippet}
-
 {#snippet androidLink()}
   {#if GOOGLE_PLAY_URL}
     <a class="android" href={GOOGLE_PLAY_URL}>Descargar para Android</a>
@@ -60,16 +50,21 @@
         </div>
       {/if}
     {/if}
-    {@render tryButton(false)}
+    <p>Con ella puedes dictar, hacer fotos a las recetas y preparar el libro.</p>
   {:else if device === 'iphone'}
     {#if APP_STORE_URL}
       <a class="btn-pill btn-primary-tangerine main-action" href={APP_STORE_URL}>
         Instalar desde la App Store
       </a>
-      {@render tryButton(false)}
     {:else}
-      <p class="soon">La aplicación para iPhone llegará a la App Store. Mientras, úsala desde aquí.</p>
-      {@render tryButton(true)}
+      <p class="soon">La aplicación para iPhone llegará pronto a la App Store.</p>
+      <p>
+        Mientras, puedes escribir y cocinar tus recetas en la versión web. Para dictar, hacer fotos a
+        las recetas y preparar el libro hace falta la aplicación.
+      </p>
+      <button type="button" class="btn-pill btn-neutral main-action" onclick={onTry}>
+        Usar la versión web
+      </button>
     {/if}
     {@render androidLink()}
   {:else}
@@ -95,7 +90,6 @@
         </p>
       </div>
     </div>
-    {@render tryButton(false)}
     {@render androidLink()}
   {/if}
 </div>

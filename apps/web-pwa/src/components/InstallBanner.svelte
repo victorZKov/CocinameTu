@@ -1,0 +1,41 @@
+<script lang="ts">
+  import { visitorDevice } from '../appLinks.js';
+
+  let { onInstall }: { onInstall: () => void } = $props();
+
+  const offer = visitorDevice() === 'android';
+</script>
+
+{#if offer}
+  <aside aria-label="Instalar la aplicación">
+    <p>
+      <strong>Estás en la versión web, que tiene menos opciones.</strong>
+      Para dictar, hacer fotos a las recetas y preparar el libro, instala la aplicación.
+    </p>
+    <button type="button" class="btn-pill btn-primary-tangerine" onclick={onInstall}>
+      Instalar la aplicación
+    </button>
+  </aside>
+{/if}
+
+<style>
+  aside {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1rem;
+    padding: 0.85rem 1.1rem;
+    background: var(--color-saffron-soft);
+    color: var(--text-primary);
+  }
+
+  p {
+    margin: 0;
+    max-inline-size: 62ch;
+  }
+
+  button {
+    flex: 1 0 auto;
+  }
+</style>

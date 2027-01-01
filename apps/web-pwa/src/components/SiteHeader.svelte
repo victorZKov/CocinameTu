@@ -24,7 +24,9 @@
   <button type="button" class="btn-pill btn-neutral" popovertarget="site-menu">Menú</button>
   <nav id="site-menu" popover bind:this={menu} aria-label="Menú">
     <a href="/" onclick={(event) => follow(event, '/')}>Instalar la aplicación</a>
-    <a href="/app" onclick={(event) => follow(event, '/app')}>Usarla sin instalar</a>
+    <a href="/app" onclick={(event) => follow(event, '/app')}>
+      Versión web, con menos opciones
+    </a>
     {#if onPhoneCode}
       <button type="button" class="wide-only" onclick={() => pick(onPhoneCode)}>
         Ver las recetas de mi móvil
