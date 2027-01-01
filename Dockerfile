@@ -62,7 +62,8 @@ WORKDIR /var/lib/cocinametu
 # Almacén ciego en disco local (SHARING_SPEC §4): `index.sqlite`, `shares/`, `mailboxes/` y `print/`
 # cuelgan de RELAY_DATA_DIR (alias: DATA_DIR). No hay almacenamiento de objetos externo.
 #   MAX_STORAGE_GB  cuota total del almacén; al superarla se purga lo caducado y, si no basta, se responde 507.
-#   SHARE_TTL_DAYS  caducidad por defecto y máxima de los enlaces compartidos (1-365).
+#   SHARE_TTL_DAYS  caducidad por defecto y máxima de los enlaces compartidos (1-365); también los
+#                   días sin actividad tras los que se borra un buzón sin sobres pendientes.
 # Opcionales, sin valor por defecto en la imagen:
 #   PRINT_CHECKOUT_BASE_URL     URL del checkout alojado de la imprenta; sin ella el servidor solo calcula
 #                               presupuestos, rechaza los pedidos (503) y no acepta PDF de imprenta.

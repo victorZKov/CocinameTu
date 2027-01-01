@@ -374,7 +374,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 | `GET /v1/share/{id}` | Devuelve el blob cifrado opaco (servible tras caché del proxy) | Bytes cifrados opacos |
 | `DELETE /v1/share/{id}` | Borra el blob si `BLAKE3(X-Delete-Secret)` coincide con la huella guardada | Secreto de borrado |
 | `GET /s/{id}` | Sirve la web con etiquetas OpenGraph: título genérico, o el título público si el emisor lo envió | Identificador |
-| `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes) | `box_id` + clave pública `X-Wing` |
+| `POST /v1/mailbox` | Registra un `box_id` colaborativo y su clave pública post-cuántica `X-Wing` (`1.216` bytes). Como mucho 10.000 buzones; después, `507 mailbox_limit_reached`. Un buzón sin sobres se borra tras `SHARE_TTL_DAYS` días sin registros ni envíos | `box_id` + clave pública `X-Wing` |
 | `GET /v1/mailbox/{box_id}/pubkey` | Entrega la clave pública `X-Wing` (que el cliente valida contra `#blake3_256(pubkey)`) | Clave pública `X-Wing` (`1.216` bytes) |
 | `POST /v1/mailbox/{box_id}/items` | Deposita un sobre cifrado `X-Wing` + `XChaCha20-Poly1305` en el buzón del libro familiar (como mucho 200 sobres y 100 MiB por buzón; después, `507 mailbox_full`) | Sobre cifrado opaco + tamaño |
 | `GET /v1/mailbox/{box_id}/items` | Lista, por páginas, los metadatos de los sobres pendientes del buzón (`limit`, `after`); no devuelve su contenido | Identificador, tamaño y fechas de cada sobre |

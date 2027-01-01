@@ -14,13 +14,13 @@ use std::time::Duration;
 use recetario_relay_server::{
     build_relay_router, serve_relay, spawn_periodic_purge, spawn_periodic_sync_purge,
     validate_static_dir, BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider,
-    HstsPolicy, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider,
-    PrintProviderError, QrSyncHub, RelayAppState, ServerLimits, SyncLimits,
+    HstsPolicy, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, MailboxRetention,
+    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, ServerLimits, SyncLimits,
     DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_HEADER_READ_TIMEOUT,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_PRINT_UPLOAD_TIMEOUT,
-    DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_REQUEST_TIMEOUT, DEFAULT_SYNC_MAX_TOTAL_BYTES,
-    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
-    SYNC_PURGE_INTERVAL,
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_MAILBOXES, DEFAULT_PRINT_FILE_MAX_BYTES,
+    DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -39,6 +39,7 @@ struct RelayConfig {
     static_dir: Option<PathBuf>,
     max_storage_bytes: u64,
     share_ttl_seconds: i64,
+    max_mailboxes: u64,
     print_file_max_bytes: usize,
     print_checkout_base_url: Option<String>,
     print_checkout_merchant_id: Option<String>,
@@ -124,6 +125,12 @@ fn load_config() -> Result<RelayConfig, String> {
         ));
     }
 
+    let max_mailboxes = match parse_env::<u64>("RELAY_MAX_MAILBOXES")? {
+        None => DEFAULT_MAX_MAILBOXES,
+        Some(0) => return Err("RELAY_MAX_MAILBOXES debe ser mayor que 0".to_string()),
+        Some(count) => count,
+    };
+
     let print_file_max_bytes = match parse_env::<usize>("PRINT_MAX_PDF_MB")? {
         None => DEFAULT_PRINT_FILE_MAX_BYTES,
         Some(0) => return Err("PRINT_MAX_PDF_MB debe ser mayor que 0".to_string()),
@@ -181,6 +188,7 @@ fn load_config() -> Result<RelayConfig, String> {
         static_dir,
         max_storage_bytes,
         share_ttl_seconds,
+        max_mailboxes,
         print_file_max_bytes,
         print_checkout_base_url: non_empty_env("PRINT_CHECKOUT_BASE_URL"),
         print_checkout_merchant_id: non_empty_env("PRINT_CHECKOUT_MERCHANT_ID"),
@@ -237,6 +245,12 @@ async fn main() -> ExitCode {
         }
     };
 
+    // Un buzón vacío caduca tras el mismo tiempo sin actividad que dura un enlace.
+    let mailbox_retention = MailboxRetention {
+        max_mailboxes: config.max_mailboxes,
+        inactivity_seconds: config.share_ttl_seconds,
+    };
+
     let storage: Arc<dyn BlindStorage> = match config.data_dir {
         Some(ref data_dir) => {
             match FilesystemBlindStorage::with_max_total_bytes(data_dir, config.max_storage_bytes) {
@@ -246,7 +260,7 @@ async fn main() -> ExitCode {
                         data_dir.display(),
                         config.max_storage_bytes
                     );
-                    Arc::new(fs_store)
+                    Arc::new(fs_store.with_mailbox_retention(mailbox_retention))
                 }
                 Err(err) => {
                     eprintln!(
@@ -261,7 +275,7 @@ async fn main() -> ExitCode {
             println!(
                 "Sin RELAY_DATA_DIR/DATA_DIR: almacén en memoria (los datos se pierden al reiniciar)"
             );
-            Arc::new(InMemoryBlindStorage::new())
+            Arc::new(InMemoryBlindStorage::new().with_mailbox_retention(mailbox_retention))
         }
     };
 
@@ -347,6 +361,11 @@ async fn main() -> ExitCode {
     println!(
         "Relay ciego PQC escuchando en http://{} (caducidad de enlaces: {} días)",
         bound_addr,
+        config.share_ttl_seconds / 86_400
+    );
+    println!(
+        "Buzones: máximo {} registrados; un buzón sin sobres se borra tras {} días sin actividad",
+        config.max_mailboxes,
         config.share_ttl_seconds / 86_400
     );
     if config.trusted_proxy_hops == 0 {

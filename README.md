@@ -148,7 +148,8 @@ El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su pr
 |---|---|---|
 | `RELAY_DATA_DIR` (alias `DATA_DIR`) | sin valor: memoria | Carpeta del almacén en disco |
 | `MAX_STORAGE_GB` | `20` | Cuota total de disco; al agotarse las subidas reciben `507` |
-| `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de los enlaces (1 a 365 días) |
+| `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de los enlaces (1 a 365 días). También, días sin actividad tras los que se borra un buzón vacío |
+| `RELAY_MAX_MAILBOXES` | `10000` | Buzones registrados a la vez; después, los registros nuevos reciben `507` |
 | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
 | `PRINT_CHECKOUT_BASE_URL` | — | Activa el checkout alojado de imprenta |
 | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Número de proxies inversos propios delante del servidor (ver abajo) |

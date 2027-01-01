@@ -1013,13 +1013,21 @@ async fn phase7_mailbox_items_on_disk_and_receipt_confirmation() {
         .purge_expired(now + DEFAULT_SHARE_TTL_SECONDS + 60)
         .expect("purga");
     assert_eq!(report.mailbox_items_removed, 2);
-    assert!(list_items().await.is_empty());
     assert!(!box_dir
         .join("items")
         .join(format!("{}.bin", item_ids[1]))
         .exists());
-    // El buzón y su clave pública siguen registrados.
-    assert!(box_dir.join("pubkey.bin").exists());
+    // Los dos buzones quedan sin sobres y llevan ese mismo tiempo sin registros ni envíos, así
+    // que la misma pasada los borra: fila, clave pública y directorio.
+    assert_eq!(report.mailboxes_removed, 2);
+    assert!(!box_dir.exists());
+    let (status, _, body) = send(
+        &relay.app,
+        request("GET", &format!("/v1/mailbox/{box_id}/items"), Body::empty()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "mailbox_not_found");
 }
 
 #[tokio::test]

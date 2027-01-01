@@ -24,6 +24,9 @@ services:
       # Memoria máxima (MiB) para los datos de sincronización con navegadores vinculados, que viven
       # en memoria. Debe caber, con margen, dentro de `mem_limit`.
       RELAY_SYNC_MAX_MEMORY_MB: "256"
+      # Buzones registrados a la vez (valor por defecto). Un buzón sin sobres pendientes se borra
+      # tras SHARE_TTL_DAYS días sin registros ni envíos.
+      # RELAY_MAX_MAILBOXES: "10000"
       # Plazos del servidor HTTP, en segundos, y conexiones simultáneas (valores por defecto).
       # Con un proxy inverso delante, RELAY_HEADER_READ_TIMEOUT_SECS es también el tiempo que el
       # proxy puede mantener sin uso sus conexiones hacia el servidor antes de que se cierren.

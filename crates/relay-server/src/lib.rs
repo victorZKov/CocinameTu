@@ -52,10 +52,11 @@ pub use server::{
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
     InMemoryBlindStorage, LegacyFilesReport, MailboxItemMeta, MailboxItemPage, MailboxLimits,
-    PrintFileKind, PrintOrderRecord, PurgeReport, SecretHash, ShareMeta, StorageError,
-    StoredMailboxItem, StoredShareBlob, DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES,
-    DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS, DEFAULT_MAILBOX_PAGE_SIZE,
-    DEFAULT_MAX_STORAGE_BYTES, MAX_MAILBOX_PAGE_SIZE,
+    MailboxRetention, PrintFileKind, PrintOrderRecord, PurgeReport, SecretHash, ShareMeta,
+    StorageError, StoredMailboxItem, StoredShareBlob, DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES,
+    DEFAULT_MAILBOX_INACTIVITY_SECONDS, DEFAULT_MAILBOX_MAX_BYTES, DEFAULT_MAILBOX_MAX_ITEMS,
+    DEFAULT_MAILBOX_PAGE_SIZE, DEFAULT_MAX_MAILBOXES, DEFAULT_MAX_STORAGE_BYTES,
+    MAX_MAILBOX_PAGE_SIZE,
 };
 pub use web_static::{
     validate_static_dir, HstsPolicy, HstsPolicyError, GENERIC_SHARE_OG_DESCRIPTION,
@@ -502,9 +503,10 @@ pub fn spawn_periodic_purge(
                 Ok(Ok(report)) => {
                     if report.removed_anything() || report.failed_removals > 0 {
                         println!(
-                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
+                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} buzones sin actividad, {} pedidos de imprenta, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
                             report.shares_removed,
                             report.mailbox_items_removed,
+                            report.mailboxes_removed,
                             report.print_orders_removed,
                             report.stale_temp_files_removed,
                             report.orphan_files_removed,
@@ -585,6 +587,11 @@ fn storage_error_response(err: &StorageError) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             "mailbox_full",
             "este buzón ya tiene el máximo de recetas pendientes de recoger; el organizador debe recogerlas antes de que lleguen más",
+        ),
+        StorageError::MailboxLimitReached { .. } => json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "mailbox_limit_reached",
+            "el servidor ya tiene el máximo de buzones registrados; inténtalo más tarde",
         ),
         other => {
             eprintln!("Error del almacén del relay: {other}");

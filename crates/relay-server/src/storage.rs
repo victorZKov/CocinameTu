@@ -26,6 +26,11 @@ pub const DEFAULT_MAILBOX_MAX_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_MAILBOX_PAGE_SIZE: usize = 50;
 /// Máximo de sobres por página en el listado de un buzón.
 pub const MAX_MAILBOX_PAGE_SIZE: usize = 100;
+/// Buzones que el servidor admite registrados a la vez.
+pub const DEFAULT_MAX_MAILBOXES: u64 = 10_000;
+/// Segundos sin actividad tras los que se borra un buzón sin sobres pendientes (90 días, la
+/// caducidad por defecto de los enlaces).
+pub const DEFAULT_MAILBOX_INACTIVITY_SECONDS: i64 = 90 * 86_400;
 /// Bytes aleatorios de un identificador opaco (128 bits -> 32 caracteres hexadecimales).
 const OPAQUE_ID_RANDOM_BYTES: usize = 16;
 
@@ -61,6 +66,9 @@ pub enum StorageError {
         "el buzón está lleno: admite {max_items} sobres y {max_bytes} bytes pendientes de recoger"
     )]
     MailboxFull { max_items: u64, max_bytes: u64 },
+
+    #[error("el servidor ya tiene el máximo de {max_mailboxes} buzones registrados")]
+    MailboxLimitReached { max_mailboxes: u64 },
 
     #[error("el identificador '{0}' ya existe en el almacén")]
     IdCollision(String),
@@ -163,6 +171,32 @@ impl MailboxLimits {
     }
 }
 
+/// Cuántos buzones admite el servidor y cuándo borra uno que nadie usa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxRetention {
+    /// Máximo de buzones registrados a la vez.
+    pub max_mailboxes: u64,
+    /// Un buzón sin sobres pendientes se borra cuando lleva estos segundos sin que nadie lo
+    /// registre de nuevo ni deposite un sobre en él.
+    pub inactivity_seconds: i64,
+}
+
+impl Default for MailboxRetention {
+    fn default() -> Self {
+        Self {
+            max_mailboxes: DEFAULT_MAX_MAILBOXES,
+            inactivity_seconds: DEFAULT_MAILBOX_INACTIVITY_SECONDS,
+        }
+    }
+}
+
+impl MailboxRetention {
+    /// Instante a partir del cual una última actividad cuenta como reciente.
+    fn inactivity_cutoff(self, now_unix: i64) -> i64 {
+        now_unix.saturating_sub(self.inactivity_seconds)
+    }
+}
+
 /// Corta `rows` (que trae como mucho `limit + 1` elementos) a una página de `limit`.
 fn mailbox_page(mut rows: Vec<MailboxItemMeta>, limit: usize) -> MailboxItemPage {
     let has_more = rows.len() > limit;
@@ -233,6 +267,9 @@ pub struct PrintOrderRecord {
 pub struct PurgeReport {
     pub shares_removed: u64,
     pub mailbox_items_removed: u64,
+    /// Buzones sin sobres pendientes borrados por llevar demasiado tiempo sin actividad.
+    #[serde(default)]
+    pub mailboxes_removed: u64,
     pub print_orders_removed: u64,
     pub stale_temp_files_removed: u64,
     #[serde(default)]
@@ -248,6 +285,7 @@ impl PurgeReport {
     pub fn removed_anything(&self) -> bool {
         self.shares_removed > 0
             || self.mailbox_items_removed > 0
+            || self.mailboxes_removed > 0
             || self.print_orders_removed > 0
             || self.stale_temp_files_removed > 0
             || self.orphan_files_removed > 0
@@ -292,8 +330,9 @@ pub trait BlindStorage: Send + Sync {
         delete_secret: &[u8],
     ) -> Result<DeleteOutcome, StorageError>;
 
-    /// Registra un buzón. Repetir el registro con la misma clave pública es idempotente y no cambia
-    /// el `owner_token_hash` guardado la primera vez.
+    /// Registra un buzón. Repetir el registro con la misma clave pública es idempotente, no cambia
+    /// el `owner_token_hash` guardado la primera vez y cuenta como actividad del buzón.
+    /// `Err(MailboxLimitReached)` si el servidor ya tiene el máximo de buzones.
     fn register_mailbox(
         &self,
         box_id: &str,
@@ -362,7 +401,9 @@ pub trait BlindStorage: Send + Sync {
         now_unix: i64,
     ) -> Result<Option<Vec<u8>>, StorageError>;
 
-    /// Borra todo lo caducado (`expires_at <= now_unix`): enlaces, sobres de buzón y pedidos de imprenta.
+    /// Borra todo lo caducado (`expires_at <= now_unix`): enlaces, sobres de buzón y pedidos de
+    /// imprenta. Después borra los buzones sin sobres pendientes que llevan sin actividad más
+    /// tiempo del configurado en [`MailboxRetention`].
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError>;
 
     /// Bytes ocupados que cuentan para la cuota.
@@ -405,6 +446,10 @@ fn len_u64(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
+fn count_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
 fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -421,6 +466,8 @@ struct MemoryMailbox {
     pubkey: Vec<u8>,
     owner_token_hash: Option<SecretHash>,
     items: Vec<StoredMailboxItem>,
+    /// Último registro o depósito de un sobre.
+    last_activity_at: i64,
 }
 
 struct MemoryPrintOrder {
@@ -457,7 +504,7 @@ impl MemoryInner {
         shares + mailboxes + prints
     }
 
-    fn purge_expired(&mut self, now_unix: i64) -> PurgeReport {
+    fn purge_expired(&mut self, now_unix: i64, retention: MailboxRetention) -> PurgeReport {
         let mut report = PurgeReport::default();
 
         self.shares.retain(|_, blob| {
@@ -480,6 +527,16 @@ impl MemoryInner {
             });
         }
 
+        let cutoff = retention.inactivity_cutoff(now_unix);
+        self.mailboxes.retain(|_, mailbox| {
+            if !mailbox.items.is_empty() || mailbox.last_activity_at > cutoff {
+                return true;
+            }
+            report.mailboxes_removed += 1;
+            report.bytes_freed += len_u64(&mailbox.pubkey);
+            false
+        });
+
         self.print_orders.retain(|_, order| {
             if order.record.expires_at_unix > now_unix {
                 return true;
@@ -496,12 +553,13 @@ impl MemoryInner {
         &mut self,
         incoming_bytes: u64,
         max_bytes: u64,
+        retention: MailboxRetention,
         now_unix: i64,
     ) -> Result<(), StorageError> {
         if self.used_bytes().saturating_add(incoming_bytes) <= max_bytes {
             return Ok(());
         }
-        self.purge_expired(now_unix);
+        self.purge_expired(now_unix, retention);
         let used_bytes = self.used_bytes();
         if used_bytes.saturating_add(incoming_bytes) <= max_bytes {
             Ok(())
@@ -519,6 +577,7 @@ pub struct InMemoryBlindStorage {
     inner: Mutex<MemoryInner>,
     max_total_bytes: u64,
     mailbox_limits: MailboxLimits,
+    mailbox_retention: MailboxRetention,
 }
 
 impl Default for InMemoryBlindStorage {
@@ -537,12 +596,19 @@ impl InMemoryBlindStorage {
             inner: Mutex::new(MemoryInner::default()),
             max_total_bytes,
             mailbox_limits: MailboxLimits::default(),
+            mailbox_retention: MailboxRetention::default(),
         }
     }
 
     /// Cambia el tope de sobres y de bytes de cada buzón.
     pub fn with_mailbox_limits(mut self, limits: MailboxLimits) -> Self {
         self.mailbox_limits = limits;
+        self
+    }
+
+    /// Cambia el máximo de buzones y el tiempo sin actividad tras el que se borra un buzón vacío.
+    pub fn with_mailbox_retention(mut self, retention: MailboxRetention) -> Self {
+        self.mailbox_retention = retention;
         self
     }
 
@@ -569,6 +635,8 @@ impl InMemoryBlindStorage {
                         pubkey: forged_pubkey,
                         owner_token_hash: None,
                         items: Vec::new(),
+                        // Un buzón creado por un test no caduca por inactividad.
+                        last_activity_at: i64::MAX,
                     },
                 );
             }
@@ -586,7 +654,12 @@ impl BlindStorage for InMemoryBlindStorage {
     ) -> Result<(), StorageError> {
         ensure_safe_id(share_id)?;
         let mut guard = self.lock()?;
-        guard.ensure_capacity(len_u64(&blob.ciphertext), self.max_total_bytes, now_unix)?;
+        guard.ensure_capacity(
+            len_u64(&blob.ciphertext),
+            self.max_total_bytes,
+            self.mailbox_retention,
+            now_unix,
+        )?;
         if guard.shares.contains_key(share_id) {
             return Err(StorageError::IdCollision(share_id.to_string()));
         }
@@ -652,19 +725,33 @@ impl BlindStorage for InMemoryBlindStorage {
     ) -> Result<(), StorageError> {
         ensure_safe_id(box_id)?;
         let mut guard = self.lock()?;
-        if let Some(existing) = guard.mailboxes.get(box_id) {
+        if let Some(existing) = guard.mailboxes.get_mut(box_id) {
             if existing.pubkey != xwing_pubkey {
                 return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
             }
+            existing.last_activity_at = existing.last_activity_at.max(now_unix);
             return Ok(());
         }
-        guard.ensure_capacity(len_u64(&xwing_pubkey), self.max_total_bytes, now_unix)?;
+        let max_mailboxes = self.mailbox_retention.max_mailboxes;
+        if count_u64(guard.mailboxes.len()) >= max_mailboxes {
+            guard.purge_expired(now_unix, self.mailbox_retention);
+            if count_u64(guard.mailboxes.len()) >= max_mailboxes {
+                return Err(StorageError::MailboxLimitReached { max_mailboxes });
+            }
+        }
+        guard.ensure_capacity(
+            len_u64(&xwing_pubkey),
+            self.max_total_bytes,
+            self.mailbox_retention,
+            now_unix,
+        )?;
         guard.mailboxes.insert(
             box_id.to_string(),
             MemoryMailbox {
                 pubkey: xwing_pubkey,
                 owner_token_hash,
                 items: Vec::new(),
+                last_activity_at: now_unix,
             },
         );
         Ok(())
@@ -701,11 +788,13 @@ impl BlindStorage for InMemoryBlindStorage {
         guard.ensure_capacity(
             len_u64(&item.sealed_envelope),
             self.max_total_bytes,
+            self.mailbox_retention,
             now_unix,
         )?;
         match guard.mailboxes.get_mut(box_id) {
             Some(mailbox) => {
                 mailbox.items.push(item);
+                mailbox.last_activity_at = mailbox.last_activity_at.max(now_unix);
                 Ok(())
             }
             None => Err(StorageError::MailboxNotFound(box_id.to_string())),
@@ -825,6 +914,7 @@ impl BlindStorage for InMemoryBlindStorage {
         guard.ensure_capacity(
             len_u64(&bytes).saturating_sub(previous_bytes),
             self.max_total_bytes,
+            self.mailbox_retention,
             now_unix,
         )?;
         match guard.print_orders.get_mut(order_id) {
@@ -852,7 +942,7 @@ impl BlindStorage for InMemoryBlindStorage {
 
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
         let mut guard = self.lock()?;
-        Ok(guard.purge_expired(now_unix))
+        Ok(guard.purge_expired(now_unix, self.mailbox_retention))
     }
 
     fn used_bytes(&self) -> Result<u64, StorageError> {
@@ -882,7 +972,8 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     box_id           TEXT PRIMARY KEY,
     pubkey_bytes     INTEGER NOT NULL,
     created_at       INTEGER NOT NULL,
-    owner_token_hash BLOB
+    owner_token_hash BLOB,
+    last_activity_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS mailbox_items (
@@ -912,6 +1003,35 @@ CREATE TABLE IF NOT EXISTS print_files (
 );
 ";
 
+/// Índice sobre la última actividad de los buzones. Va aparte de [`INDEX_SCHEMA_SQL`] porque en
+/// un índice creado antes de existir la columna hay que añadirla primero.
+const MAILBOX_ACTIVITY_INDEX_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_mailboxes_last_activity_at ON mailboxes (last_activity_at);
+";
+
+/// Añade `mailboxes.last_activity_at` a un índice creado antes de que existiera la columna.
+/// Los buzones que ya había reciben como última actividad el momento de la migración, de modo
+/// que ninguno se borra por inactividad justo después de actualizar el servidor.
+fn migrate_mailbox_activity_column(conn: &Connection) -> Result<(), StorageError> {
+    let has_column: bool = conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('mailboxes') WHERE name = 'last_activity_at'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE mailboxes ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0;
+         UPDATE mailboxes SET last_activity_at = CAST(strftime('%s', 'now') AS INTEGER);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Almacén autoalojado en el disco local del servidor (`SHARING_SPEC.md` §4):
 ///
 /// ```text
@@ -932,6 +1052,7 @@ pub struct FilesystemBlindStorage {
     index: Mutex<Connection>,
     max_total_bytes: u64,
     mailbox_limits: MailboxLimits,
+    mailbox_retention: MailboxRetention,
 }
 
 impl FilesystemBlindStorage {
@@ -953,12 +1074,15 @@ impl FilesystemBlindStorage {
         let conn = Connection::open(base.join("index.sqlite"))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(INDEX_SCHEMA_SQL)?;
+        migrate_mailbox_activity_column(&conn)?;
+        conn.execute_batch(MAILBOX_ACTIVITY_INDEX_SQL)?;
 
         let store = Self {
             root: base,
             index: Mutex::new(conn),
             max_total_bytes,
             mailbox_limits: MailboxLimits::default(),
+            mailbox_retention: MailboxRetention::default(),
         };
         let legacy = store.scan_legacy_files();
         if legacy.file_count > 0 {
@@ -1031,6 +1155,12 @@ impl FilesystemBlindStorage {
         self
     }
 
+    /// Cambia el máximo de buzones y el tiempo sin actividad tras el que se borra un buzón vacío.
+    pub fn with_mailbox_retention(mut self, retention: MailboxRetention) -> Self {
+        self.mailbox_retention = retention;
+        self
+    }
+
     fn lock_index(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.index
             .lock()
@@ -1050,17 +1180,32 @@ impl FilesystemBlindStorage {
         Ok(to_u64(total))
     }
 
-    /// `true` si el índice tiene alguna fila caducada. Se resuelve con los índices de
-    /// `expires_at`: no recorre tablas ni directorios.
-    fn has_expired_rows_locked(conn: &Connection, now_unix: i64) -> Result<bool, StorageError> {
+    /// `true` si el índice tiene alguna fila caducada o algún buzón vacío sin actividad reciente.
+    /// Se resuelve con los índices de `expires_at` y de `last_activity_at`: no recorre
+    /// directorios.
+    fn has_expired_rows_locked(
+        &self,
+        conn: &Connection,
+        now_unix: i64,
+    ) -> Result<bool, StorageError> {
         let found: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM shares WHERE expires_at <= ?1)
                  OR EXISTS (SELECT 1 FROM mailbox_items WHERE expires_at <= ?1)
-                 OR EXISTS (SELECT 1 FROM print_orders WHERE expires_at <= ?1)",
-            [now_unix],
+                 OR EXISTS (SELECT 1 FROM print_orders WHERE expires_at <= ?1)
+                 OR EXISTS (
+                     SELECT 1 FROM mailboxes AS m
+                     WHERE m.last_activity_at <= ?2
+                       AND NOT EXISTS (SELECT 1 FROM mailbox_items AS i WHERE i.box_id = m.box_id)
+                 )",
+            params![now_unix, self.mailbox_retention.inactivity_cutoff(now_unix)],
             |row| row.get(0),
         )?;
         Ok(found)
+    }
+
+    fn mailbox_count_locked(conn: &Connection) -> Result<u64, StorageError> {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM mailboxes", [], |row| row.get(0))?;
+        Ok(to_u64(count))
     }
 
     /// Comprueba que caben `incoming_bytes`. Si no caben y el índice tiene algo caducado, lo
@@ -1080,7 +1225,7 @@ impl FilesystemBlindStorage {
         if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
             return Ok(());
         }
-        if Self::has_expired_rows_locked(conn, now_unix)? {
+        if self.has_expired_rows_locked(conn, now_unix)? {
             self.purge_expired_rows_locked(conn, now_unix)?;
             used_bytes = Self::used_bytes_locked(conn)?;
             if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
@@ -1168,6 +1313,28 @@ impl FilesystemBlindStorage {
                 conn.execute("DELETE FROM print_orders WHERE order_id = ?1", [&order_id])?;
                 report.print_orders_removed += 1;
                 report.bytes_freed += to_u64(freed);
+            } else {
+                report.failed_removals += 1;
+            }
+        }
+
+        // Después de borrar los sobres caducados: un buzón que solo tenía sobres caducados
+        // cuenta ya como vacío.
+        let inactive_mailboxes: Vec<(String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT m.box_id, m.pubkey_bytes FROM mailboxes AS m
+                 WHERE m.last_activity_at <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM mailbox_items AS i WHERE i.box_id = m.box_id)",
+            )?;
+            let cutoff = self.mailbox_retention.inactivity_cutoff(now_unix);
+            let rows = stmt.query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (box_id, pubkey_bytes) in inactive_mailboxes {
+            if remove_dir_if_exists(&self.mailbox_dir(&box_id)).is_ok() {
+                conn.execute("DELETE FROM mailboxes WHERE box_id = ?1", [&box_id])?;
+                report.mailboxes_removed += 1;
+                report.bytes_freed += to_u64(pubkey_bytes);
             } else {
                 report.failed_removals += 1;
             }
@@ -1514,15 +1681,31 @@ impl BlindStorage for FilesystemBlindStorage {
             if existing != xwing_pubkey {
                 return Err(StorageError::MailboxAlreadyExists(box_id.to_string()));
             }
+            conn.execute(
+                "UPDATE mailboxes SET last_activity_at = MAX(last_activity_at, ?2)
+                 WHERE box_id = ?1",
+                params![box_id, now_unix],
+            )?;
             return Ok(());
+        }
+
+        let max_mailboxes = self.mailbox_retention.max_mailboxes;
+        if Self::mailbox_count_locked(&conn)? >= max_mailboxes {
+            if self.has_expired_rows_locked(&conn, now_unix)? {
+                self.purge_expired_rows_locked(&conn, now_unix)?;
+            }
+            if Self::mailbox_count_locked(&conn)? >= max_mailboxes {
+                return Err(StorageError::MailboxLimitReached { max_mailboxes });
+            }
         }
 
         self.ensure_capacity(&conn, len_u64(&xwing_pubkey), now_unix)?;
         fs::create_dir_all(self.mailbox_dir(box_id).join("items"))?;
         write_atomic(&pubkey_path, &xwing_pubkey)?;
         conn.execute(
-            "INSERT INTO mailboxes (box_id, pubkey_bytes, created_at, owner_token_hash)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO mailboxes
+                 (box_id, pubkey_bytes, created_at, owner_token_hash, last_activity_at)
+             VALUES (?1, ?2, ?3, ?4, ?3)",
             params![
                 box_id,
                 to_i64(len_u64(&xwing_pubkey)),
@@ -1588,6 +1771,10 @@ impl BlindStorage for FilesystemBlindStorage {
             let _ = fs::remove_file(&path);
             return Err(err.into());
         }
+        conn.execute(
+            "UPDATE mailboxes SET last_activity_at = MAX(last_activity_at, ?2) WHERE box_id = ?1",
+            params![box_id, now_unix],
+        )?;
         Ok(())
     }
 
