@@ -57,6 +57,7 @@ import initWasm, {
   wasm_generate_mailbox_invite,
   wasm_import_cocina_file,
   wasm_import_recipe_from_html,
+  wasm_increment_times_cooked,
   wasm_open_active_sync_delta,
   wasm_open_device_vault,
   wasm_open_share_link,
@@ -68,6 +69,7 @@ import initWasm, {
   wasm_seal_device_vault,
   wasm_seal_recipe_for_mailbox,
   wasm_seal_share_link,
+  wasm_set_family_rating,
   wasm_share_pack_cards,
   wasm_suggest_variants,
   wasm_written_recipe_fields,
@@ -773,6 +775,67 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.persistIfConfigured();
     this.notifyState();
     await this.pushSyncDeltaIfLinked([], [recipeId]);
+  }
+
+  async updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem> {
+    await this.ensureOpened();
+    const previous = this.recipes.find((r) => r.doc.id === recipe.id);
+    if (!previous) {
+      throw new Error('No encontramos esa receta.');
+    }
+    let built: RecipeCardItem;
+    try {
+      built = this.buildRecipeCard(JSON.stringify(recipe));
+    } catch (err) {
+      throw wasmFailure(err, 'Los datos de la receta no son válidos.');
+    }
+    const updated: RecipeCardItem = {
+      ...previous,
+      doc: built.doc,
+      slug: built.slug,
+      total_minutes: built.total_minutes,
+      dietary_flags: built.dietary_flags,
+    };
+    this.recipes = this.recipes.map((r) => (r.doc.id === recipe.id ? updated : r));
+    await this.persistIfConfigured();
+    await this.pushSyncDeltaIfLinked([updated.doc]);
+    return updated;
+  }
+
+  async setFamilyRating(recipeId: string, rating: number | null): Promise<RecipeCardItem> {
+    await this.ensureOpened();
+    const found = this.recipes.find((r) => r.doc.id === recipeId);
+    if (!found) {
+      throw new Error('No encontramos esa receta.');
+    }
+    let updated: RecipeCardItem;
+    try {
+      updated = JSON.parse(
+        wasm_set_family_rating(JSON.stringify(found), rating ?? undefined),
+      ) as RecipeCardItem;
+    } catch (err) {
+      throw wasmFailure(err, 'La valoración debe estar entre 1 y 5 estrellas.');
+    }
+    this.recipes = this.recipes.map((r) => (r.doc.id === recipeId ? updated : r));
+    await this.persistIfConfigured();
+    return updated;
+  }
+
+  async markCooked(recipeId: string): Promise<RecipeCardItem> {
+    await this.ensureOpened();
+    const found = this.recipes.find((r) => r.doc.id === recipeId);
+    if (!found) {
+      throw new Error('No encontramos esa receta.');
+    }
+    let updated: RecipeCardItem;
+    try {
+      updated = JSON.parse(wasm_increment_times_cooked(JSON.stringify(found))) as RecipeCardItem;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido apuntar que la has cocinado.');
+    }
+    this.recipes = this.recipes.map((r) => (r.doc.id === recipeId ? updated : r));
+    await this.persistIfConfigured();
+    return updated;
   }
 
   async searchHybrid(query: string): Promise<HybridSearchResponse> {

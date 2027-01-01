@@ -29,6 +29,7 @@
     onEdit: () => void;
     onDelete: () => void;
     onCook: () => void;
+    onRate?: (rating: number | null) => void;
   }
 
   let {
@@ -47,6 +48,7 @@
     onEdit,
     onDelete,
     onCook,
+    onRate,
   }: Props = $props();
 
   let askDelete = $state(false);
@@ -75,10 +77,28 @@
   <header>
     <h1>{item.doc.title}</h1>
     <p class="lead">
-      Se hace en {item.total_minutes} minutos{item.shared_by
-        ? `. Te la envió ${item.shared_by}`
-        : ''}
+      Se hace en {item.total_minutes} minutos{item.times_cooked > 0
+        ? ` · Cocinada ${item.times_cooked} ${item.times_cooked === 1 ? 'vez' : 'veces'}`
+        : ''}{item.shared_by ? `. Te la envió ${item.shared_by}` : ''}
     </p>
+    {#if onRate}
+      <div class="rating-row" role="group" aria-label="Valoración de la familia">
+        <span class="rating-label">¿Qué tal sale?</span>
+        <div class="stars">
+          {#each [1, 2, 3, 4, 5] as star (star)}
+            <button
+              type="button"
+              class={['star-btn', { filled: (item.family_rating ?? 0) >= star }]}
+              aria-label={`${star} ${star === 1 ? 'estrella' : 'estrellas'}`}
+              aria-pressed={item.family_rating === star}
+              onclick={() => onRate(item.family_rating === star ? null : star)}
+            >
+              <Icon name="star" size={24} />
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
   </header>
 
   <div class="rounds">
@@ -184,6 +204,47 @@
     display: flex;
     flex-direction: column;
     gap: 0.3rem;
+  }
+
+  .rating-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    margin-block-start: 0.25rem;
+  }
+
+  .rating-label {
+    font-size: 0.98rem;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .stars {
+    display: flex;
+    gap: 0.25rem;
+  }
+
+  .star-btn {
+    display: grid;
+    place-items: center;
+    inline-size: 2.5rem;
+    block-size: 2.5rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: 50%;
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .star-btn.filled {
+    border-color: var(--color-action);
+    background: var(--color-saffron-soft);
+    color: var(--color-action);
+  }
+
+  .star-btn.filled :global(svg path) {
+    fill: currentColor;
   }
 
   .block {

@@ -68,6 +68,9 @@ pub enum DbError {
     #[error("valor inválido para family_rating ({0}): debe estar entre 1 y 5")]
     InvalidRating(u8),
 
+    #[error("receta no encontrada o eliminada: {0}")]
+    RecipeNotFound(String),
+
     #[error("dimensión de vector inválida: se esperaban {expected} bytes, recibidos {actual}")]
     InvalidVectorBlob { expected: usize, actual: usize },
 
@@ -467,6 +470,46 @@ impl Database {
         Ok(stored)
     }
 
+    /// Actualiza una receta activa existente archivando antes su versión previa en `recipe_history`
+    /// dentro de la misma transacción. Rechaza documentos inválidos sin modificar nada.
+    pub fn update_recipe(&mut self, input: &SaveRecipeInput) -> Result<StoredRecipe, DbError> {
+        input.doc.validate()?;
+        if let Some(rating) = input.family_rating {
+            if !(1..=5).contains(&rating) {
+                return Err(DbError::InvalidRating(rating));
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        let previous: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT raw_json, shared_by FROM recipes WHERE id = ?1 AND deleted_at IS NULL",
+                params![input.doc.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (prev_raw_json, prev_shared_by) =
+            previous.ok_or_else(|| DbError::RecipeNotFound(input.doc.id.clone()))?;
+
+        let now = input.timestamp_unix.unwrap_or_else(current_unix_timestamp);
+        tx.execute(
+            "INSERT INTO recipe_history (id, recipe_id, raw_json, shared_by, reason, replaced_at)
+             VALUES (?1, ?2, ?3, ?4, 'manual_edit', ?5)",
+            params![
+                new_uuid_v7(),
+                input.doc.id,
+                prev_raw_json,
+                prev_shared_by,
+                now
+            ],
+        )?;
+
+        let stored = Self::save_recipe_in_tx(&tx, input)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
     /// Igual que [`Database::save_recipe`] pero dentro de una transacción ya abierta, para poder
     /// combinarlo de forma atómica con otras escrituras (p. ej. archivar la versión anterior al importar).
     pub(crate) fn save_recipe_in_tx(
@@ -815,6 +858,45 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(affected > 0)
+    }
+
+    /// Fija o limpia la valoración familiar (`1..=5`) de una receta activa.
+    pub fn set_family_rating(
+        &mut self,
+        recipe_id: &str,
+        rating: Option<u8>,
+    ) -> Result<StoredRecipe, DbError> {
+        if let Some(value) = rating {
+            if !(1..=5).contains(&value) {
+                return Err(DbError::InvalidRating(value));
+            }
+        }
+        let now = current_unix_timestamp();
+        let affected = self.conn.execute(
+            "UPDATE recipes SET family_rating = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![recipe_id, rating.map(i64::from), now],
+        )?;
+        if affected == 0 {
+            return Err(DbError::RecipeNotFound(recipe_id.to_string()));
+        }
+        self.get_recipe(recipe_id)?
+            .ok_or_else(|| DbError::RecipeNotFound(recipe_id.to_string()))
+    }
+
+    /// Incrementa en 1 el contador `times_cooked` de una receta activa.
+    pub fn increment_times_cooked(&mut self, recipe_id: &str) -> Result<StoredRecipe, DbError> {
+        let now = current_unix_timestamp();
+        let affected = self.conn.execute(
+            "UPDATE recipes SET times_cooked = times_cooked + 1, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![recipe_id, now],
+        )?;
+        if affected == 0 {
+            return Err(DbError::RecipeNotFound(recipe_id.to_string()));
+        }
+        self.get_recipe(recipe_id)?
+            .ok_or_else(|| DbError::RecipeNotFound(recipe_id.to_string()))
     }
 
     /// Guarda una receta y su embedding `FLOAT[256]` de manera coordinada.
@@ -1856,5 +1938,114 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_recipe_archives_previous_version() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let original = sample_doc(
+            "Lentejas originales",
+            Some("Nota inicial"),
+            "300 g de lentejas",
+        );
+        db.save_recipe(&SaveRecipeInput::from_doc(original.clone()))
+            .expect("save initial");
+
+        // Un documento inválido debe ser rechazado sin modificar nada ni archivar historial.
+        let mut invalid = original.clone();
+        invalid.title.clear();
+        assert!(db
+            .update_recipe(&SaveRecipeInput::from_doc(invalid))
+            .is_err());
+        assert_eq!(
+            db.get_recipe(&original.id)
+                .expect("get")
+                .expect("exists")
+                .doc
+                .title,
+            "Lentejas originales"
+        );
+        assert!(db
+            .list_recipe_history(&original.id)
+            .expect("history")
+            .is_empty());
+
+        let mut edited = original.clone();
+        edited.title = "Lentejas mejoradas".to_string();
+        edited.ingredients[0].display_text = "350 g de lentejas pardinas".to_string();
+        let updated = db
+            .update_recipe(&SaveRecipeInput::from_doc(edited.clone()))
+            .expect("update valid");
+        assert_eq!(updated.doc.title, "Lentejas mejoradas");
+        assert_eq!(
+            updated.doc.ingredients[0].display_text,
+            "350 g de lentejas pardinas"
+        );
+
+        let history = db.list_recipe_history(&original.id).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].doc.title, "Lentejas originales");
+        assert_eq!(
+            history[0].doc.ingredients[0].display_text,
+            "300 g de lentejas"
+        );
+    }
+
+    #[test]
+    fn delete_recipe_removes_it_from_list_and_search() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let doc = sample_doc("Gazpacho borrable", None, "1 kg de tomate");
+        let vec = [0.25_f32; VECTOR_DIMS];
+        db.save_recipe_with_embedding(&SaveRecipeInput::from_doc(doc.clone()), &vec)
+            .expect("save with embedding");
+
+        assert_eq!(db.list_active_recipes().expect("list").len(), 1);
+        assert_eq!(db.search_recipes_fts("gazpacho", 10).expect("fts").len(), 1);
+
+        assert!(db.soft_delete_recipe(&doc.id, None).expect("soft delete"));
+        assert!(db.list_active_recipes().expect("list empty").is_empty());
+        assert!(db
+            .search_recipes_fts("gazpacho", 10)
+            .expect("fts empty")
+            .is_empty());
+        let (_, hybrid_hits) = db
+            .search_recipes_hybrid_rrf("gazpacho", Some(&vec), 10)
+            .expect("hybrid empty");
+        assert!(hybrid_hits.is_empty());
+        assert!(db
+            .get_recipe_embedding(&doc.id)
+            .expect("embedding query")
+            .is_none());
+    }
+
+    #[test]
+    fn rating_and_cooked_counter_are_persisted() {
+        let mut db = Database::open_in_memory().expect("in-memory db");
+        let doc = sample_doc("Arroz al horno", None, "300 g de arroz");
+        db.save_recipe(&SaveRecipeInput::from_doc(doc.clone()))
+            .expect("save");
+
+        assert!(matches!(
+            db.set_family_rating(&doc.id, Some(0)),
+            Err(DbError::InvalidRating(0))
+        ));
+        assert!(matches!(
+            db.set_family_rating(&doc.id, Some(6)),
+            Err(DbError::InvalidRating(6))
+        ));
+
+        let rated = db
+            .set_family_rating(&doc.id, Some(5))
+            .expect("set rating 5");
+        assert_eq!(rated.family_rating, Some(5));
+
+        db.increment_times_cooked(&doc.id).expect("cook 1");
+        let cooked = db.increment_times_cooked(&doc.id).expect("cook 2");
+        assert_eq!(cooked.times_cooked, 2);
+        assert_eq!(cooked.family_rating, Some(5));
+
+        let reloaded = db.get_recipe(&doc.id).expect("get").expect("exists");
+        assert_eq!(reloaded.family_rating, Some(5));
+        assert_eq!(reloaded.times_cooked, 2);
     }
 }

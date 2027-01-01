@@ -24,7 +24,7 @@ use recetario_crypto::{
     verify_and_seal_for_mailbox, Argon2BackupParams, CryptoError, HybridSigningKeypair,
     MailboxKeypair, SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
-use recetario_db::{Database, SaveRecipeInput, StoredRecipe};
+use recetario_db::{Database, DbError, SaveRecipeInput, StoredRecipe};
 use recetario_domain::{
     new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
@@ -620,6 +620,7 @@ impl TauriCoreState {
             SourceType::Manual,
             ExtractionEngine::RustHeuristic,
         )?;
+        let is_update = previous.is_some();
         if let Some(old) = previous {
             input.source_type = old.source_type;
             input.source_url = old.source_url;
@@ -628,11 +629,83 @@ impl TauriCoreState {
             input.shared_by = old.shared_by;
             input.variant_of_recipe_id = old.variant_of_recipe_id;
         }
+        let stored = if is_update {
+            db.update_recipe(&input)
+        } else {
+            db.save_recipe(&input)
+        }
+        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        index_recipe_embedding(db, embedder, &stored)?;
+        Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn update_recipe(&self, doc: RecipeDocV1) -> Result<RecipeCardDto, TauriBoundaryError> {
+        doc.validate()
+            .map_err(|e| TauriBoundaryError::Domain(e.to_string()))?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let CoreInner {
+            ref mut db,
+            ref catalog_index,
+            ref embedder,
+            ref cover_images,
+            ..
+        } = *guard;
+        let previous = db
+            .get_recipe(&doc.id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
+            .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {}", doc.id)))?;
+
+        let mut input = prepare_save_input(
+            catalog_index,
+            doc,
+            previous.source_type,
+            previous.extraction_engine,
+        )?;
+        input.source_url = previous.source_url;
+        input.family_rating = previous.family_rating;
+        input.shared_by = previous.shared_by;
+        input.variant_of_recipe_id = previous.variant_of_recipe_id;
+
         let stored = db
-            .save_recipe(&input)
+            .update_recipe(&input)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
         index_recipe_embedding(db, embedder, &stored)?;
         Ok(map_stored_to_card(stored, cover_images))
+    }
+
+    pub fn set_family_rating(
+        &self,
+        recipe_id: &str,
+        rating: Option<u8>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored = guard
+            .db
+            .set_family_rating(recipe_id, rating)
+            .map_err(|e| match e {
+                DbError::InvalidRating(_) => TauriBoundaryError::Domain(e.to_string()),
+                other => TauriBoundaryError::Db(other.to_string()),
+            })?;
+        Ok(map_stored_to_card(stored, &guard.cover_images))
+    }
+
+    pub fn mark_cooked(&self, recipe_id: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let stored = guard
+            .db
+            .increment_times_cooked(recipe_id)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        Ok(map_stored_to_card(stored, &guard.cover_images))
     }
 
     pub fn delete_recipe(&self, recipe_id: &str) -> Result<(), TauriBoundaryError> {
@@ -2193,6 +2266,31 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub fn cmd_update_recipe(
+        state: State<'_, TauriCoreState>,
+        doc: RecipeDocV1,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.update_recipe(doc)
+    }
+
+    #[tauri::command]
+    pub fn cmd_set_family_rating(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+        rating: Option<u8>,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.set_family_rating(&recipe_id, rating)
+    }
+
+    #[tauri::command]
+    pub fn cmd_mark_cooked(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+    ) -> Result<RecipeCardDto, TauriBoundaryError> {
+        state.mark_cooked(&recipe_id)
+    }
+
+    #[tauri::command]
     pub fn cmd_delete_recipe(
         state: State<'_, TauriCoreState>,
         recipe_id: String,
@@ -3398,5 +3496,105 @@ mod tests {
 
         drop(state);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_recipe_archives_previous_version() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let original = state.list_recipes().expect("list").remove(0);
+
+        let mut invalid = original.doc.clone();
+        invalid.title.clear();
+        assert!(matches!(
+            state.update_recipe(invalid),
+            Err(TauriBoundaryError::Domain(_))
+        ));
+
+        let mut edited = original.doc.clone();
+        edited.title = "Lentejas corregidas con chorizo".to_string();
+        edited.ingredients[0].display_text = "350 g de lentejas pardinas".to_string();
+        let updated = state.update_recipe(edited).expect("update");
+        assert_eq!(updated.doc.title, "Lentejas corregidas con chorizo");
+        assert_eq!(
+            updated.doc.ingredients[0].display_text,
+            "350 g de lentejas pardinas"
+        );
+
+        let search = state
+            .search_hybrid("pardinas")
+            .expect("search updated ingredient");
+        assert!(search.items.iter().any(|r| r.doc.id == original.doc.id));
+
+        let guard = state.inner.lock().expect("lock");
+        let history = guard
+            .db
+            .list_recipe_history(&original.doc.id)
+            .expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].doc.title, original.doc.title);
+    }
+
+    #[test]
+    fn delete_recipe_removes_it_from_list_and_search() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let target = state
+            .capture_from_ocr_text(
+                "Crema de calabacín única (4 personas)\nIngredientes:\n- 500 g de calabacín\nPreparación:\n1. Cocer y triturar 15 minutos.",
+            )
+            .expect("capture");
+        let photo = make_solid_png_data_url(120, 120);
+        state
+            .attach_photo_data_url(&target.doc.id, photo)
+            .expect("attach photo");
+
+        assert!(state
+            .search_hybrid("calabacin")
+            .expect("search before delete")
+            .items
+            .iter()
+            .any(|r| r.doc.id == target.doc.id));
+
+        state.delete_recipe(&target.doc.id).expect("delete");
+        assert!(state
+            .list_recipes()
+            .expect("list after delete")
+            .iter()
+            .all(|r| r.doc.id != target.doc.id));
+        assert!(state
+            .search_hybrid("calabacin")
+            .expect("search after delete")
+            .items
+            .iter()
+            .all(|r| r.doc.id != target.doc.id));
+    }
+
+    #[test]
+    fn rating_and_cooked_counter_are_persisted() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let target = state.list_recipes().expect("list").remove(0);
+
+        assert!(matches!(
+            state.set_family_rating(&target.doc.id, Some(6)),
+            Err(TauriBoundaryError::Domain(_))
+        ));
+
+        let rated = state
+            .set_family_rating(&target.doc.id, Some(5))
+            .expect("rate 5");
+        assert_eq!(rated.family_rating, Some(5));
+
+        state.mark_cooked(&target.doc.id).expect("cook 1");
+        let cooked = state.mark_cooked(&target.doc.id).expect("cook 2");
+        assert_eq!(cooked.times_cooked, 2);
+        assert_eq!(cooked.family_rating, Some(5));
+
+        let reloaded = state
+            .list_recipes()
+            .expect("list")
+            .into_iter()
+            .find(|r| r.doc.id == target.doc.id)
+            .expect("found");
+        assert_eq!(reloaded.family_rating, Some(5));
+        assert_eq!(reloaded.times_cooked, 2);
     }
 }
