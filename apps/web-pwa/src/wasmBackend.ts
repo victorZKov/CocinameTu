@@ -1306,18 +1306,26 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   async createCollaborativeMailbox(boxId: string): Promise<string> {
     await this.ensureOpened();
+    const randomBytes = new Uint8Array(4);
+    crypto.getRandomValues(randomBytes);
+    const randomSuffix = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    const sanitizedBase = boxId
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 55);
+    const uniqueBoxId = sanitizedBase ? `${sanitizedBase}-${randomSuffix}` : `buzon-${randomSuffix}`;
+
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://cocinametu.es';
-    const generated = JSON.parse(wasm_generate_mailbox_invite(origin, boxId.trim())) as {
+    const generated = JSON.parse(wasm_generate_mailbox_invite(origin, uniqueBoxId)) as {
       box_id: string;
       invite_url: string;
       xwing_pubkey_b64: string;
     };
-    this.localMailboxes.set(
-      generated.box_id,
-      wasm_decode_base64url(generated.xwing_pubkey_b64),
-    );
+
+    let resp: Response;
     try {
-      await fetch('/v1/mailbox', {
+      resp = await fetch('/v1/mailbox', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -1326,8 +1334,32 @@ export class WasmPwaBackend implements RecetarioBackend {
         }),
       });
     } catch {
-      // Soportar también prueba offline en la misma sesión
+      throw new Error(
+        'No hay conexión con el servidor para crear el buzón familiar. Comprueba tu conexión a internet e inténtalo de nuevo.',
+      );
     }
+
+    if (resp.status === 409) {
+      throw new Error('Ese identificador de buzón ya está en uso. Prueba con otro nombre.');
+    }
+    if (resp.status === 400) {
+      throw new Error(
+        'El nombre del buzón no es válido. Usa letras, números o guiones.',
+      );
+    }
+    if (resp.status === 429) {
+      throw new Error('Has creado demasiados buzones seguidos. Espera unos minutos y vuelve a intentarlo.');
+    }
+    if (!resp.ok) {
+      throw new Error(
+        'El servidor no ha podido crear el buzón familiar. Inténtalo de nuevo en unos minutos.',
+      );
+    }
+
+    this.localMailboxes.set(
+      generated.box_id,
+      wasm_decode_base64url(generated.xwing_pubkey_b64),
+    );
     this.lastMailboxUrl = generated.invite_url;
     return generated.invite_url;
   }
