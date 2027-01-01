@@ -5,6 +5,7 @@
 
 pub mod import;
 pub mod local_ai;
+pub mod search_filters;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -17,6 +18,9 @@ pub use import::{
 pub use local_ai::{
     BookChapterPlan, BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant,
     MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
+};
+pub use search_filters::{
+    extract_explicit_filters, recipe_matches_filters, ExtractedQuery, SearchFilters,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
