@@ -18,7 +18,10 @@ pub use desktop::{
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use mobile::{LocalAi, MobileNativeAssistant};
-pub use native_bridge::{map_mobile_error_string, map_native_capability, NativeCapabilityResponse};
+pub use native_bridge::{
+    map_mobile_error_string, map_native_capability, NativeCapabilityResponse,
+    NativeStructuredIngredient, NativeStructuredRecipe, NativeStructuredStep,
+};
 pub use orchestrator::{
     LocalAiOrchestrator, OrchestratedBookOutlineResult, OrchestratedRecipeResult,
     OrchestratedTipsResult, OrchestratorError,
