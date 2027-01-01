@@ -13,11 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, spawn_periodic_purge, validate_static_dir, BlindStorage,
-    FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter,
-    LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub, RelayAppState,
-    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
-    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    build_relay_router, spawn_periodic_purge, spawn_periodic_sync_purge, validate_static_dir,
+    BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage,
+    IpRateLimiter, LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub,
+    RelayAppState, SyncLimits, DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_QR_SESSION_TTL_SECONDS,
+    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -42,6 +43,7 @@ struct RelayConfig {
     public_base_url: String,
     shutdown_timeout: Duration,
     trusted_proxy_hops: usize,
+    sync_max_total_bytes: usize,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -113,6 +115,12 @@ fn load_config() -> Result<RelayConfig, String> {
         ));
     }
 
+    let sync_max_total_bytes = match parse_env::<usize>("RELAY_SYNC_MAX_MEMORY_MB")? {
+        None => DEFAULT_SYNC_MAX_TOTAL_BYTES,
+        Some(0) => return Err("RELAY_SYNC_MAX_MEMORY_MB debe ser mayor que 0".to_string()),
+        Some(megabytes) => megabytes.saturating_mul(BYTES_PER_MIB),
+    };
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
@@ -126,6 +134,7 @@ fn load_config() -> Result<RelayConfig, String> {
             .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
         shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
         trusted_proxy_hops,
+        sync_max_total_bytes,
     })
 }
 
@@ -227,12 +236,22 @@ async fn main() -> ExitCode {
     // Purga de caducados: una pasada al arrancar y después cada 6 horas.
     let purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
 
+    // Los canales de sincronización viven en memoria: tienen su propio presupuesto y su propia purga.
+    let qr_hub = Arc::new(QrSyncHub::with_limits(
+        Duration::from_secs(DEFAULT_QR_SESSION_TTL_SECONDS),
+        SyncLimits {
+            max_total_bytes: config.sync_max_total_bytes,
+            ..SyncLimits::default()
+        },
+    ));
+    let sync_purge_task = spawn_periodic_sync_purge(Arc::clone(&qr_hub), SYNC_PURGE_INTERVAL);
+
     let state = RelayAppState {
         storage,
         print_provider,
         rate_limiter: Arc::new(IpRateLimiter::new(120, Duration::from_secs(60))),
         max_blob_bytes: MAX_ENCRYPTED_BLOB_BYTES,
-        qr_hub: Arc::new(QrSyncHub::default()),
+        qr_hub: Arc::clone(&qr_hub),
         static_dir: config.static_dir,
         share_ttl_seconds: config.share_ttl_seconds,
         upload_rate_limiter: Arc::new(IpRateLimiter::new(
@@ -315,5 +334,6 @@ async fn main() -> ExitCode {
     };
 
     purge_task.abort();
+    sync_purge_task.abort();
     exit_code
 }

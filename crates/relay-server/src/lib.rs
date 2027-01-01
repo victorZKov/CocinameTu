@@ -38,7 +38,10 @@ pub use print::{
 pub use qr_sync::{
     ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
     CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
-    QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, DEFAULT_QR_SESSION_TTL_SECONDS,
+    QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, SyncLimits, SyncStoreError,
+    DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_CHANNEL_IDLE_TTL, DEFAULT_SYNC_MAX_CHANNELS,
+    DEFAULT_SYNC_MAX_CHANNEL_BYTES, DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_SYNC_REVOKED_CHANNEL_TTL,
+    SYNC_PURGE_INTERVAL,
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
@@ -347,6 +350,31 @@ pub fn spawn_periodic_purge(
     })
 }
 
+/// Lanza la tarea que elimina cada `every` los canales de sincronización inactivos o revocados
+/// cuyo plazo ha vencido (en producción, [`SYNC_PURGE_INTERVAL`]).
+pub fn spawn_periodic_sync_purge(
+    hub: Arc<QrSyncHub>,
+    every: Duration,
+) -> tokio::task::JoinHandle<()> {
+    // `tokio::time::interval` no admite un periodo de cero.
+    let period = if every.is_zero() {
+        Duration::from_secs(1)
+    } else {
+        every
+    };
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let removed = hub.purge_sync_channels(Instant::now());
+            if removed > 0 {
+                println!("Purga de canales de sincronización: {removed} eliminados");
+            }
+        }
+    })
+}
+
 /// Ejecuta una operación síncrona del almacén fuera del runtime asíncrono.
 pub(crate) async fn run_storage<T, F>(
     state: &RelayAppState,
@@ -441,7 +469,7 @@ pub fn resolve_client_ip(
 }
 
 /// Devuelve `429` si esta IP ha superado el límite de subidas por minuto.
-fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
+pub(crate) fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Response> {
     if state
         .upload_rate_limiter
         .check_allowed(&client_ip.0.to_string())

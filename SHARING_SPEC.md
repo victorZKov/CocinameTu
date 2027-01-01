@@ -116,6 +116,7 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   * Límite estricto de cuerpo HTTP (`DefaultBodyLimit::max(5 * 1024 * 1024)` en `Axum`).
   * Cuota máxima total de disco configurable por variable de entorno (`MAX_STORAGE_GB=20`); si se alcanza, el servidor rechaza las subidas nuevas con `507` y no borra nada que no haya caducado.
   * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP es la de la conexión cuando `RELAY_TRUSTED_PROXY_HOPS=0`, y en ese caso `X-Forwarded-For` se ignora porque la escribe quien hace la petición. Con `RELAY_TRUSTED_PROXY_HOPS=n` es el n-ésimo valor de `X-Forwarded-For` contando desde la derecha: cada proxy propio añade al final la dirección desde la que recibió la petición, así que solo esos `n` valores son fiables. Si la cabecera tiene menos de `n` valores o el valor no es una dirección IP, cuenta la dirección de la conexión.
+  * Los canales de sincronización con navegadores vinculados (`/v1/qr/session/{id}/approve` y `/v1/sync/{channel_id}`) viven solo en memoria y tienen límites propios: 256 MiB entre todos (`RELAY_SYNC_MAX_MEMORY_MB`; lo que no cabe recibe `507 sync_storage_full`), 16 MiB y 64 bloques por canal (se descartan los más antiguos), 10.000 canales (`507 sync_channel_limit_reached`), eliminación tras 30 días sin lecturas ni escrituras y 24 horas después de una revocación. Las dos rutas de escritura cuentan para el límite de 30 subidas por minuto.
   * Tarea periódica (`tokio::time::interval` cada 6 horas) que elimina de disco y de `index.sqlite` todo registro con `expires_at < now`.
   * Cabeceras HTTP `Cache-Control: public, max-age=86400, immutable` en `GET /v1/share/{id}` para que el propio Nginx/Caddy sirva descargas repetidas de un grupo familiar grande sin carga.
 * **Variables de entorno del servidor:**
@@ -131,6 +132,7 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   | `PRINT_CHECKOUT_BASE_URL` | — | Si está definida, activa el checkout alojado de imprenta (§7) |
   | `PRINT_CHECKOUT_MERCHANT_ID` | — | Identificador de comercio que se añade a la URL de checkout |
   | `PRINT_MAX_PDF_MB` | `64` | Tamaño máximo de cada PDF de imprenta |
+  | `RELAY_SYNC_MAX_MEMORY_MB` | `256` | Memoria máxima para los blobs de los canales de sincronización |
   | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Proxies inversos propios delante del servidor, de 0 a 8; decide de dónde sale la IP de los límites de peticiones |
 
   Un valor presente pero no válido detiene el arranque con un mensaje de error.
