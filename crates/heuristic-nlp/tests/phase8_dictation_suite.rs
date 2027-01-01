@@ -386,22 +386,17 @@ fn long_dictation_keeps_every_step() {
 fn what_was_not_said_is_asked_and_not_invented() {
     let mut told = arrange_dictation("croquetas lleva harina leche y sal", &catalog());
     assert_eq!(told.fields.ingredients, "Harina\nLeche\nSal");
-    let marks = review_marks(&told.fields, told.servings.is_some(), &catalog());
+    let marks = review_marks(&told.fields, told.servings.is_some());
     let fields: Vec<_> = marks.iter().map(|m| m.field).collect();
     assert_eq!(
         fields,
-        [
-            DictationReviewField::Servings,
-            DictationReviewField::IngredientQuantity,
-            DictationReviewField::IngredientQuantity,
-            DictationReviewField::Steps
-        ]
+        [DictationReviewField::Servings, DictationReviewField::Steps]
     );
-    assert_eq!(marks[1].question, "¿Qué cantidad de harina?");
+    assert_eq!(marks[1].question, "¿Cómo se hace?");
 
     told.fields.ingredients = "200 g de harina\nMedio litro de leche".to_string();
     told.fields.steps = "Mezclar".to_string();
-    assert!(review_marks(&told.fields, true, &catalog()).is_empty());
+    assert!(review_marks(&told.fields, true).is_empty());
 }
 
 #[test]

@@ -96,4 +96,5 @@ Sincronización bidireccional con navegadores vinculados (`/v1/sync/{channel_id}
 - [x] `tauri-plugin-local-speech` (iOS, Android y simulado en escritorio) con transcripción solo en el dispositivo (compilado en las dos plataformas; la prueba con voz en un móvil es la última casilla)
 - [x] Ordenación por secciones en Rust y marcado de datos no dichos (sin LLM)
 - [x] `DictateRecipe.svelte` (guiado, de corrido y revisión) y `VoiceButton.svelte` en las casillas de escribir y corregir
+- [x] Ayuda para completar la receta (`heuristic-nlp::review`, `RecipeHelp.svelte`): cantidades, tiempos y temperaturas habituales, orden del texto y avisos, en móvil y web (`SPEC.md` §6.7, `UI_SPEC.md` §8)
 - [ ] Prueba en modo avión en iPhone y Android reales

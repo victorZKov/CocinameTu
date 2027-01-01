@@ -180,8 +180,6 @@ pub enum DictationReviewField {
     Servings,
     /// El ingrediente no aparece en la transcripción.
     Ingredient,
-    /// No se dijo la cantidad del ingrediente, o la cantidad no aparece en la transcripción.
-    IngredientQuantity,
     /// No se dijo cómo se hace.
     Steps,
 }
@@ -256,12 +254,12 @@ mod tests {
         assert!(DictationSection::from_str("otra").is_err());
 
         let mark = DictationReviewMark {
-            field: DictationReviewField::IngredientQuantity,
+            field: DictationReviewField::Ingredient,
             ingredient_id: Some("ing-1".to_string()),
             question: "¿Cuánta harina?".to_string(),
         };
         let json = serde_json::to_string(&mark).expect("json");
-        assert!(json.contains("\"ingredient_quantity\""));
+        assert!(json.contains("\"ingredient\""));
         let back: DictationReviewMark = serde_json::from_str(&json).expect("back");
         assert_eq!(back, mark);
     }

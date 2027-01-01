@@ -58,11 +58,12 @@ impl TauriCoreState {
         fields: &WrittenRecipe,
         servings_said: bool,
     ) -> Result<Vec<DictationReviewMark>, TauriBoundaryError> {
-        let guard = self
+        // Con la aplicación cerrada no se responde.
+        let _open = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        Ok(review_marks(fields, servings_said, &guard.catalog_index))
+        Ok(review_marks(fields, servings_said))
     }
 
     /// Receta que se quedó a medias, o `None`.

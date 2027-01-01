@@ -41,7 +41,9 @@ use recetario_domain::{
     FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
     SubstitutionGoal,
 };
-use recetario_heuristic_nlp::{build_written_recipe, WrittenRecipe};
+use recetario_heuristic_nlp::{
+    apply_suggestions, build_written_recipe, review_recipe, RecipeReview, Suggestion, WrittenRecipe,
+};
 use recetario_importer::import_recipe_from_html;
 use recetario_local_embed::{format_recipe_for_embedding, DeterministicEmbedder, TextEmbedder};
 use recetario_nutrition::{
@@ -820,6 +822,33 @@ impl TauriCoreState {
     }
 
     /// Guarda una receta escrita a mano; con `recipe_id`, corrige la que ya existe.
+    /// Repasa una receta sin guardarla: texto ordenado, sugerencias y avisos.
+    pub fn review_recipe(
+        &self,
+        fields: &WrittenRecipe,
+    ) -> Result<RecipeReview, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        Ok(review_recipe(fields, &guard.catalog_index))
+    }
+
+    /// Convierte en receta los campos corregidos de un borrador, sin guardarla. Conserva del borrador su
+    /// identidad, su tipo de plato y, si los pasos no cambian, sus tiempos.
+    pub fn rebuild_draft(
+        &self,
+        fields: &WrittenRecipe,
+        draft: &RecipeDocV1,
+    ) -> Result<RecipeDocV1, TauriBoundaryError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        build_written_recipe(fields, Some(draft), &guard.catalog_index)
+            .map_err(|e| TauriBoundaryError::Capture(e.to_string()))
+    }
+
     pub fn save_written_recipe(
         &self,
         fields: &WrittenRecipe,
@@ -2671,14 +2700,14 @@ pub mod commands {
     use tauri_plugin_local_ai::LocalAiExt;
 
     use super::{
-        BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto, BookSpecInputDto,
-        CocinaFileExportDto, CollaborativeMailboxDto, CompiledBookDownloadDto, ExportedBackupDto,
-        ExtractionEngine, HybridSearchResponseDto, ImportDecisionDto, ImportPreviewOutcomeDto,
-        ImportResultDto, ImportSourceDto, LinkedBrowserDto, MailboxPickupPreviewDto,
-        NutritionPerServingDto, OfflineQrDto, ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto,
-        RecipeDocV1, ScaledRecipe, ShareLinkDto, ShareRequestDto, SourceType, SyncPullResultDto,
-        TauriBoundaryError, TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
-        BASE64_STD,
+        apply_suggestions, BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto,
+        BookSpecInputDto, CocinaFileExportDto, CollaborativeMailboxDto, CompiledBookDownloadDto,
+        ExportedBackupDto, ExtractionEngine, HybridSearchResponseDto, ImportDecisionDto,
+        ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto, LinkedBrowserDto,
+        MailboxPickupPreviewDto, NutritionPerServingDto, OfflineQrDto, ParsedRecipeDraftDto,
+        PrintQuoteDto, RecipeCardDto, RecipeDocV1, RecipeReview, ScaledRecipe, ShareLinkDto,
+        ShareRequestDto, SourceType, Suggestion, SyncPullResultDto, TauriBoundaryError,
+        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -2743,6 +2772,36 @@ pub mod commands {
         recipe_id: String,
     ) -> Result<WrittenRecipe, TauriBoundaryError> {
         state.written_fields(&recipe_id)
+    }
+
+    #[tauri::command]
+    pub fn cmd_review_recipe(
+        state: State<'_, TauriCoreState>,
+        fields: WrittenRecipe,
+    ) -> Result<RecipeReview, TauriBoundaryError> {
+        state.review_recipe(&fields)
+    }
+
+    #[tauri::command]
+    pub fn cmd_apply_suggestions(
+        fields: WrittenRecipe,
+        accepted: Vec<Suggestion>,
+    ) -> WrittenRecipe {
+        apply_suggestions(&fields, &accepted)
+    }
+
+    #[tauri::command]
+    pub fn cmd_draft_fields(doc: RecipeDocV1) -> WrittenRecipe {
+        WrittenRecipe::from_doc(&doc)
+    }
+
+    #[tauri::command]
+    pub fn cmd_rebuild_draft(
+        state: State<'_, TauriCoreState>,
+        fields: WrittenRecipe,
+        doc: RecipeDocV1,
+    ) -> Result<RecipeDocV1, TauriBoundaryError> {
+        state.rebuild_draft(&fields, &doc)
     }
 
     #[tauri::command]

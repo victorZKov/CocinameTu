@@ -129,7 +129,19 @@ Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin t
    * En la primera pantalla, *«Prefiero contarla toda seguida»* lleva al modo libre.
 3. **Revisión (*«¿Está bien?»*):**
    * Nombre, personas, ingredientes, pasos y truco. Cada casilla se corrige escribiendo o dictando.
-   * *«Nos falta saber»*, sobre `--color-saffron-soft`, hace preguntas concretas: *«¿Qué cantidad de harina?»*. Se puede guardar sin responder.
+   * *«Nos falta saber»*, sobre `--color-saffron-soft`, pregunta por lo que falta: nombre, personas, ingredientes o pasos. Se puede guardar sin responder. Las cantidades las propone «Te ayudamos a completarla» (§8).
    * *«Ver lo que dije»* muestra lo dicho, sin ordenar.
 4. **En las casillas de escribir y de corregir una receta (`VoiceButton`):** botón con micrófono debajo de cada una. En el nombre, lo dictado sustituye a lo que había; en las demás, se añade en líneas nuevas. **«Deshacer»** lo quita. Mientras se dicta no se puede guardar.
 5. **Avisos:** permiso de micrófono denegado, idioma pendiente de descarga (con botón **«Descargar»**) y *«Tienes una receta a medias»*, con **«Seguir con ella»** y **«Borrarla y empezar otra»**. Pendiente: un botón que abra los ajustes del móvil cuando falta el permiso.
+
+## 8. Ayuda para Completar la Receta (`RecipeHelp.svelte` y `RecipeFields.svelte`)
+
+Aparece encima de las casillas al revisar una receta dictada, escrita, pegada, de internet o de una foto, y en «Corregir la receta». Si no hay nada que proponer, no se muestra; mientras se dicta, tampoco.
+
+1. **Título:** *«Te ayudamos a completarla»*.
+2. **Ingredientes:** *«Lo que se suele echar para 4 personas. Si tú le echas otra cantidad, cámbiala.»* Cada línea lleva un botón **«Poner»**. Si hay más de una, **«Ponerlo todo»**.
+3. **Pasos:** *«Faltaba el tiempo o el calor del horno. Esto es lo habitual.»*, con los mismos botones.
+4. **Avisos:** frases que explican qué no cuadra y qué hacer. No bloquean el guardado.
+5. **«Deshacer lo último»** devuelve el texto anterior.
+6. En una receta guardada, **«Arreglar las mayúsculas y los puntos»** ordena el texto; en una nueva se hace solo.
+7. Si se cambia el número de personas o el texto, las propuestas se calculan de nuevo.

@@ -6,8 +6,8 @@
 //! lo que no se dijo queda sin poner y [`review_marks`] lo señala.
 
 use recetario_domain::{
-    normalize_search_text, CulinaryRole, DictationReviewField, DictationReviewMark,
-    DictationSection, MAX_SERVINGS,
+    normalize_search_text, DictationReviewField, DictationReviewMark, DictationSection,
+    MAX_SERVINGS,
 };
 use recetario_nutrition::{FoodCatalogIndex, MeasureUnit};
 use serde::{Deserialize, Serialize};
@@ -1022,7 +1022,7 @@ const IRREGULAR_VERBS: &[&str] = &[
     "coger",
 ];
 
-fn is_cooking_verb(norm: &str) -> bool {
+pub(crate) fn is_cooking_verb(norm: &str) -> bool {
     let known = |form: &str| {
         IRREGULAR_VERBS.contains(&form)
             || VERBS.iter().any(|verb| {
@@ -1392,13 +1392,18 @@ pub fn arrange_dictation(text: &str, catalog: &FoodCatalogIndex) -> ArrangedDict
     }
 }
 
-/// Lo que falta por decir, como preguntas. No impide guardar.
+/// La línea dice cuánto: un número, «medio kilo», «una pizca» o «al gusto».
+pub(crate) fn has_amount(line: &str) -> bool {
+    let words = words_of(line);
+    words.iter().any(Word::is_number)
+        || starts_amount(&words, 0)
+        || spoken_number(&words, 0).is_some()
+        || line.to_lowercase().contains("al gusto")
+}
+
+/// Lo que falta por decir, como preguntas. No impide guardar. Las cantidades las repasa `review_recipe`.
 #[must_use]
-pub fn review_marks(
-    fields: &WrittenRecipe,
-    servings_said: bool,
-    catalog: &FoodCatalogIndex,
-) -> Vec<DictationReviewMark> {
+pub fn review_marks(fields: &WrittenRecipe, servings_said: bool) -> Vec<DictationReviewMark> {
     let mark = |field, question: String| DictationReviewMark {
         field,
         ingredient_id: None,
@@ -1422,25 +1427,6 @@ pub fn review_marks(
             DictationReviewField::Ingredient,
             "¿Qué ingredientes lleva?".to_string(),
         ));
-    }
-    for line in fields.ingredients.lines().map(str::trim) {
-        let words = words_of(line);
-        let has_amount = words.iter().any(Word::is_number)
-            || starts_amount(&words, 0)
-            || spoken_number(&words, 0).is_some()
-            || line.to_lowercase().contains("al gusto");
-        // La sal, las especias y el aceite se echan a ojo: preguntar por ellos cansa.
-        let by_eye = catalog.resolve_food(line).is_some_and(|food| {
-            food.culinary_role == CulinaryRole::Spice
-                || food.food_id == "agua"
-                || normalize_search_text(line).contains("aceite")
-        });
-        if !words.is_empty() && !has_amount && !by_eye {
-            marks.push(mark(
-                DictationReviewField::IngredientQuantity,
-                format!("¿Qué cantidad de {}?", line.to_lowercase()),
-            ));
-        }
     }
     if fields.steps.trim().is_empty() {
         marks.push(mark(

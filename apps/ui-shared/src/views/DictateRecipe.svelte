@@ -1,25 +1,28 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
+  import RecipeFields from '../components/RecipeFields.svelte';
   import VoiceButton from '../components/VoiceButton.svelte';
   import type {
     Dictation,
     DictationDraft,
     DictationMark,
     DictationSection,
+    RecetarioBackend,
     RecipeCardItem,
     WrittenRecipe,
   } from '../types.js';
   import { userMessage } from '../userMessage.js';
 
   interface Props {
+    backend: RecetarioBackend;
     voice: Dictation;
     step: number;
     onGo: (step: number) => void;
     onSaved: (item: RecipeCardItem) => void;
   }
 
-  let { voice, step, onGo, onSaved }: Props = $props();
+  let { backend, voice, step, onGo, onSaved }: Props = $props();
 
   // Las tres preguntas, la revisión y, aparte, contarla de corrido.
   const REVIEW = 3;
@@ -59,8 +62,8 @@
   let said = $state<string[]>([]);
   let told = $state('');
   let listening = $state(false);
-  let dictating = $state({ title: false, ingredients: false, steps: false, note: false });
-  let busy = $derived(listening || Object.values(dictating).includes(true));
+  let dictating = $state(false);
+  let busy = $derived(listening || dictating);
   let marks = $state.raw<DictationMark[]>([]);
   let draft = $state.raw<DictationDraft | null>(null);
   let looking = $state(true);
@@ -257,56 +260,14 @@
           <p>Si no lo sabes, guárdala igual.</p>
         </section>
       {/if}
-      <div class="field">
-        <label for="r-title">Nombre del plato</label>
-        <input id="r-title" type="text" maxlength="140" bind:value={fields.title} />
-        <VoiceButton
-          {voice}
-          section="title"
-          label="Dictar otro nombre"
-          value={fields.title}
-          onChange={(t) => (fields.title = t)}
-          bind:busy={dictating.title}
-        />
-      </div>
-      <PeopleStepper value={fields.servings} onChange={setServings} />
-      <div class="field">
-        <label for="r-ing">Ingredientes, uno en cada línea</label>
-        <textarea id="r-ing" rows="8" bind:value={fields.ingredients}></textarea>
-        <VoiceButton
-          {voice}
-          section="ingredients"
-          label="Dictar más"
-          value={fields.ingredients}
-          onChange={(t) => (fields.ingredients = t)}
-          onServings={setServings}
-          bind:busy={dictating.ingredients}
-        />
-      </div>
-      <div class="field">
-        <label for="r-steps">Pasos, uno en cada línea</label>
-        <textarea id="r-steps" rows="10" bind:value={fields.steps}></textarea>
-        <VoiceButton
-          {voice}
-          section="steps"
-          label="Dictar más"
-          value={fields.steps}
-          onChange={(t) => (fields.steps = t)}
-          bind:busy={dictating.steps}
-        />
-      </div>
-      <div class="field">
-        <label for="r-note">Truco (si tiene)</label>
-        <textarea id="r-note" rows="2" bind:value={fields.note}></textarea>
-        <VoiceButton
-          {voice}
-          section="note"
-          label="Dictar el truco"
-          value={fields.note}
-          onChange={(t) => (fields.note = t)}
-          bind:busy={dictating.note}
-        />
-      </div>
+      <RecipeFields
+        {backend}
+        {voice}
+        fresh
+        bind:fields
+        bind:dictating
+        onServings={() => (servingsSaid = true)}
+      />
       {#if said.length > 0}
         <details>
           <summary>Ver lo que dije</summary>

@@ -28,6 +28,8 @@ import type {
   SourceType,
   SubstitutionGoal,
   VariantSuggestionItem,
+  RecipeReview,
+  RecipeSuggestion,
   WrittenRecipe,
 } from '@recetario/ui-shared';
 import {
@@ -49,7 +51,9 @@ import initWasm, {
   wasm_begin_qr_web_session,
   wasm_build_recipe_card_json,
   wasm_build_variant_recipe,
+  wasm_apply_suggestions,
   wasm_build_written_recipe,
+  wasm_review_recipe,
   wasm_classify_import_text,
   wasm_complete_qr_web_session,
   wasm_compute_book_metrics,
@@ -746,6 +750,37 @@ export class WasmPwaBackend implements RecetarioBackend {
     const found = this.recipes.find((r) => r.doc.id === recipeId);
     if (!found) throw new Error('No encontramos esa receta.');
     return JSON.parse(wasm_written_recipe_fields(JSON.stringify(found.doc))) as WrittenRecipe;
+  }
+
+  async reviewRecipe(fields: WrittenRecipe): Promise<RecipeReview> {
+    await this.deps.ensureWasmReady();
+    return JSON.parse(wasm_review_recipe(JSON.stringify(fields), CATALOG_JSON)) as RecipeReview;
+  }
+
+  async applySuggestions(
+    fields: WrittenRecipe,
+    accepted: RecipeSuggestion[],
+  ): Promise<WrittenRecipe> {
+    await this.deps.ensureWasmReady();
+    return JSON.parse(
+      wasm_apply_suggestions(JSON.stringify(fields), JSON.stringify(accepted)),
+    ) as WrittenRecipe;
+  }
+
+  async draftFields(doc: RecipeDocV1): Promise<WrittenRecipe> {
+    await this.deps.ensureWasmReady();
+    return JSON.parse(wasm_written_recipe_fields(JSON.stringify(doc))) as WrittenRecipe;
+  }
+
+  async rebuildDraft(fields: WrittenRecipe, doc: RecipeDocV1): Promise<RecipeDocV1> {
+    await this.deps.ensureWasmReady();
+    try {
+      return JSON.parse(
+        this.deps.buildWrittenRecipe(JSON.stringify(fields), JSON.stringify(doc), CATALOG_JSON),
+      ) as RecipeDocV1;
+    } catch (err) {
+      throw wasmFailure(err, 'No se ha podido guardar. Revisa el nombre, los ingredientes y los pasos.');
+    }
   }
 
   async saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem> {

@@ -34,6 +34,8 @@ import type {
   SyncPullResult,
   TrimSize,
   VariantSuggestionItem,
+  RecipeReview,
+  RecipeSuggestion,
   WrittenRecipe,
 } from '@recetario/ui-shared';
 
@@ -107,6 +109,22 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem> {
     return invoke<RecipeCardItem>('cmd_save_written_recipe', { fields, recipeId });
+  }
+
+  reviewRecipe(fields: WrittenRecipe): Promise<RecipeReview> {
+    return invoke<RecipeReview>('cmd_review_recipe', { fields });
+  }
+
+  applySuggestions(fields: WrittenRecipe, accepted: RecipeSuggestion[]): Promise<WrittenRecipe> {
+    return invoke<WrittenRecipe>('cmd_apply_suggestions', { fields, accepted });
+  }
+
+  draftFields(doc: RecipeDocV1): Promise<WrittenRecipe> {
+    return invoke<WrittenRecipe>('cmd_draft_fields', { doc });
+  }
+
+  rebuildDraft(fields: WrittenRecipe, doc: RecipeDocV1): Promise<RecipeDocV1> {
+    return invoke<RecipeDocV1>('cmd_rebuild_draft', { fields, doc });
   }
 
   updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem> {

@@ -348,7 +348,7 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
    * El audio no se guarda en disco ni sale del teléfono. Solo se conserva el texto.
 3. **Normalización determinista (`heuristic-nlp::dictation`):** convierte texto corrido en líneas con cabeceras que entiende el parser existente. Resuelve números hablados, ingredientes encadenados, marcadores de paso, muletillas y rectificaciones (*"dos huevos, no, tres"*).
 4. **Estructuración:** el normalizador reparte lo dicho en los mismos campos que rellena quien escribe la receta (`WrittenRecipe`) y el parser de siempre analiza cada línea. No hay límite de longitud. El LLM del sistema no interviene en el dictado.
-5. **Sin datos inventados:** el texto solo se corta y se ordena, no se completa. Lo que no se dijo (nombre, personas, cantidades, pasos) sale como pregunta en la revisión (`review_marks`). No se pregunta por la cantidad de sal, especias, agua ni aceite.
+5. **Sin datos inventados:** el texto solo se corta y se ordena, no se completa. Lo que no se dijo (nombre, personas, ingredientes, pasos) sale como pregunta en la revisión (`review_marks`). Las cantidades que faltan se proponen aparte (§6.7) y solo entran en la receta si la persona las acepta.
 6. **Revisión obligatoria:** la receta no se guarda sin confirmación. La transcripción original se puede consultar durante la revisión.
 7. **También al corregir:** cada casilla de «Escribirla» y de «Corregir la receta» se puede dictar. Lo dictado ahí no se guarda como borrador.
 8. **Sin pérdida de trabajo:** cada segmento final se guarda como borrador. Una llamada, un silencio largo o el cierre de la app no obligan a repetir lo dictado.
@@ -367,6 +367,18 @@ pub struct DictationTranscript {
     pub segments: Vec<DictationSegment>,
 }
 ```
+
+### 6.7. Ayuda para Completar la Receta (`heuristic-nlp::review`)
+
+Repasa una receta escrita, dictada, pegada, importada o fotografiada antes de guardarla, y también al corregir una ya guardada. Es determinista, funciona sin conexión en el móvil y en la web, y no usa ningún LLM.
+
+1. **Orden del texto (`tidy`):** mayúsculas, puntos finales, espacios y líneas vacías. No cambia palabras ni cantidades. En una receta nueva se aplica solo, una vez; en una guardada hay que pulsar un botón.
+2. **Cantidades que faltan (`suggestions`, sitio `ingredients`):** salen de una tabla de cantidades habituales por persona, según el alimento y el tipo de plato, multiplicadas por el número de comensales. También se proponen los ingredientes que aparecen en los pasos y no en la lista.
+3. **Datos que faltan en los pasos (`suggestions`, sitio `steps`):** tiempo de cocción y temperatura del horno habituales.
+4. **Avisos (`advice`):** cantidad muy alta o muy baja para los comensales, temperatura imposible, tiempo demasiado corto o largo, pasos en un orden que no cuadra, pasos sin ninguna acción e ingredientes que no se usan. Un aviso no cambia la receta ni impide guardarla.
+5. **Decide la persona:** ninguna sugerencia se aplica sin pulsar «Poner» o «Ponerlo todo», y se puede deshacer. Un alimento que no está en la tabla se deja sin sugerencia.
+
+Contrato: `review_recipe(fields, catalog) -> RecipeReview { tidy, untidy, suggestions, advice }` y `apply_suggestions(fields, chosen)`. Se expone como `cmd_review_recipe` y `cmd_apply_suggestions` (Tauri) y `wasm_review_recipe` y `wasm_apply_suggestions` (web). Suite: `recipe_review_suite`.
 
 ---
 
@@ -428,7 +440,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
   * Almacén en disco del propio servidor con cuota, caducidad y purga periódica; enlaces anulables con vista previa opcional; paquete `ShareBundleV1` de 1 a N recetas; archivo `.cocina` con contraseña opcional; código QR directo; importación con detección de duplicados y variantes; componentes `ShareSheetBento` e `ImportBundleModal`. Especificada en [`SHARING_SPEC.md`](./SHARING_SPEC.md), que recoge también las desviaciones y lo pendiente.
   * *Verificación:* suites `phase7_self_hosted_sharing_suite` (servidor) y `phase7_sharing_live_http_suite` (dos dispositivos contra el servidor en un puerto local, y canales sin servidor), además de tests de `domain`, `db`, `crypto`, `sync-backup` y `wasm-web`.
 * **Fase 8 — Dictado de Recetas por Voz (`tauri-plugin-local-speech`, `heuristic-nlp`, `domain`, `db`, `ui-shared`):**
-  * Transcripción en el dispositivo, normalizador de texto dictado, captura guiada de tres preguntas, borrador recuperable y revisión antes de guardar (§6.6).
+  * Transcripción en el dispositivo, normalizador de texto dictado, captura guiada de tres preguntas, borrador recuperable y revisión antes de guardar (§6.6). Ayuda para completar la receta con cantidades, tiempos y avisos (§6.7).
   * *Verificación:* Suite de al menos 15 transcripciones realistas en español, tests de contrato del plugin simulado y prueba en modo avión en iPhone y Android reales.
 
 ---

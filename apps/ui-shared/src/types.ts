@@ -58,7 +58,7 @@ export interface DictationSession {
 }
 
 export interface DictationMark {
-  field: 'title' | 'servings' | 'ingredient' | 'ingredient_quantity' | 'steps';
+  field: 'title' | 'servings' | 'ingredient' | 'steps';
   question: string;
 }
 
@@ -85,6 +85,24 @@ export interface Dictation {
   /** Olvida una parte de lo dicho, o todo con `null`. */
   clear(section: DictationSection | null): Promise<void>;
   save(fields: WrittenRecipe): Promise<RecipeCardItem>;
+}
+
+/** Cambio propuesto en una línea. Lo calcula Rust y solo se aplica si la persona lo acepta. */
+export interface RecipeSuggestion {
+  place: 'ingredients' | 'steps';
+  /** Vacío si se añade una línea. */
+  before: string;
+  after: string;
+  why: string | null;
+}
+
+export interface RecipeReview {
+  /** La misma receta con el texto ordenado. */
+  tidy: WrittenRecipe;
+  untidy: boolean;
+  suggestions: RecipeSuggestion[];
+  /** Lo que no cuadra y tiene que mirar la persona. */
+  advice: string[];
 }
 
 /** Con qué se identifica la persona en su móvil. */
@@ -469,6 +487,13 @@ export interface RecetarioBackend {
   writtenFields(recipeId: string): Promise<WrittenRecipe>;
   /** Guarda una receta escrita a mano; con `recipeId`, corrige esa receta. */
   saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem>;
+  /** Repasa una receta sin guardarla. */
+  reviewRecipe(fields: WrittenRecipe): Promise<RecipeReview>;
+  applySuggestions(fields: WrittenRecipe, accepted: RecipeSuggestion[]): Promise<WrittenRecipe>;
+  /** Campos para corregir un borrador que aún no está guardado. */
+  draftFields(doc: RecipeDocV1): Promise<WrittenRecipe>;
+  /** El borrador con los campos corregidos. No lo guarda. */
+  rebuildDraft(fields: WrittenRecipe, doc: RecipeDocV1): Promise<RecipeDocV1>;
   /** Actualiza una receta existente con un `RecipeDocV1` completo, archivando la versión anterior. */
   updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem>;
   deleteRecipe(recipeId: string): Promise<void>;

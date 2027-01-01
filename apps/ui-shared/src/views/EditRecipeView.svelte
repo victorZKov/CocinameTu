@@ -1,7 +1,6 @@
 <script lang="ts">
   import BackHeader from '../components/BackHeader.svelte';
-  import PeopleStepper from '../components/PeopleStepper.svelte';
-  import VoiceButton from '../components/VoiceButton.svelte';
+  import RecipeFields from '../components/RecipeFields.svelte';
   import type { Dictation, RecetarioBackend, RecipeCardItem, WrittenRecipe } from '../types.js';
   import { userMessage } from '../userMessage.js';
 
@@ -18,8 +17,7 @@
 
   let fields = $state<WrittenRecipe | null>(null);
   let busy = $state(false);
-  let listening = $state({ title: false, ingredients: false, steps: false, note: false });
-  let dictating = $derived(Object.values(listening).includes(true));
+  let dictating = $state(false);
   let error = $state('');
 
   $effect(() => {
@@ -49,64 +47,7 @@
   <h1>Corregir la receta</h1>
 
   {#if fields}
-    <div class="field">
-      <label for="e-title">Nombre del plato</label>
-      <input id="e-title" type="text" required maxlength="140" bind:value={fields.title} />
-      {#if voice}
-        <VoiceButton
-          {voice}
-          section="title"
-          label="Dictar otro nombre"
-          value={fields.title}
-          onChange={(text) => fields && (fields.title = text)}
-          bind:busy={listening.title}
-        />
-      {/if}
-    </div>
-    <PeopleStepper value={fields.servings} onChange={(n) => fields && (fields.servings = n)} />
-    <div class="field">
-      <label for="e-ing">Ingredientes, uno en cada línea</label>
-      <textarea id="e-ing" rows="8" required bind:value={fields.ingredients}></textarea>
-      {#if voice}
-        <VoiceButton
-          {voice}
-          section="ingredients"
-          label="Dictar otro ingrediente"
-          value={fields.ingredients}
-          onChange={(text) => fields && (fields.ingredients = text)}
-          onServings={(n) => fields && (fields.servings = n)}
-          bind:busy={listening.ingredients}
-        />
-      {/if}
-    </div>
-    <div class="field">
-      <label for="e-steps">Pasos, uno en cada línea</label>
-      <textarea id="e-steps" rows="10" required bind:value={fields.steps}></textarea>
-      {#if voice}
-        <VoiceButton
-          {voice}
-          section="steps"
-          label="Dictar otro paso"
-          value={fields.steps}
-          onChange={(text) => fields && (fields.steps = text)}
-          bind:busy={listening.steps}
-        />
-      {/if}
-    </div>
-    <div class="field">
-      <label for="e-note">Truco (si tiene)</label>
-      <textarea id="e-note" rows="3" bind:value={fields.note}></textarea>
-      {#if voice}
-        <VoiceButton
-          {voice}
-          section="note"
-          label="Dictar el truco"
-          value={fields.note}
-          onChange={(text) => fields && (fields.note = text)}
-          bind:busy={listening.note}
-        />
-      {/if}
-    </div>
+    <RecipeFields {backend} {voice} fresh={false} bind:fields bind:dictating />
   {/if}
 
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}

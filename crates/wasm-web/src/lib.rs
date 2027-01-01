@@ -21,7 +21,8 @@ use recetario_domain::{
     SubstitutionGoal,
 };
 use recetario_heuristic_nlp::{
-    build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
+    apply_suggestions, build_written_recipe, parse_ocr_recipe, review_recipe, HeuristicNlpError,
+    Suggestion, WrittenRecipe,
 };
 use recetario_importer::{import_recipe_from_html, ImporterError};
 use recetario_nutrition::{
@@ -380,6 +381,29 @@ pub fn build_written_recipe_json_core(
     let index = FoodCatalogIndex::new(entries);
     let doc = build_written_recipe(&fields, previous.as_ref(), &index)?;
     Ok(serde_json::to_string(&doc)?)
+}
+
+/// Repasa una receta escrita: texto ordenado, sugerencias y avisos.
+pub fn review_recipe_json_core(
+    fields_json: &str,
+    catalog_json: &str,
+) -> Result<String, WasmWebError> {
+    let fields: WrittenRecipe = serde_json::from_str(fields_json)?;
+    let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
+    let review = review_recipe(&fields, &FoodCatalogIndex::new(entries));
+    Ok(serde_json::to_string(&review)?)
+}
+
+/// Aplica las sugerencias aceptadas por la persona.
+pub fn apply_suggestions_json_core(
+    fields_json: &str,
+    accepted_json: &str,
+) -> Result<String, WasmWebError> {
+    let fields: WrittenRecipe = serde_json::from_str(fields_json)?;
+    let accepted: Vec<Suggestion> = serde_json::from_str(accepted_json)?;
+    Ok(serde_json::to_string(&apply_suggestions(
+        &fields, &accepted,
+    ))?)
 }
 
 /// Campos con los que se abre una receta guardada para corregirla.
@@ -881,6 +905,16 @@ pub fn wasm_build_written_recipe(
 ) -> Result<String, JsValue> {
     build_written_recipe_json_core(fields_json, previous_json, catalog_json)
         .map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_review_recipe(fields_json: &str, catalog_json: &str) -> Result<String, JsValue> {
+    review_recipe_json_core(fields_json, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_apply_suggestions(fields_json: &str, accepted_json: &str) -> Result<String, JsValue> {
+    apply_suggestions_json_core(fields_json, accepted_json).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]

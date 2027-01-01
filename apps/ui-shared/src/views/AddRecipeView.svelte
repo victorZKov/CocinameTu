@@ -2,6 +2,7 @@
   import BackHeader from '../components/BackHeader.svelte';
   import Icon, { type IconName } from '../components/Icon.svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
+  import RecipeFields from '../components/RecipeFields.svelte';
   import VoiceButton from '../components/VoiceButton.svelte';
   import { photoToJpeg } from '../photo.js';
   import type {
@@ -58,14 +59,19 @@
   let listening = $state(false);
   let error = $state('');
   let draft = $state<ParsedRecipeDraft | null>(null);
-  let draftNote = $state('');
+  let draftFields = $state<WrittenRecipe>({
+    title: '',
+    servings: 4,
+    ingredients: '',
+    steps: '',
+    note: '',
+  });
 
   $effect(() => {
     void way;
     void step;
     error = '';
     draft = null;
-    draftNote = '';
     window.scrollTo(0, 0);
   });
 
@@ -77,6 +83,7 @@
         written.ingredients.trim() !== '',
         written.steps.trim() !== '',
         true,
+        written.ingredients.trim() !== '' && written.steps.trim() !== '',
       ][step] === true,
   );
 
@@ -119,8 +126,8 @@
     error = '';
     try {
       const parsed = await action();
+      draftFields = await backend.draftFields(parsed.doc);
       draft = parsed;
-      draftNote = parsed.doc.author_note ?? '';
       window.scrollTo(0, 0);
     } catch (err) {
       error = userMessage(err, fallback);
@@ -131,26 +138,14 @@
 
   async function saveDraft(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!draft || busy) return;
-    const currentDraft = draft;
-    const cleanedIngredients = currentDraft.doc.ingredients
-      .map((ing) => ({ ...ing, display_text: ing.display_text.trim() }))
-      .filter((ing) => ing.display_text !== '');
-    const cleanedSteps = currentDraft.doc.steps
-      .map((s) => ({ ...s, instruction: s.instruction.trim() }))
-      .filter((s) => s.instruction !== '')
-      .map((s, idx) => ({ ...s, step_number: idx + 1 }));
-
-    const docToSave = {
-      ...currentDraft.doc,
-      title: currentDraft.doc.title.trim(),
-      author_note: draftNote.trim() ? draftNote.trim() : null,
-      ingredients: cleanedIngredients,
-      steps: cleanedSteps,
-    };
-
-    await save('Los datos de la receta no son válidos. Revísalos antes de guardar.', () =>
-      backend.saveRecipe(docToSave, currentDraft.source_type, currentDraft.extraction_engine),
+    if (!draft || busy || listening) return;
+    const { doc, source_type, extraction_engine } = draft;
+    await save('No se ha podido guardar. Revisa los ingredientes y los pasos.', async () =>
+      backend.saveRecipe(
+        await backend.rebuildDraft($state.snapshot(draftFields), doc),
+        source_type,
+        extraction_engine,
+      ),
     );
   }
 
@@ -158,7 +153,8 @@
     event.preventDefault();
     if (busy || listening || !canContinue) return;
     if (way === 'write') {
-      if (step < WRITE_STEPS - 1) onGo('write', step + 1);
+      // Tras las preguntas viene el repaso.
+      if (step < WRITE_STEPS) onGo('write', step + 1);
       else void save(NOT_UNDERSTOOD, () => backend.saveWrittenRecipe(written, null));
     } else if (way === 'web') {
       void previewParsed('No hemos encontrado una receta en esa página.', () =>
@@ -200,7 +196,7 @@
       </li>
     </ul>
   {:else if way === 'speak' && voice}
-    <DictateRecipe {voice} {step} onGo={(next) => onGo('speak', next)} {onSaved} />
+    <DictateRecipe {backend} {voice} {step} onGo={(next) => onGo('speak', next)} {onSaved} />
   {:else if way === 'photo' && step === 0}
     {#if !backend.recognizePhoto}
       <h1>Lectura de fotos no disponible aquí</h1>
@@ -237,50 +233,7 @@
   {:else if draft}
     <form class="page" onsubmit={saveDraft}>
       <h1>Revisa la receta antes de guardar</h1>
-      <p class="lead">
-        {Math.round(draft.nutrition.kcal)} kcal por ración{draft.nutrition.dietary_badges.length > 0
-          ? ` · ${draft.nutrition.dietary_badges.join(' · ')}`
-          : ''}
-      </p>
-
-      <div class="field">
-        <label for="d-title">Nombre del plato</label>
-        <input id="d-title" type="text" required maxlength="140" bind:value={draft.doc.title} />
-      </div>
-
-      <PeopleStepper
-        value={draft.doc.servings_base}
-        onChange={(n) => {
-          if (draft) draft = { ...draft, doc: { ...draft.doc, servings_base: n } };
-        }}
-      />
-
-      <div class="field">
-        <h2>Ingredientes</h2>
-        {#each draft.doc.ingredients as ing (ing.id)}
-          <input
-            type="text"
-            aria-label={`Ingrediente ${ing.display_text}`}
-            bind:value={ing.display_text}
-          />
-        {/each}
-      </div>
-
-      <div class="field">
-        <h2>Pasos</h2>
-        {#each draft.doc.steps as stepItem (stepItem.step_number)}
-          <textarea
-            rows="2"
-            aria-label={`Paso ${stepItem.step_number}`}
-            bind:value={stepItem.instruction}
-          ></textarea>
-        {/each}
-      </div>
-
-      <div class="field">
-        <label for="d-note">Truco (si tiene)</label>
-        <textarea id="d-note" rows="2" bind:value={draftNote}></textarea>
-      </div>
+      <RecipeFields {backend} {voice} fresh bind:fields={draftFields} bind:dictating={listening} />
 
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 
@@ -302,7 +255,9 @@
   {:else}
     <form class="page" onsubmit={submit}>
       {#if way === 'write'}
-        <p class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
+        {#if step < WRITE_STEPS}
+          <p class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
+        {/if}
         {#if step === 0}
           <div class="field">
             <h1><label for="w-title">¿Cómo se llama el plato?</label></h1>
@@ -362,10 +317,10 @@
             />
             {/if}
           </div>
-        {:else}
+        {:else if step === 4}
           <div class="field">
             <h1><label for="w-note">¿Tiene algún truco?</label></h1>
-            <p class="lead">Si no tiene, guárdala sin más.</p>
+            <p class="lead">Si no tiene, sigue sin más.</p>
             <textarea id="w-note" rows="3" bind:value={written.note}></textarea>
             {#if voice}
               <VoiceButton
@@ -377,6 +332,9 @@
             />
             {/if}
           </div>
+        {:else}
+          <h1>¿Está bien?</h1>
+          <RecipeFields {backend} {voice} fresh bind:fields={written} bind:dictating={listening} />
         {/if}
       {:else if way === 'web'}
         <div class="field">
@@ -420,7 +378,7 @@
       >
         {#if busy}
           Un momento…
-        {:else if way === 'write' && step < WRITE_STEPS - 1}
+        {:else if way === 'write' && step < WRITE_STEPS}
           Siguiente
         {:else if way === 'write'}
           Guardar la receta

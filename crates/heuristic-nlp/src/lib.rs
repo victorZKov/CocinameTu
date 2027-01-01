@@ -4,10 +4,14 @@
 )]
 
 mod dictation;
+mod review;
 mod written;
 
 pub use dictation::{
     arrange_dictation, review_marks, tidy_dictation, ArrangedDictation, TidyDictation,
+};
+pub use review::{
+    apply_suggestions, review_recipe, tidy_recipe, RecipeReview, Suggestion, SuggestionPlace,
 };
 pub use written::{build_written_recipe, WrittenRecipe};
 
