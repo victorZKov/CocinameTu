@@ -11,6 +11,25 @@ pub const DEFAULT_RRF_K: f64 = 60.0;
 /// Similitud coseno mínima para que un candidato vectorial entre en el ranking híbrido RRF.
 pub const DEFAULT_MIN_VECTOR_COSINE_SIMILARITY: f64 = 0.18;
 
+/// Pesos BM25 por columna de `recipes_fts` (orden de `migrations.sql`):
+/// 0. `recipe_id` (`UNINDEXED`): `0.0`
+/// 1. `title`: `5.0`
+/// 2. `ingredients_text`: `2.5`
+/// 3. `author_note`: `1.5`
+/// 4. `tags_text`: `1.0`
+pub const RECIPES_FTS_BM25_WEIGHT_RECIPE_ID: f64 = 0.0;
+pub const RECIPES_FTS_BM25_WEIGHT_TITLE: f64 = 5.0;
+pub const RECIPES_FTS_BM25_WEIGHT_INGREDIENTS: f64 = 2.5;
+pub const RECIPES_FTS_BM25_WEIGHT_AUTHOR_NOTE: f64 = 1.5;
+pub const RECIPES_FTS_BM25_WEIGHT_TAGS: f64 = 1.0;
+
+/// Expresión SQL `bm25(recipes_fts, ...)` compartida por todas las consultas FTS5 de recetas.
+pub fn recipes_fts_bm25_sql() -> String {
+    format!(
+        "bm25(recipes_fts, {RECIPES_FTS_BM25_WEIGHT_RECIPE_ID:.1}, {RECIPES_FTS_BM25_WEIGHT_TITLE:.1}, {RECIPES_FTS_BM25_WEIGHT_INGREDIENTS:.1}, {RECIPES_FTS_BM25_WEIGHT_AUTHOR_NOTE:.1}, {RECIPES_FTS_BM25_WEIGHT_TAGS:.1})"
+    )
+}
+
 /// Resultado de búsqueda puramente vectorial (`recipes_vec`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorSearchHit {
