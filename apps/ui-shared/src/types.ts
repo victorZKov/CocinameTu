@@ -371,7 +371,13 @@ export interface RecetarioBackend {
   writtenFields(recipeId: string): Promise<WrittenRecipe>;
   /** Guarda una receta escrita a mano; con `recipeId`, corrige esa receta. */
   saveWrittenRecipe(fields: WrittenRecipe, recipeId: string | null): Promise<RecipeCardItem>;
+  /** Actualiza una receta existente con un `RecipeDocV1` completo, archivando la versión anterior. */
+  updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem>;
   deleteRecipe(recipeId: string): Promise<void>;
+  /** Fija o borra la valoración familiar (1..5 estrellas) de una receta. */
+  setFamilyRating(recipeId: string, rating: number | null): Promise<RecipeCardItem>;
+  /** Suma 1 al contador de veces que se ha cocinado esta receta. */
+  markCooked(recipeId: string): Promise<RecipeCardItem>;
   /** Menú del móvil para enviar un texto. Ausente donde no existe. */
   shareText?(text: string): Promise<void>;
   /** Menú del móvil para guardar o enviar un archivo. Ausente donde se puede descargar. */

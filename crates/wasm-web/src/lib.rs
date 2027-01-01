@@ -68,6 +68,9 @@ pub enum WasmWebError {
         "la receta «{existing_title}» ya existe con cambios y falta elegir qué hacer con ella"
     )]
     ImportConflictUnresolved { existing_title: String },
+
+    #[error("valor inválido para family_rating ({0}): debe estar entre 1 y 5")]
+    InvalidRating(u8),
 }
 
 impl From<serde_json::Error> for WasmWebError {
@@ -213,6 +216,25 @@ pub fn build_recipe_card_json_core(
     doc.validate()?;
     let catalog = sharing::catalog_index(catalog_json)?;
     let card = sharing::build_card(&doc, None, None, None, &catalog)?;
+    Ok(serde_json::to_string(&card)?)
+}
+
+/// Fija o limpia la valoración familiar (`1..=5`) sobre una tarjeta `RecipeCardItem` en JSON.
+pub fn set_family_rating_core(card_json: &str, rating: Option<u8>) -> Result<String, WasmWebError> {
+    if let Some(value) = rating {
+        if !(1..=5).contains(&value) {
+            return Err(WasmWebError::InvalidRating(value));
+        }
+    }
+    let mut card: sharing::WasmRecipeCard = serde_json::from_str(card_json)?;
+    card.family_rating = rating;
+    Ok(serde_json::to_string(&card)?)
+}
+
+/// Incrementa el contador `times_cooked` de una tarjeta `RecipeCardItem` en JSON.
+pub fn increment_times_cooked_core(card_json: &str) -> Result<String, WasmWebError> {
+    let mut card: sharing::WasmRecipeCard = serde_json::from_str(card_json)?;
+    card.times_cooked = card.times_cooked.saturating_add(1);
     Ok(serde_json::to_string(&card)?)
 }
 
@@ -725,6 +747,16 @@ pub fn wasm_validate_recipe_json(recipe_json: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn wasm_build_recipe_card_json(doc_json: &str, catalog_json: &str) -> Result<String, JsValue> {
     build_recipe_card_json_core(doc_json, catalog_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_set_family_rating(card_json: &str, rating: Option<u8>) -> Result<String, JsValue> {
+    set_family_rating_core(card_json, rating).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_increment_times_cooked(card_json: &str) -> Result<String, JsValue> {
+    increment_times_cooked_core(card_json).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]
@@ -1298,5 +1330,37 @@ mod tests {
             .find(|i| i.canonical_food_id.as_deref() == Some("azucar"))
             .expect("sugar");
         assert_eq!(sugar.normalized_grams, Some(52.0));
+    }
+
+    #[test]
+    fn family_rating_and_times_cooked_update_card_and_validate_range() {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+        let doc = receta("Lentejas", &["300 g de lentejas"]);
+        let card_json =
+            build_recipe_card_json_core(&serde_json::to_string(&doc).expect("doc"), &catalog_json)
+                .expect("card");
+
+        assert!(matches!(
+            set_family_rating_core(&card_json, Some(0)),
+            Err(WasmWebError::InvalidRating(0))
+        ));
+        assert!(matches!(
+            set_family_rating_core(&card_json, Some(6)),
+            Err(WasmWebError::InvalidRating(6))
+        ));
+
+        let rated_json = set_family_rating_core(&card_json, Some(5)).expect("rate 5");
+        let cooked_json = increment_times_cooked_core(&rated_json).expect("cook 1");
+        let cooked_twice_json = increment_times_cooked_core(&cooked_json).expect("cook 2");
+        let final_card: sharing::WasmRecipeCard =
+            serde_json::from_str(&cooked_twice_json).expect("card");
+        assert_eq!(final_card.family_rating, Some(5));
+        assert_eq!(final_card.times_cooked, 2);
+
+        let cleared_json = set_family_rating_core(&cooked_twice_json, None).expect("clear rating");
+        let cleared_card: sharing::WasmRecipeCard =
+            serde_json::from_str(&cleared_json).expect("card");
+        assert_eq!(cleared_card.family_rating, None);
+        assert_eq!(cleared_card.times_cooked, 2);
     }
 }

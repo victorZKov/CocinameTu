@@ -342,6 +342,27 @@
     });
   }
 
+  function rateRecipe(rating: number | null): void {
+    const item = current;
+    if (!item) return;
+    void attempt('No se ha podido guardar la valoración.', async () => {
+      const updated = await backend.setFamilyRating(item.doc.id, rating);
+      recipes = recipes.map((entry) => (entry.doc.id === updated.doc.id ? updated : entry));
+    });
+  }
+
+  async function markCurrentCooked(): Promise<void> {
+    const item = current;
+    if (!item) return;
+    await attempt('No se ha podido apuntar que la cocinaste.', async () => {
+      const updated = await backend.markCooked(item.doc.id);
+      recipes = recipes.map((entry) => (entry.doc.id === updated.doc.id ? updated : entry));
+      notify(
+        `¡Apuntado! Cocinada ${updated.times_cooked} ${updated.times_cooked === 1 ? 'vez' : 'veces'}`,
+      );
+    });
+  }
+
   function received(result: ImportResult): void {
     void attempt('No se ha podido actualizar la lista de recetas.', async () => {
       await refresh();
@@ -363,6 +384,7 @@
         recipe={cookingDoc}
         ingredients={scaled?.ingredients.map((entry) => entry.item.display_text)}
         onSetWakeLock={(enabled) => backend.setCookingWakeLock(enabled)}
+        onMarkCooked={markCurrentCooked}
         onExit={back}
       />
     </main>
@@ -464,6 +486,7 @@
             onEdit={() => current && go({ name: 'edit', id: current.doc.id })}
             onDelete={remove}
             onCook={() => current && go({ name: 'cook', id: current.doc.id })}
+            onRate={rateRecipe}
           />
         {/if}
       </main>

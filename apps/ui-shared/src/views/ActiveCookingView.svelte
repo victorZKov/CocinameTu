@@ -8,6 +8,7 @@
     /** Ingredientes con las cantidades ya ajustadas a las personas elegidas. */
     ingredients?: string[];
     onSetWakeLock: (enabled: boolean) => Promise<boolean>;
+    onMarkCooked?: () => Promise<void> | void;
     onExit: () => void;
   }
 
@@ -18,12 +19,14 @@
     left: number;
   }
 
-  let { recipe, ingredients, onSetWakeLock, onExit }: Props = $props();
+  let { recipe, ingredients, onSetWakeLock, onMarkCooked, onExit }: Props = $props();
 
   // -1: lo que hace falta tener a mano. Después, los pasos. Al final, la despedida.
   let index = $state(-1);
   let clocks = $state<Record<number, Clock>>({});
   let ringing = $state<number | null>(null);
+  let cookedBusy = $state(false);
+  let cookedMarked = $state(false);
 
   let lines = $derived(ingredients ?? recipe.ingredients.map((entry) => entry.display_text));
   let step = $derived(recipe.steps[index] ?? null);
@@ -48,6 +51,7 @@
     }
     clocks = initial;
     index = -1;
+    cookedMarked = false;
   });
 
   $effect(() => {
@@ -122,6 +126,20 @@
     index += delta;
     window.scrollTo(0, 0);
   }
+
+  async function finishAndMarkCooked(): Promise<void> {
+    if (cookedBusy) return;
+    cookedBusy = true;
+    try {
+      if (onMarkCooked && !cookedMarked) {
+        await onMarkCooked();
+        cookedMarked = true;
+      }
+      onExit();
+    } finally {
+      cookedBusy = false;
+    }
+  }
 </script>
 
 <section class="cook" aria-label="Cocinar paso a paso">
@@ -184,9 +202,23 @@
 
   <footer>
     {#if finished}
-      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onExit}>
-        Terminar
-      </button>
+      {#if onMarkCooked && !cookedMarked}
+        <button
+          type="button"
+          class="btn-pill btn-primary-tangerine main-action"
+          disabled={cookedBusy}
+          onclick={() => void finishAndMarkCooked()}
+        >
+          {cookedBusy ? 'Apuntando…' : '¡Hecho! Apuntar que la cociné'}
+        </button>
+        <button type="button" class="btn-pill btn-plain wide" onclick={onExit}>
+          Salir sin apuntar
+        </button>
+      {:else}
+        <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onExit}>
+          Terminar
+        </button>
+      {/if}
     {:else}
       <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => move(1)}>
         {#if index < 0}

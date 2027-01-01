@@ -97,8 +97,20 @@ export class TauriIpcBackend implements RecetarioBackend {
     return invoke<RecipeCardItem>('cmd_save_written_recipe', { fields, recipeId });
   }
 
+  updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem> {
+    return invoke<RecipeCardItem>('cmd_update_recipe', { doc: recipe });
+  }
+
   async deleteRecipe(recipeId: string): Promise<void> {
     await invoke<null>('cmd_delete_recipe', { recipeId });
+  }
+
+  setFamilyRating(recipeId: string, rating: number | null): Promise<RecipeCardItem> {
+    return invoke<RecipeCardItem>('cmd_set_family_rating', { recipeId, rating });
+  }
+
+  markCooked(recipeId: string): Promise<RecipeCardItem> {
+    return invoke<RecipeCardItem>('cmd_mark_cooked', { recipeId });
   }
 
   async listRecipes(): Promise<RecipeCardItem[]> {
