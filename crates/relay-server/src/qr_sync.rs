@@ -598,6 +598,16 @@ pub async fn handle_create_qr_session(
     };
     QrSyncHub::purge_expired(&mut guard);
 
+    // Un identificador en uso no se vuelve a registrar: sustituir la sesión cambiaría la clave
+    // pública que descarga el móvil y dejaría sin aviso al navegador que espera en `/stream`.
+    if guard.contains_key(&session_id) {
+        return json_error(
+            StatusCode::CONFLICT,
+            "qr_session_already_exists",
+            "ya hay una sesión QR activa con ese identificador",
+        );
+    }
+
     let (tx, _rx) = watch::channel(QrSessionLifecycle::Pending);
     let expires_at = Instant::now() + state.qr_hub.qr_ttl;
     guard.insert(

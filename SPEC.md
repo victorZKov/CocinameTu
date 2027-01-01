@@ -429,7 +429,7 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 ## 10. Arquitectura Web `cocinametu.es` y Emparejamiento QR Post-Cuántico
 
 1. **Sin cuentas en servidor ni contraseñas en la nube (Zero-Knowledge Pairing):**
-   * El navegador (`wasm-web`) genera en RAM un par efímero **`X-Wing` (`X25519 + ML-KEM-768`, `pk_web` de `1.216` B)**, registra `{ session_id, pk_web }` en `POST /v1/qr/session` (en memoria del relay con `TTL = 120 s` y rate-limiting por IP) y se suscribe a `GET /v1/qr/session/{id}/stream` (SSE / streaming de estado).
+   * El navegador (`wasm-web`) genera en RAM un par efímero **`X-Wing` (`X25519 + ML-KEM-768`, `pk_web` de `1.216` B)**, registra `{ session_id, pk_web }` en `POST /v1/qr/session` (en memoria del relay con `TTL = 120 s` y rate-limiting por IP; un `session_id` que ya tiene una sesión activa recibe `409 qr_session_already_exists`) y se suscribe a `GET /v1/qr/session/{id}/stream` (SSE / streaming de estado).
    * Para máxima velocidad de escaneo y baja densidad visual, el código QR codifica exclusivamente:
      `cocinametu://pair?s={session_id}&h={base64url(blake3_256(pk_web))}&c={base64url(secreto)}`
    * `c` es un secreto aleatorio de 128 bits que el navegador genera para cada sesión. Solo se muestra en pantalla, dentro del QR: el navegador no lo envía en ninguna petición y el relay no lo recibe. Un QR sin `c` (formato anterior) se rechaza.
