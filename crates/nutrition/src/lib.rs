@@ -23,6 +23,14 @@ pub const ML_PER_PIZCA: f64 = 0.5;
 pub const ML_PER_CHORRITO: f64 = 10.0;
 pub const ML_PER_CHORRO: f64 = 25.0;
 
+/// Pesos máximos razonables por unidad de porción/pieza pequeña para evitar usar el peso de la pieza entera.
+pub const MAX_GRAMS_PER_DIENTE: f64 = 15.0;
+pub const MAX_GRAMS_PER_SOBRE: f64 = 30.0;
+pub const MAX_GRAMS_PER_HOJA: f64 = 15.0;
+pub const MAX_GRAMS_PER_RAMA: f64 = 40.0;
+pub const MAX_GRAMS_PER_REBANADA: f64 = 60.0;
+pub const MAX_GRAMS_PER_LONCHA: f64 = 40.0;
+
 /// Errores tipados y serializables del motor nutricional.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
@@ -212,7 +220,12 @@ pub fn convert_to_grams(
         }
         Some(MeasureUnit::Chorrito) => quantity * ML_PER_CHORRITO * density,
         Some(MeasureUnit::Chorro) => quantity * ML_PER_CHORRO * density,
-        Some(MeasureUnit::Diente) => quantity * unit_weight.unwrap_or(5.0),
+        Some(MeasureUnit::Diente) => {
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_DIENTE)
+                    .unwrap_or(5.0)
+        }
         Some(MeasureUnit::Cabeza) => {
             // Una cabeza de ajos equivale a ~9 dientes (45g); para lechuga/col usa su peso unitario
             let base = match food.map(|f| f.food_id.as_str()) {
@@ -221,12 +234,42 @@ pub fn convert_to_grams(
             };
             quantity * base
         }
-        Some(MeasureUnit::Sobre) => quantity * unit_weight.unwrap_or(16.0),
-        Some(MeasureUnit::Hoja) => quantity * unit_weight.unwrap_or(0.5),
-        Some(MeasureUnit::Rama) => quantity * unit_weight.unwrap_or(3.0),
+        Some(MeasureUnit::Sobre) => {
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_SOBRE)
+                    .unwrap_or(16.0)
+        }
+        Some(MeasureUnit::Hoja) => {
+            let default_leaf = if food.is_some_and(|f| f.culinary_role == CulinaryRole::Vegetable) {
+                10.0
+            } else {
+                0.5
+            };
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_HOJA)
+                    .unwrap_or(default_leaf)
+        }
+        Some(MeasureUnit::Rama) => {
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_RAMA)
+                    .unwrap_or(3.0)
+        }
         Some(MeasureUnit::Lata) => quantity * unit_weight.unwrap_or(120.0),
-        Some(MeasureUnit::Rebanada) => quantity * unit_weight.unwrap_or(30.0),
-        Some(MeasureUnit::Loncha) => quantity * unit_weight.unwrap_or(20.0),
+        Some(MeasureUnit::Rebanada) => {
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_REBANADA)
+                    .unwrap_or(30.0)
+        }
+        Some(MeasureUnit::Loncha) => {
+            quantity
+                * unit_weight
+                    .filter(|w| *w <= MAX_GRAMS_PER_LONCHA)
+                    .unwrap_or(20.0)
+        }
         Some(MeasureUnit::Filete) => quantity * unit_weight.unwrap_or(160.0),
         Some(MeasureUnit::Punado) => quantity * 40.0,
         Some(MeasureUnit::Unidad) | None => {
@@ -1286,5 +1329,29 @@ mod tests {
         let report = analyze_recipe_nutrition(&doc, &catalog).expect("nutrition ok");
         assert_eq!(report.confidence_coverage, 100.0);
         assert!(report.dietary_flags.is_empty());
+    }
+
+    #[test]
+    fn piece_units_stay_below_per_unit_cap_for_whole_catalog() {
+        let catalog = default_food_catalog();
+        let caps = [
+            ("diente", MAX_GRAMS_PER_DIENTE),
+            ("sobre", MAX_GRAMS_PER_SOBRE),
+            ("hoja", MAX_GRAMS_PER_HOJA),
+            ("rama", MAX_GRAMS_PER_RAMA),
+            ("rebanada", MAX_GRAMS_PER_REBANADA),
+            ("loncha", MAX_GRAMS_PER_LONCHA),
+        ];
+
+        for entry in &catalog {
+            for (unit, cap) in caps {
+                let grams = convert_to_grams(1.0, Some(unit), Some(entry)).expect("convert ok");
+                assert!(
+                    grams <= cap,
+                    "1 {unit} de '{}' dio {grams} g > máximo {cap} g",
+                    entry.food_id
+                );
+            }
+        }
     }
 }
