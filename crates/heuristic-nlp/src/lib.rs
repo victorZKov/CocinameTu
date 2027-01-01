@@ -36,13 +36,17 @@ pub enum HeuristicNlpError {
 }
 
 struct CompiledPatterns {
+    servings_full: Regex,
     servings_prefix: Regex,
     servings_suffix: Regex,
     servings_words: Regex,
     step_numbered: Regex,
     inline_steps_split: Regex,
     temp_degrees: Regex,
-    time_hour_and_half: Regex,
+    time_hour_fraction: Regex,
+    time_quarter_hours: Regex,
+    time_media_hora: Regex,
+    time_una_hora: Regex,
     time_range_min: Regex,
     time_hours: Regex,
     time_minutes: Regex,
@@ -56,6 +60,9 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
     let res = CACHE.get_or_init(|| {
         let build = || -> Result<CompiledPatterns, regex::Error> {
             Ok(CompiledPatterns {
+                servings_full: Regex::new(
+                    r"(?i)\b(?:para|raciones|comensales|porciones)\s*:?\s*(\d{1,2})(?:\s*[-a]\s*\d{1,2})?\s*(?:personas|pers\.?|comensales|raciones|porciones|pax)\b",
+                )?,
                 servings_prefix: Regex::new(
                     r"(?i)\b(?:para|raciones|comensales|porciones|personas)\s*:?\s*(\d{1,2})\b",
                 )?,
@@ -66,16 +73,25 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                     r"(?i)\b(?:para\s+)?(dos|tres|cuatro|cinco|seis|siete|ocho|diez|doce)\s+(?:personas|comensales|raciones)\b",
                 )?,
                 step_numbered: Regex::new(
-                    r"(?i)^\s*(?:paso\s*)?(\d{1,2})\s*[.)\-:]\s+(.+)$",
+                    r"(?i)^\s*(?:paso\s*)?(\d{1,2})\s*(?:[.)\-:]\s+(.+)|[.)](\p{L}.*))$",
                 )?,
                 inline_steps_split: Regex::new(
                     r"(?:^|\s+)\d{1,2}[.)]\s+",
                 )?,
                 temp_degrees: Regex::new(
-                    r"(?i)\b(\d{2,3})\s*(?:º\s*c|°\s*c|ºc|°c|o\s*c\b|º|°|grados(?:\s*cent[ií]grados|\s*celsius)?)",
+                    r"(?i)\b(\d{2,3})\s*((?:º|°)\s*[cf]\b|o\s*[cf]\b|grados\s*(?:cent[ií]grados|celsius|fahrenheit|f\b)|[º°]|grados|f\b)",
                 )?,
-                time_hour_and_half: Regex::new(
-                    r"(?i)\b(\d+|una)\s*(?:horas?|hrs?|h)\s+y\s+media\b",
+                time_hour_fraction: Regex::new(
+                    r"(?i)\b(?:(\d+|una)\s+)?(?:horas?|hrs?|h)\s+(y\s+media|y\s+cuarto|menos\s+cuarto)\b",
+                )?,
+                time_quarter_hours: Regex::new(
+                    r"(?i)\b(?:(\d+|un|uno|una|dos|tres|cuatro)\s+)?cuartos?\s+de\s+hora\b",
+                )?,
+                time_media_hora: Regex::new(
+                    r"(?i)\bmedia\s+hora\b",
+                )?,
+                time_una_hora: Regex::new(
+                    r"(?i)\buna\s+hora\b",
                 )?,
                 time_range_min: Regex::new(
                     r"(?i)\b(\d{1,3})\s*(?:[-–a]|y)\s*(\d{1,3})\s*(?:minutos?|mins?|min\.?)\b",
@@ -93,7 +109,7 @@ fn patterns() -> Result<&'static CompiledPatterns, HeuristicNlpError> {
                     r"^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s]{2,35})\s*[:\-–]\s*(\d.*)$",
                 )?,
                 attached_qty_unit: Regex::new(
-                    r"(?i)^(\d+(?:[.,']\d+)?|\d+\s*/\s*\d+)([a-zA-Z]+\.?)(?:\s+(.*))?$",
+                    r"(?i)^(\d+(?:[.,']\d+)*|\d+\s*/\s*\d+)([a-zA-Z]+\.?)(?:\s+(.*))?$",
                 )?,
             })
         };
@@ -280,7 +296,7 @@ pub fn parse_ocr_recipe(
                         raw_ingredient_lines.extend(split_inline_ingredients(&trailing));
                     }
                     ParseSection::Steps => {
-                        raw_step_lines.extend(split_step_chunks(&trailing, pat));
+                        raw_step_lines.push(trailing);
                     }
                     ParseSection::Header => {}
                 }
@@ -288,8 +304,8 @@ pub fn parse_ocr_recipe(
             continue;
         }
 
-        // 3. Línea exclusivamente de comensales ("Para 4 personas")
-        if is_servings_only_line(line, pat) {
+        // 3. Línea exclusivamente de comensales ("Para 4 personas") — nunca descartar dentro de pasos
+        if section != ParseSection::Steps && is_servings_only_line(line, pat) {
             continue;
         }
 
@@ -314,22 +330,30 @@ pub fn parse_ocr_recipe(
                     || (starts_with_cooking_verb(line) && line.split_whitespace().count() >= 6)
                 {
                     section = ParseSection::Steps;
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
+                } else if is_ingredient_subsection_header(line, catalog, pat) {
+                    // `RecipeDocV1` no modela subsecciones de ingredientes sin migración de esquema;
+                    // se descarta la cabecera para no emitirla como ingrediente sin alimento.
+                    continue;
                 } else {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 }
             }
             ParseSection::Steps => {
-                raw_step_lines.extend(split_step_chunks(line, pat));
+                raw_step_lines.push(line.to_string());
             }
             ParseSection::Header => {
                 if looks_like_numbered_step(line, pat) || starts_with_cooking_verb(line) {
                     section = ParseSection::Steps;
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
+                } else if is_ingredient_subsection_header(line, catalog, pat) {
+                    // Subsección detectada antes de los ingredientes: activar sección y descartar cabecera.
+                    section = ParseSection::Ingredients;
+                    continue;
                 } else if looks_like_clear_ingredient(line, catalog, pat) {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 } else if line.split_whitespace().count() >= 7 {
-                    raw_step_lines.extend(split_step_chunks(line, pat));
+                    raw_step_lines.push(line.to_string());
                 } else {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 }
@@ -350,7 +374,8 @@ pub fn parse_ocr_recipe(
         ingredients = rescue_ingredients_from_prose(&cleaned_text, catalog);
     }
 
-    let steps = build_steps(&raw_step_lines, pat);
+    let merged_step_lines = merge_step_continuation_lines(&raw_step_lines, pat);
+    let steps = build_steps(&merged_step_lines, pat);
 
     if ingredients.is_empty() && steps.is_empty() {
         return Err(HeuristicNlpError::UnparseableRecipe);
@@ -381,7 +406,11 @@ pub fn parse_ocr_recipe(
     let flavors = infer_flavor_profile(&ingredients, catalog);
     let category = infer_dish_category(&final_title, &ingredients, &final_steps, catalog);
     let (prep_minutes, cook_minutes) = estimate_prep_and_cook_minutes(&ingredients, &final_steps);
-    let difficulty = infer_difficulty(&ingredients, &final_steps, prep_minutes + cook_minutes);
+    let difficulty = infer_difficulty(
+        &ingredients,
+        &final_steps,
+        prep_minutes.saturating_add(cook_minutes),
+    );
 
     let doc = RecipeDocV1 {
         schema_version: RECIPE_SCHEMA_VERSION_V1,
@@ -485,6 +514,26 @@ fn extract_author_note_line(line: &str) -> Option<String> {
     }
 }
 
+/// Al leer una foto se pierde o cambia alguna letra ("Preparació:"). Una línea de una sola palabra larga
+/// que se diferencia en una o dos letras de una cabecera es esa cabecera.
+fn is_misread_header(norm_line: &str, header: &str) -> bool {
+    let word = norm_line.trim_end_matches(|c: char| !c.is_alphanumeric());
+    if header.len() < 11 || header.contains(' ') || word.contains(char::is_whitespace) {
+        return false;
+    }
+    let target: Vec<char> = header.chars().collect();
+    let mut row: Vec<usize> = (0..=target.len()).collect();
+    for (i, a) in word.chars().enumerate() {
+        let mut next = vec![i + 1];
+        for (j, b) in target.iter().enumerate() {
+            let change = row[j] + usize::from(a != *b);
+            next.push(change.min(row[j + 1] + 1).min(next[j] + 1));
+        }
+        row = next;
+    }
+    row.last().is_some_and(|distance| *distance <= 2)
+}
+
 fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
     let stripped = strip_leading_bullet(line);
     let norm = normalize_search_text(stripped);
@@ -522,6 +571,14 @@ fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
         }
     }
 
+    let misread = |h: &str| is_misread_header(&norm, h);
+    if step_headers.into_iter().any(misread) {
+        return Some((ParseSection::Steps, String::new()));
+    }
+    if ing_headers.into_iter().any(misread) {
+        return Some((ParseSection::Ingredients, String::new()));
+    }
+
     for h in step_headers {
         if norm == h {
             return Some((ParseSection::Steps, String::new()));
@@ -536,7 +593,7 @@ fn detect_section_header(line: &str) -> Option<(ParseSection, String)> {
     None
 }
 
-fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
+fn extract_servings_in_line(line: &str, pat: &CompiledPatterns) -> Option<u8> {
     let parse_clamped = |s: &str| -> Option<u8> {
         let v: u8 = s.parse().ok()?;
         if (1..=100).contains(&v) {
@@ -546,21 +603,21 @@ fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
         }
     };
 
-    if let Some(cap) = pat.servings_suffix.captures(text) {
+    if let Some(cap) = pat.servings_suffix.captures(line) {
         if let Some(m) = cap.get(1) {
             if let Some(v) = parse_clamped(m.as_str()) {
                 return Some(v);
             }
         }
     }
-    if let Some(cap) = pat.servings_prefix.captures(text) {
+    if let Some(cap) = pat.servings_prefix.captures(line) {
         if let Some(m) = cap.get(1) {
             if let Some(v) = parse_clamped(m.as_str()) {
                 return Some(v);
             }
         }
     }
-    let norm = normalize_search_text(text);
+    let norm = normalize_search_text(line);
     if let Some(cap) = pat.servings_words.captures(&norm) {
         if let Some(m) = cap.get(1) {
             let val = match m.as_str() {
@@ -581,30 +638,25 @@ fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
     None
 }
 
+fn extract_servings(text: &str, pat: &CompiledPatterns) -> Option<u8> {
+    for line in text.lines() {
+        if let Some(v) = extract_servings_in_line(line, pat) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 fn is_servings_only_line(line: &str, pat: &CompiledPatterns) -> bool {
-    let stripped = line.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | ' '));
-    if stripped.split_whitespace().count() > 5 {
+    if extract_servings_in_line(line, pat).is_none() {
         return false;
     }
-    // "Natillas (4 personas)" es el nombre del plato, no una línea de comensales.
-    let first_word = stripped
-        .split_whitespace()
-        .next()
-        .map(normalize_search_text)
-        .unwrap_or_default();
-    let starts_with_servings = first_word.starts_with(|c: char| c.is_ascii_digit())
-        || [
-            "para",
-            "racion",
-            "raciones",
-            "comensales",
-            "personas",
-            "rinde",
-            "salen",
-            "unas",
-        ]
-        .contains(&first_word.as_str());
-    starts_with_servings && extract_servings(stripped, pat).is_some()
+    let cleaned = pat.servings_full.replace_all(line, " ");
+    let cleaned = pat.servings_suffix.replace_all(&cleaned, " ");
+    let cleaned = pat.servings_prefix.replace_all(&cleaned, " ");
+    let norm = normalize_search_text(&cleaned);
+    let cleaned_words = pat.servings_words.replace_all(&norm, " ");
+    !cleaned_words.chars().any(|c| c.is_alphabetic())
 }
 
 fn clean_recipe_title(line: &str, pat: &CompiledPatterns) -> String {
@@ -668,6 +720,41 @@ fn starts_with_cooking_verb(line: &str) -> bool {
         return false;
     }
     COOKING_VERB_PREFIXES.contains(&first_word.as_str())
+}
+
+fn is_ingredient_subsection_header(
+    line: &str,
+    catalog: &FoodCatalogIndex,
+    pat: &CompiledPatterns,
+) -> bool {
+    let stripped = strip_leading_bullet(line).trim();
+    if stripped.is_empty() {
+        return false;
+    }
+
+    let norm = normalize_search_text(stripped.trim_end_matches(':').trim());
+    for prefix in ["para el ", "para la ", "para los ", "para las "] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let word_count = rest.split_whitespace().count();
+            if (1..=2).contains(&word_count) && !rest.chars().any(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(without_colon) = stripped.strip_suffix(':') {
+        let head = without_colon.trim();
+        if head.is_empty() {
+            return true;
+        }
+        let has_digit = head.chars().any(|c| c.is_ascii_digit());
+        let (qty, _, _) = extract_quantity_and_unit(head, pat);
+        if qty.is_none() && !has_digit && catalog.resolve_food(head).is_none() {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn looks_like_clear_ingredient(
@@ -917,7 +1004,10 @@ fn extract_quantity_and_unit(
             parse_spanish_number_token(num_raw),
             MeasureUnit::parse_spanish(unit_raw),
         ) {
-            return (Some(q), Some(u), strip_leading_preposition(tail));
+            let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
+            let (extra_qty, extra_consumed) = consume_trailing_unit_fraction(&tail_tokens);
+            let remainder = strip_leading_preposition(&tail_tokens[extra_consumed..].join(" "));
+            return (Some(q + extra_qty), Some(u), remainder);
         }
     }
 
@@ -929,17 +1019,58 @@ fn extract_quantity_and_unit(
     let (qty, consumed) = parse_leading_quantity(&tokens);
     let rest_tokens = &tokens[consumed..];
 
-    let (unit, unit_consumed) = parse_leading_unit(rest_tokens);
+    let (unit, unit_consumed) = {
+        let direct = parse_leading_unit(rest_tokens);
+        if direct.0.is_some() {
+            direct
+        } else if qty.is_some()
+            && rest_tokens.len() >= 2
+            && normalize_search_text(rest_tokens[0]) == "de"
+        {
+            let after_de = parse_leading_unit(&rest_tokens[1..]);
+            if after_de.0.is_some() {
+                (after_de.0, after_de.1 + 1)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        }
+    };
     let mut final_qty = qty;
     // Si encontró unidad sin número delante ("pizca de sal", "chorrito de AOVE", "vaso de agua")
     if final_qty.is_none() && unit.is_some() {
         final_qty = Some(1.0);
     }
 
-    let food_tokens = &rest_tokens[unit_consumed..];
+    let mut food_tokens = &rest_tokens[unit_consumed..];
+    if unit.is_some() {
+        let (extra_qty, extra_consumed) = consume_trailing_unit_fraction(food_tokens);
+        if extra_consumed > 0 {
+            if let Some(q) = final_qty.as_mut() {
+                *q += extra_qty;
+            }
+            food_tokens = &food_tokens[extra_consumed..];
+        }
+    }
     let remainder = strip_leading_preposition(&food_tokens.join(" "));
 
     (final_qty, unit, remainder)
+}
+
+fn consume_trailing_unit_fraction(tokens: &[&str]) -> (f64, usize) {
+    if tokens.len() >= 2 && normalize_search_text(tokens[0]) == "y" {
+        let second = normalize_search_text(tokens[1]);
+        match second.as_str() {
+            "medio" | "media" => return (0.5, 2),
+            "cuarto" => return (0.25, 2),
+            "un" if tokens.len() >= 3 && normalize_search_text(tokens[2]) == "cuarto" => {
+                return (0.25, 3);
+            }
+            _ => {}
+        }
+    }
+    (0.0, 0)
 }
 
 fn parse_leading_quantity(tokens: &[&str]) -> (Option<f64>, usize) {
@@ -978,6 +1109,18 @@ fn parse_leading_quantity(tokens: &[&str]) -> (Option<f64>, usize) {
         }
         if (first_norm == "una" || first_norm == "1") && second_norm == "docena" {
             return (Some(12.0), 2);
+        }
+        if first_norm == "un" && second_norm == "cuarto" {
+            return (Some(0.25), 2);
+        }
+        if first_norm == "tres" && second_norm == "cuartos" {
+            return (Some(0.75), 2);
+        }
+        if first_norm == "un" && second_norm == "tercio" {
+            return (Some(1.0 / 3.0), 2);
+        }
+        if first_norm == "dos" && second_norm == "tercios" {
+            return (Some(2.0 / 3.0), 2);
         }
         // Número mixto sin "y": "1 1/2 vasos"
         if let (Some(whole), Some(frac)) = (
@@ -1025,7 +1168,7 @@ fn parse_spanish_number_token(raw: &str) -> Option<f64> {
     // Rango numérico en ingrediente ("2-3 dientes de ajo") -> punto medio o límite superior; usamos primero/superior determinista
     if let Some((a, b)) = clean.split_once('-') {
         if let (Ok(va), Ok(vb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-            if va > 0.0 && vb >= va {
+            if va.is_finite() && vb.is_finite() && va > 0.0 && vb >= va {
                 return Some(vb);
             }
         }
@@ -1035,20 +1178,54 @@ fn parse_spanish_number_token(raw: &str) -> Option<f64> {
     if let Some((num_s, den_s)) = clean.split_once('/') {
         let num: f64 = num_s.trim().parse().ok()?;
         let den: f64 = den_s.trim().parse().ok()?;
-        if den > 0.0 && num > 0.0 {
-            return Some(num / den);
+        if num.is_finite() && den.is_finite() && den > 0.0 && num > 0.0 {
+            let ratio = num / den;
+            if ratio.is_finite() {
+                return Some(ratio);
+            }
         }
         return None;
     }
 
-    // Decimal con coma o apóstrofo español ("1,5", "1'5")
-    let normalized = clean.replace([',', '\''], ".");
+    // Separador de miles español ("1.500", "1.250,5") o decimal con coma/apóstrofo ("1,5", "1'5")
+    let normalized = if is_thousands_separated_spanish(clean) {
+        clean.replace('.', "").replace([',', '\''], ".")
+    } else {
+        clean.replace([',', '\''], ".")
+    };
     let val: f64 = normalized.parse().ok()?;
     if val.is_finite() && val > 0.0 {
         Some(val)
     } else {
         None
     }
+}
+
+fn is_thousands_separated_spanish(s: &str) -> bool {
+    let int_part = match s.split_once([',', '\'']) {
+        Some((i, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            i
+        }
+        None => s,
+    };
+    let mut groups = int_part.split('.');
+    let Some(first) = groups.next() else {
+        return false;
+    };
+    if !(1..=3).contains(&first.len())
+        || !first.bytes().all(|b| b.is_ascii_digit())
+        || first.starts_with('0')
+    {
+        return false;
+    }
+    let rest: Vec<&str> = groups.collect();
+    !rest.is_empty()
+        && rest
+            .iter()
+            .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_leading_unit(tokens: &[&str]) -> (Option<MeasureUnit>, usize) {
@@ -1109,6 +1286,60 @@ fn strip_leading_preposition(s: &str) -> String {
     current.to_string()
 }
 
+/// Une líneas de continuación de un mismo paso partido por saltos de línea OCR/PDF y divide pasos en línea.
+fn merge_step_continuation_lines(raw_lines: &[String], pat: &CompiledPatterns) -> Vec<String> {
+    if raw_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let has_numbered = raw_lines
+        .iter()
+        .any(|line| looks_like_numbered_step(strip_leading_bullet(line), pat));
+
+    let mut merged: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for raw in raw_lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if has_numbered {
+            let stripped = strip_leading_bullet(trimmed);
+            if looks_like_numbered_step(stripped, pat) || merged.is_empty() {
+                merged.push(trimmed.to_string());
+            } else if let Some(prev) = merged.last_mut() {
+                prev.push(' ');
+                prev.push_str(trimmed);
+            }
+        } else {
+            let should_join = merged.last().is_some_and(|prev| {
+                let prev_trimmed = prev.trim_end();
+                let ends_sentence = prev_trimmed
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '.' | '!' | '?' | ':'));
+                let has_bullet = strip_leading_bullet(trimmed).len() < trimmed.len();
+                let starts_lower = trimmed.chars().next().is_some_and(char::is_lowercase);
+                !ends_sentence && !has_bullet && starts_lower
+            });
+            if should_join {
+                if let Some(prev) = merged.last_mut() {
+                    prev.push(' ');
+                    prev.push_str(trimmed);
+                }
+            } else {
+                merged.push(trimmed.to_string());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(merged.len());
+    for line in &merged {
+        out.extend(split_step_chunks(line, pat));
+    }
+    out
+}
+
 /// Divide líneas de preparación que puedan contener pasos numerados en línea ("1. Pelar... 2. Hornear...").
 fn split_step_chunks(line: &str, pat: &CompiledPatterns) -> Vec<String> {
     let stripped = strip_leading_bullet(line);
@@ -1136,7 +1367,7 @@ fn split_step_chunks(line: &str, pat: &CompiledPatterns) -> Vec<String> {
     }
 
     if let Some(cap) = pat.step_numbered.captures(stripped) {
-        if let Some(body) = cap.get(2) {
+        if let Some(body) = cap.get(2).or_else(|| cap.get(3)) {
             return vec![body.as_str().trim().to_string()];
         }
     }
@@ -1164,7 +1395,8 @@ fn build_steps(raw_step_lines: &[String], pat: &CompiledPatterns) -> Vec<StepIte
     steps
 }
 
-/// Extrae el tiempo de cocción/reposo en segundos de una instrucción en español.
+/// Extrae el tiempo de cocción/reposo en segundos de una instrucción en español,
+/// sumando todas las duraciones no solapadas encontradas en el paso (con aritmética saturada).
 pub fn parse_timer_seconds(instruction: &str) -> Option<u32> {
     let pat = patterns().ok()?;
     extract_timer_seconds_inner(instruction, pat)
@@ -1174,64 +1406,149 @@ fn extract_timer_seconds(instruction: &str, pat: &CompiledPatterns) -> Option<u3
     extract_timer_seconds_inner(instruction, pat)
 }
 
-fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Option<u32> {
-    let norm = normalize_search_text(instruction);
-    let mut total_seconds = 0_u32;
-    let mut matched_hour_half = false;
-
-    // 1. "1 hora y media" / "una hora y media"
-    if let Some(cap) = pat.time_hour_and_half.captures(instruction) {
-        let h_raw = cap.get(1).map(|m| m.as_str()).unwrap_or("1");
-        let h: u32 = if h_raw.eq_ignore_ascii_case("una") {
-            1
-        } else {
-            h_raw.parse().unwrap_or(1)
-        };
-        total_seconds = total_seconds.saturating_add(h * 3600 + 1800);
-        matched_hour_half = true;
-    } else if norm.contains("tres cuartos de hora") {
-        total_seconds = total_seconds.saturating_add(2700);
-    } else if norm.contains("un cuarto de hora") || norm.contains("cuarto de hora") {
-        total_seconds = total_seconds.saturating_add(900);
-    } else if norm.contains("media hora") {
-        total_seconds = total_seconds.saturating_add(1800);
-    } else if norm.contains("una hora") && !norm.contains("una hora y") {
-        total_seconds = total_seconds.saturating_add(3600);
+fn mask_spans_in_text(text: &mut String, spans: &[(usize, usize)]) {
+    for &(start, end) in spans {
+        if start <= end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            let spaces = " ".repeat(end - start);
+            text.replace_range(start..end, &spaces);
+        }
     }
+}
 
-    // 2. Horas numéricas ("2 horas", "1,5 h") si no se capturó ya como "hora y media"
-    if !matched_hour_half {
-        for cap in pat.time_hours.captures_iter(instruction) {
-            if let Some(m) = cap.get(1) {
-                if let Some(hours) = parse_spanish_number_token(m.as_str()) {
-                    let secs = (hours * 3600.0).round() as u32;
-                    total_seconds = total_seconds.saturating_add(secs);
-                }
+fn parse_hm_dot_notation(token: &str) -> Option<u32> {
+    let (hh_str, mm_str) = token.split_once('.')?;
+    if mm_str.len() != 2 || !mm_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hh = hh_str.parse::<u32>().ok()?;
+    let mm = mm_str.parse::<u32>().ok()?;
+    if mm >= 60 {
+        return None;
+    }
+    Some(
+        hh.saturating_mul(3600)
+            .saturating_add(mm.saturating_mul(60)),
+    )
+}
+
+fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Option<u32> {
+    let mut working = instruction.to_string();
+    let mut total_seconds = 0_u32;
+
+    // 1. "(N|una)? hora(s) y media | y cuarto | menos cuarto"
+    let mut matched_spans = Vec::new();
+    for cap in pat.time_hour_fraction.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let h: u32 = match cap.get(1).map(|m| m.as_str()) {
+            None => 1,
+            Some(s) if s.eq_ignore_ascii_case("una") => 1,
+            Some(s) => s.parse().unwrap_or(1),
+        };
+        let suffix = cap
+            .get(2)
+            .map(|m| m.as_str().to_lowercase())
+            .unwrap_or_default();
+        let base = h.saturating_mul(3600);
+        let secs = if suffix.contains("media") {
+            base.saturating_add(1800)
+        } else if suffix.contains("menos") {
+            base.saturating_sub(900)
+        } else {
+            base.saturating_add(900)
+        };
+        total_seconds = total_seconds.saturating_add(secs);
+        matched_spans.push((full.start(), full.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 2. "(N|tres|un)? cuarto(s) de hora"
+    matched_spans.clear();
+    for cap in pat.time_quarter_hours.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        let count: u32 = match cap.get(1).map(|m| m.as_str().to_lowercase()).as_deref() {
+            None | Some("un" | "uno" | "una") => 1,
+            Some("dos") => 2,
+            Some("tres") => 3,
+            Some("cuatro") => 4,
+            Some(num) => num.parse().unwrap_or(1),
+        };
+        total_seconds = total_seconds.saturating_add(count.saturating_mul(900));
+        matched_spans.push((full.start(), full.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 3. "media hora" y "una hora"
+    matched_spans.clear();
+    for m in pat.time_media_hora.find_iter(&working) {
+        total_seconds = total_seconds.saturating_add(1800);
+        matched_spans.push((m.start(), m.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    matched_spans.clear();
+    for m in pat.time_una_hora.find_iter(&working) {
+        total_seconds = total_seconds.saturating_add(3600);
+        matched_spans.push((m.start(), m.end()));
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 4. Horas numéricas ("2 horas", "1,5 h", "1.30 h")
+    matched_spans.clear();
+    for cap in pat.time_hours.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        if let Some(m) = cap.get(1) {
+            if let Some(secs) = parse_hm_dot_notation(m.as_str()) {
+                total_seconds = total_seconds.saturating_add(secs);
+                matched_spans.push((full.start(), full.end()));
+            } else if let Some(hours) = parse_spanish_number_token(m.as_str()) {
+                let secs = (hours * 3600.0).round() as u32;
+                total_seconds = total_seconds.saturating_add(secs);
+                matched_spans.push((full.start(), full.end()));
             }
         }
     }
+    mask_spans_in_text(&mut working, &matched_spans);
 
-    // 3. Rangos de minutos ("20-25 min", "25 a 30 minutos") -> límite superior
-    if let Some(cap) = pat.time_range_min.captures(instruction) {
+    // 5. Rangos de minutos ("20-25 min", "25 a 30 minutos") -> límite superior
+    matched_spans.clear();
+    for cap in pat.time_range_min.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
         let upper = cap
             .get(2)
             .and_then(|m| m.as_str().parse::<u32>().ok())
             .unwrap_or(0);
         if upper > 0 {
-            total_seconds = total_seconds.saturating_add(upper * 60);
+            total_seconds = total_seconds.saturating_add(upper.saturating_mul(60));
+            matched_spans.push((full.start(), full.end()));
         }
-    } else {
-        for cap in pat.time_minutes.captures_iter(instruction) {
-            if let Some(m) = cap.get(1) {
-                if let Ok(mins) = m.as_str().parse::<u32>() {
-                    total_seconds = total_seconds.saturating_add(mins * 60);
-                }
+    }
+    mask_spans_in_text(&mut working, &matched_spans);
+
+    // 6. Minutos individuales ("10 minutos", "30min")
+    matched_spans.clear();
+    for cap in pat.time_minutes.captures_iter(&working) {
+        let Some(full) = cap.get(0) else {
+            continue;
+        };
+        if let Some(m) = cap.get(1) {
+            if let Ok(mins) = m.as_str().parse::<u32>() {
+                total_seconds = total_seconds.saturating_add(mins.saturating_mul(60));
+                matched_spans.push((full.start(), full.end()));
             }
         }
     }
+    mask_spans_in_text(&mut working, &matched_spans);
 
-    // 4. Segundos explícitos ("30 segundos", "45 seg")
-    for cap in pat.time_seconds.captures_iter(instruction) {
+    // 7. Segundos explícitos ("30 segundos", "45 seg")
+    for cap in pat.time_seconds.captures_iter(&working) {
         if let Some(m) = cap.get(1) {
             if let Ok(secs) = m.as_str().parse::<u32>() {
                 total_seconds = total_seconds.saturating_add(secs);
@@ -1249,9 +1566,22 @@ fn extract_timer_seconds_inner(instruction: &str, pat: &CompiledPatterns) -> Opt
 fn extract_temperature_celsius(instruction: &str, pat: &CompiledPatterns) -> Option<u16> {
     for cap in pat.temp_degrees.captures_iter(instruction) {
         if let Some(m) = cap.get(1) {
-            if let Ok(temp) = m.as_str().parse::<u16>() {
-                if (30..=350).contains(&temp) {
-                    return Some(temp);
+            if let Ok(raw_temp) = m.as_str().parse::<f64>() {
+                let unit = cap
+                    .get(2)
+                    .map(|u| u.as_str().trim().to_lowercase())
+                    .unwrap_or_default();
+                let is_fahrenheit = unit.contains("fahrenheit") || unit.ends_with('f');
+                let celsius = if is_fahrenheit {
+                    (raw_temp - 32.0) * 5.0 / 9.0
+                } else {
+                    raw_temp
+                };
+                if celsius.is_finite() {
+                    let rounded = celsius.round();
+                    if (30.0..=350.0).contains(&rounded) {
+                        return Some(rounded as u16);
+                    }
                 }
             }
         }
@@ -1364,6 +1694,14 @@ fn infer_flavor_profile(
     profile
 }
 
+fn words_contain_phrase(words: &[&str], phrase: &str) -> bool {
+    let target: Vec<&str> = phrase.split_whitespace().collect();
+    if target.is_empty() || words.len() < target.len() {
+        return false;
+    }
+    words.windows(target.len()).any(|w| w == target.as_slice())
+}
+
 fn infer_dish_category(
     title: &str,
     ingredients: &[IngredientItem],
@@ -1371,20 +1709,101 @@ fn infer_dish_category(
     catalog: &FoodCatalogIndex,
 ) -> DishCategory {
     let norm_title = normalize_search_text(title);
+    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
 
-    // 1. Bebidas
+    // 0. Reglas específicas de dos o más palabras para desambiguar cabeceras polisémicas
+    // ("cóctel de" + marisco, "crema pastelera", "crema de" + licor, "flan de" + verdura,
+    // "tostadas francesas", "huevos batidos", "arroz caldoso").
+    for savory_cocktail in [
+        "coctel de gambas",
+        "coctel de gamba",
+        "coctel de langostinos",
+        "coctel de langostino",
+        "coctel de marisco",
+        "coctel de mariscos",
+        "coctel de cangrejo",
+        "coctel de aguacate",
+        "coctel de salmon",
+        "coctel de pulpo",
+    ] {
+        if words_contain_phrase(&title_words, savory_cocktail) {
+            return DishCategory::Starter;
+        }
+    }
+
+    for savory_flan in [
+        "flan de verdura",
+        "flan de verduras",
+        "flan de calabacin",
+        "flan de espinacas",
+        "flan de esparragos",
+        "flan de puerros",
+        "flan de setas",
+        "flan de coliflor",
+        "flan de zanahoria",
+        "flan de berenjena",
+        "flan de pescado",
+    ] {
+        if words_contain_phrase(&title_words, savory_flan) {
+            return DishCategory::Starter;
+        }
+    }
+
+    for cream_liquor in [
+        "crema de orujo",
+        "crema de whisky",
+        "crema de aguardiente",
+        "crema de licor",
+        "crema de ron",
+        "crema de anis",
+    ] {
+        if words_contain_phrase(&title_words, cream_liquor) {
+            return DishCategory::Drink;
+        }
+    }
+
+    for dessert_phrase in [
+        "crema pastelera",
+        "crema catalana",
+        "tostada francesa",
+        "tostadas francesas",
+    ] {
+        if words_contain_phrase(&title_words, dessert_phrase) {
+            return DishCategory::Dessert;
+        }
+    }
+
+    for main_phrase in [
+        "arroz caldoso",
+        "arroces caldosos",
+        "huevo batido",
+        "huevos batidos",
+    ] {
+        if words_contain_phrase(&title_words, main_phrase) {
+            return DishCategory::Main;
+        }
+    }
+
+    // 1. Bebidas (comparación por palabra/frase completa sobre el título)
     for kw in [
         "sangria",
+        "sangrias",
         "batido",
+        "batidos",
         "limonada",
+        "limonadas",
         "horchata",
+        "horchatas",
         "granizado",
+        "granizados",
         "zumo",
+        "zumos",
         "chocolate a la taza",
         "coctel",
+        "cocteles",
         "agua de valencia",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Drink;
         }
     }
@@ -1392,6 +1811,7 @@ fn infer_dish_category(
     // 2. Salsas
     for kw in [
         "salsa",
+        "salsas",
         "alioli",
         "mayonesa",
         "mahonesa",
@@ -1401,81 +1821,108 @@ fn infer_dish_category(
         "romesco",
         "pesto",
     ] {
-        if norm_title.starts_with(kw) || norm_title.contains(&format!(" {kw} ")) {
-            // Evitar clasificar "Albóndigas en salsa" como Sauce
-            if !norm_title.contains(" en salsa") && !norm_title.contains(" con salsa") {
-                return DishCategory::Sauce;
-            }
+        if words_contain_phrase(&title_words, kw)
+            && !words_contain_phrase(&title_words, "en salsa")
+            && !words_contain_phrase(&title_words, "con salsa")
+        {
+            return DishCategory::Sauce;
         }
     }
 
     // 3. Postres y dulces tradicionales
     for kw in [
         "bizcocho",
+        "bizcochos",
         "tarta",
+        "tartas",
+        "tartaleta",
+        "tartaletas",
         "flan",
+        "flanes",
         "natillas",
         "arroz con leche",
         "torrija",
         "torrijas",
         "magdalena",
+        "magdalenas",
+        "galleta",
         "galletas",
+        "churro",
         "churros",
+        "bunuelo",
         "bunuelos",
-        "crema catalana",
+        "sopaipilla",
+        "sopaipillas",
         "leche frita",
         "brownie",
+        "brownies",
         "mousse",
         "roscon",
+        "roscones",
         "polvoron",
+        "polvorones",
         "mantecado",
+        "mantecados",
         "postre",
+        "postres",
         "peras al vino",
         "manzanas asadas",
         "quesada",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Dessert;
         }
     }
 
     // 4. Sopas, cremas y cuchara fría/caliente líquida
-    if norm_title.starts_with("crema ") && !norm_title.contains("crema catalana") {
+    if title_words.first() == Some(&"crema") {
         return DishCategory::Soup;
     }
     for kw in [
         "sopa",
+        "sopas",
         "crema de",
+        "cremas de",
         "gazpacho",
         "salmorejo",
         "ajoblanco",
         "ajo blanco",
         "caldo",
+        "caldos",
         "consome",
         "pure de",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Soup;
         }
     }
 
     // 5. Entrantes, ensaladas y tapas
     for kw in [
+        "tartar",
+        "tartares",
         "ensalada",
+        "ensaladas",
         "ensaladilla",
+        "croqueta",
         "croquetas",
         "gambas al ajillo",
         "patatas bravas",
         "huevos rellenos",
         "boquerones en vinagre",
         "tosta",
+        "tostas",
+        "tostada",
+        "tostadas",
         "aperitivo",
+        "aperitivos",
         "entrante",
+        "entrantes",
         "escalivada",
         "pulpo a la gallega",
         "pimientos del piquillo rellenos",
     ] {
-        if norm_title.contains(kw) {
+        if words_contain_phrase(&title_words, kw) {
             return DishCategory::Starter;
         }
     }
@@ -1518,7 +1965,10 @@ fn estimate_prep_and_cook_minutes(
     ingredients: &[IngredientItem],
     steps: &[StepItem],
 ) -> (u16, u16) {
-    let total_timer_secs: u32 = steps.iter().filter_map(|s| s.timer_seconds).sum();
+    let total_timer_secs: u32 = steps
+        .iter()
+        .filter_map(|s| s.timer_seconds)
+        .fold(0_u32, u32::saturating_add);
     let cook_minutes = if total_timer_secs > 0 {
         let mins = total_timer_secs.div_ceil(60);
         u16::try_from(mins).unwrap_or(60)
@@ -1526,7 +1976,7 @@ fn estimate_prep_and_cook_minutes(
         0
     };
 
-    let base_prep = (ingredients.len() + steps.len()).clamp(5, 35);
+    let base_prep = ingredients.len().saturating_add(steps.len()).clamp(5, 35);
     let prep_minutes = u16::try_from(base_prep).unwrap_or(10);
     (prep_minutes, cook_minutes)
 }
@@ -1723,5 +2173,208 @@ mod tests {
             .find(|i| i.canonical_food_id.as_deref() == Some("sal"))
             .expect("sal");
         assert_eq!(sal.scaling_mode, ScalingMode::SublinearSpice);
+    }
+
+    #[test]
+    fn ingredient_line_ignores_non_finite_quantities() {
+        let catalog = FoodCatalogIndex::new(vec![]);
+        for line in [
+            "2-inf g de harina",
+            "1-infinity cucharadas de sal",
+            "1e308/0.001 g de sal",
+        ] {
+            let items = parse_ingredient_line(line, &catalog).expect("parse ingredient");
+            assert!(!items.is_empty(), "expected at least one item for {line:?}");
+            for item in &items {
+                assert_eq!(
+                    item.quantity_value, None,
+                    "expected quantity_value=None for {line:?}, got {:?}",
+                    item.quantity_value
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recipe_with_non_finite_quantity_text_validates() {
+        let catalog = FoodCatalogIndex::new(vec![]);
+        let mut ingredients = Vec::new();
+        for line in [
+            "2-inf g de harina",
+            "1-infinity cucharadas de sal",
+            "1e308/0.001 g de sal",
+        ] {
+            ingredients.extend(parse_ingredient_line(line, &catalog).expect("parse ingredient"));
+        }
+        let doc = RecipeDocV1 {
+            schema_version: RECIPE_SCHEMA_VERSION_V1,
+            id: "r-non-finite".to_string(),
+            title: "Caldo".to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 15,
+            cook_minutes: 30,
+            difficulty: Difficulty::Medium,
+            category: DishCategory::Main,
+            flavors: FlavorProfile {
+                sweet: 1,
+                salty: 3,
+                sour: 1,
+                bitter: 0,
+                umami: 4,
+                spicy: 1,
+            },
+            ingredients,
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Hervir.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        };
+        assert!(
+            doc.validate().is_ok(),
+            "validate failed: {:?}",
+            doc.validate()
+        );
+    }
+
+    #[test]
+    fn ranges_and_fractions_keep_their_values() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ajo = parse_ingredient_line("2-3 dientes de ajo", &catalog).expect("parse ajo");
+        assert_eq!(ajo.len(), 1);
+        assert_eq!(ajo[0].quantity_value, Some(3.0));
+
+        let cebolla = parse_ingredient_line("1/2 cebolla", &catalog).expect("parse cebolla");
+        assert_eq!(cebolla.len(), 1);
+        assert_eq!(cebolla[0].quantity_value, Some(0.5));
+    }
+
+    #[test]
+    fn dot_is_thousands_separator() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let qty = |linea: &str| -> Option<f64> {
+            parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0)
+                .quantity_value
+        };
+
+        assert_eq!(qty("1.500 g de patatas"), Some(1500.0));
+        assert_eq!(qty("1.000 g de harina"), Some(1000.0));
+        assert_eq!(qty("2.500 ml de caldo"), Some(2500.0));
+        assert_eq!(qty("1.250,5 g de harina"), Some(1250.5));
+        assert_eq!(qty("1.5 kg de patatas"), Some(1.5));
+        assert_eq!(qty("1,5 kg de patatas"), Some(1.5));
+        assert_eq!(qty("1'5 kg de patatas"), Some(1.5));
+    }
+
+    #[test]
+    fn unit_followed_by_y_medio() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ingrediente = |linea: &str| -> (Option<f64>, Option<String>, Option<f64>) {
+            let item = parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0);
+            (
+                item.quantity_value,
+                item.quantity_unit,
+                item.normalized_grams,
+            )
+        };
+
+        assert_eq!(
+            ingrediente("1 kg y medio de patatas"),
+            (Some(1.5), Some("kg".to_string()), Some(1500.0))
+        );
+        let (qty_leche, unit_leche, grams_leche) = ingrediente("1 litro y medio de leche");
+        assert_eq!(qty_leche, Some(1.5));
+        assert_eq!(unit_leche.as_deref(), Some("l"));
+        assert!(grams_leche.is_some());
+
+        assert_eq!(
+            ingrediente("kilo y medio de mejillones"),
+            (Some(1.5), Some("kg".to_string()), Some(1500.0))
+        );
+        assert_eq!(
+            ingrediente("1 kg y cuarto de harina"),
+            (Some(1.25), Some("kg".to_string()), Some(1250.0))
+        );
+
+        let sal_pimienta =
+            parse_ingredient_line("Sal y pimienta", &catalog).expect("sal y pimienta");
+        assert_eq!(sal_pimienta.len(), 2);
+    }
+
+    #[test]
+    fn fraction_de_unit_keeps_unit() {
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let ingrediente = |linea: &str| -> (Option<f64>, Option<String>, Option<f64>) {
+            let item = parse_ingredient_line(linea, &catalog)
+                .expect("ingrediente")
+                .remove(0);
+            (
+                item.quantity_value,
+                item.quantity_unit,
+                item.normalized_grams,
+            )
+        };
+
+        let (cantidad, unidad, gramos) = ingrediente("3/4 de taza de azúcar");
+        assert_eq!(cantidad, Some(0.75));
+        assert_eq!(unidad.as_deref(), Some("taza"));
+        assert!(gramos.is_some(), "unidad {unidad:?}, gramos {gramos:?}");
+
+        let (cantidad, unidad, _) = ingrediente("1/4 de litro de leche");
+        assert_eq!(cantidad, Some(0.25));
+        assert_eq!(unidad.as_deref(), Some("l"));
+
+        assert_eq!(
+            ingrediente("un cuarto de kilo de harina"),
+            (Some(0.25), Some("kg".to_string()), Some(250.0))
+        );
+
+        let (cantidad, unidad, gramos) = ingrediente("tres cuartos de taza de azúcar");
+        assert_eq!(cantidad, Some(0.75));
+        assert_eq!(unidad.as_deref(), Some("taza"));
+        assert!(gramos.is_some());
+
+        let (cantidad, unidad, _) = ingrediente("un tercio de taza de azúcar");
+        assert!(
+            cantidad.is_some_and(|v| (v - (1.0 / 3.0)).abs() < 1e-6),
+            "cantidad={cantidad:?}"
+        );
+        assert_eq!(unidad.as_deref(), Some("taza"));
+
+        // Regresiones preservadas
+        let (cantidad, unidad, gramos) = ingrediente("1/2 l de leche");
+        assert_eq!(cantidad, Some(0.5));
+        assert_eq!(unidad.as_deref(), Some("l"));
+        assert!(gramos.is_some());
+
+        assert_eq!(
+            ingrediente("medio kilo de harina"),
+            (Some(0.5), Some("kg".to_string()), Some(500.0))
+        );
+    }
+
+    #[test]
+    fn photo_text_with_misread_header_and_glued_numbers_keeps_ingredients_and_steps_apart() {
+        let text =
+            "Arroz con leche\nPara 6 personas\nIngredientes:\n150 g de arroz\n120 g de azúcar\n\
+                    Preparació:\n1. Hervir la leche.\n2. Añadir el arroz y cocer 40 minutos.\n\
+                    3.Echar el azúcar y remover 5 minutos.";
+        let catalog = FoodCatalogIndex::new(default_food_catalog());
+        let parsed = parse_ocr_recipe(text, &catalog);
+        let Ok(parsed) = parsed else {
+            panic!("la receta debería leerse");
+        };
+        assert_eq!(parsed.ingredients.len(), 2);
+        assert_eq!(parsed.steps.len(), 3);
+        assert_eq!(
+            parsed.steps[2].instruction,
+            "Echar el azúcar y remover 5 minutos."
+        );
     }
 }

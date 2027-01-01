@@ -28,6 +28,7 @@ use recetario_domain::{new_uuid_v7, MAX_PUBLIC_HINT_TITLE_CHARS};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use print::is_sha256_hex;
 pub use print::{
     print_file_public_path, HostedCheckoutPrintProvider, LocalEstimatorPrintProvider,
     PrintCheckoutRequest, PrintCheckoutResponse, PrintProvider, PrintProviderError,
@@ -40,11 +41,13 @@ pub use qr_sync::{
 };
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
-    InMemoryBlindStorage, MailboxItemWire, PrintFileKind, PrintOrderRecord, PurgeReport,
-    SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
+    InMemoryBlindStorage, LegacyFilesReport, MailboxItemWire, PrintFileKind, PrintOrderRecord,
+    PurgeReport, SecretHash, ShareMeta, StorageError, StoredMailboxItem, StoredShareBlob,
     DEFAULT_IN_MEMORY_MAX_STORAGE_BYTES, DEFAULT_MAX_STORAGE_BYTES,
 };
-pub use web_static::{GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME};
+pub use web_static::{
+    validate_static_dir, GENERIC_SHARE_OG_DESCRIPTION, GENERIC_SHARE_OG_TITLE, SHARE_OG_SITE_NAME,
+};
 
 /// Límite máximo por blob cifrado según `SPEC.md` §7 y `SHARING_SPEC.md` §3 (5 MiB).
 pub const MAX_ENCRYPTED_BLOB_BYTES: usize = 5 * 1024 * 1024;
@@ -285,12 +288,12 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
                 .get(handle_get_print_file),
         )
         .fallback(web_static::handle_static_or_spa_fallback)
-        .layer(middleware::from_fn(web_static::security_headers_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
         ))
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(middleware::from_fn(web_static::security_headers_middleware))
         .with_state(state)
 }
 
@@ -317,11 +320,13 @@ pub fn spawn_periodic_purge(
                 Ok(Ok(report)) => {
                     if report.removed_anything() || report.failed_removals > 0 {
                         println!(
-                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} bytes liberados, {} borrados fallidos",
+                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} pedidos de imprenta, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
                             report.shares_removed,
                             report.mailbox_items_removed,
                             report.print_orders_removed,
                             report.stale_temp_files_removed,
+                            report.orphan_files_removed,
+                            report.orphan_bytes_freed,
                             report.bytes_freed,
                             report.failed_removals
                         );
@@ -459,10 +464,6 @@ pub fn normalize_public_hint_title(raw: Option<&str>) -> Result<Option<String>, 
 /// pueden compartir directorio en sistemas de ficheros que no las distinguen (macOS, Windows).
 fn mailbox_storage_key(box_id: &str) -> String {
     box_id.to_ascii_lowercase()
-}
-
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 async fn rate_limit_middleware(
@@ -902,6 +903,14 @@ async fn handle_print_checkout(
     State(state): State<RelayAppState>,
     Json(req): Json<PrintCheckoutRequest>,
 ) -> Response {
+    if !is_sha256_hex(&req.interior_pdf_sha256) || !is_sha256_hex(&req.cover_pdf_sha256) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_checkout_spec",
+            "los hashes SHA-256 de interior.pdf y cover.pdf deben ser 64 caracteres hexadecimales",
+        );
+    }
+
     let checkout = match state.print_provider.create_checkout(&req) {
         Ok(checkout) => checkout,
         Err(PrintProviderError::InvalidSpec(msg)) => {
@@ -912,13 +921,6 @@ async fn handle_print_checkout(
         }
     };
 
-    if !is_sha256_hex(&req.interior_pdf_sha256) || !is_sha256_hex(&req.cover_pdf_sha256) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_checkout_spec",
-            "los hashes SHA-256 de interior.pdf y cover.pdf deben ser 64 caracteres hexadecimales",
-        );
-    }
     if !is_safe_identifier(&checkout.order_id) {
         return json_error(
             StatusCode::BAD_GATEWAY,

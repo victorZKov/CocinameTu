@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use recetario_db::{Database, SaveRecipeInput};
 use recetario_domain::{DishCategory, ExtractionEngine, ScalingMode, SourceType, SubstitutionGoal};
-use recetario_heuristic_nlp::parse_ocr_recipe;
+use recetario_heuristic_nlp::{parse_ocr_recipe, parse_step_instruction, parse_timer_seconds};
 use recetario_nutrition::{analyze_recipe_nutrition, suggest_substitutions, FoodCatalogIndex};
 
 struct RecipeFixture {
@@ -788,4 +788,270 @@ fn end_to_end_twenty_spanish_recipes_ocr_nutrition_scaling_and_fts5() {
         .search_recipes_fts("bizcocho limon yogur", 5)
         .expect("fts bizcocho");
     assert_eq!(hits_limon.len(), 1);
+}
+
+#[test]
+fn short_title_with_servings_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Paella de domingo (6 personas)\nIngredientes:\n- 500 g de arroz\n- 1 pollo troceado\n- 2 tomates\nPreparación:\n1. Sofreír el pollo 10 minutos.\n2. Añadir el arroz y cocer 18 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.title, "Paella de domingo");
+    assert_eq!(doc.servings_base, 6);
+}
+
+#[test]
+fn title_para_n_personas_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Lentejas para 4 personas\nIngredientes:\n- 300 g de lentejas\nPreparación:\n1. Cocer 40 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert!(doc.title.starts_with("Lentejas"), "título: {:?}", doc.title);
+    assert_eq!(doc.servings_base, 4);
+}
+
+#[test]
+fn short_step_mentioning_servings_is_kept() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Flan de huevo\nIngredientes:\n- 4 huevos\n- 500 ml de leche\nPreparación:\nBatir los huevos con la leche.\nRepartir en 4 raciones.\nHornear 40 minutos al baño maría.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 3);
+    assert!(doc
+        .steps
+        .iter()
+        .any(|s| s.instruction.contains("4 raciones")));
+}
+
+#[test]
+fn short_titles_with_servings_in_spanish_recipes_suite() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+
+    let cases = [
+        (
+            "Paella valenciana (4 personas)\nIngredientes:\n- 400 g de arroz bomba\n- 300 g de pollo\n- 1 tomate maduro\nPreparación:\n1. Sofreír el pollo 15 min.\n2. Cocer el arroz 18 min.",
+            "Paella valenciana",
+            4,
+        ),
+        (
+            "Tortilla francesa (2 personas)\nIngredientes:\n- 4 huevos\n- 1 cda de AOVE\n- 1 pizca de sal\nPreparación:\n1. Batir los huevos con sal.\n2. Cuajar en sartén 2 min.",
+            "Tortilla francesa",
+            2,
+        ),
+        (
+            "Gazpacho fresco (5 personas)\nPara 5 comensales\nIngredientes:\n- 1 kg de tomates\n- 1 pepino\n- 1 diente de ajo\nPreparación:\n1. Triturar todo 3 min.",
+            "Gazpacho fresco",
+            5,
+        ),
+        (
+            "Pisto manchego\nPara 6 comensales\nIngredientes:\n- 2 calabacines\n- 2 pimientos verdes\n- 3 tomates\nPreparación:\n1. Pochar las verduras 25 min.",
+            "Pisto manchego",
+            6,
+        ),
+    ];
+
+    for (raw, expected_title, expected_servings) in cases {
+        let doc = parse_ocr_recipe(raw, &catalog).expect("receta corta válida");
+        assert_eq!(doc.title, expected_title);
+        assert_eq!(doc.servings_base, expected_servings);
+        assert!(doc.validate().is_ok());
+    }
+}
+
+#[test]
+fn wrapped_numbered_steps_are_joined() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Tortilla de patatas\nIngredientes:\n- 600 g de patatas\n- 5 huevos\n- 1 cebolla\nPreparación:\n1. Pelar las patatas y cortarlas en\nrodajas finas. Freír en abundante\naceite durante 20 minutos.\n2. Batir los huevos y mezclar con\nlas patatas escurridas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 2);
+    assert_eq!(
+        doc.steps[0].instruction,
+        "Pelar las patatas y cortarlas en rodajas finas. Freír en abundante aceite durante 20 minutos."
+    );
+    assert_eq!(doc.steps[0].timer_seconds, Some(1200));
+    assert_eq!(
+        doc.steps[1].instruction,
+        "Batir los huevos y mezclar con las patatas escurridas."
+    );
+}
+
+#[test]
+fn unnumbered_steps_one_per_line_are_not_merged() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Sopa rápida\nIngredientes:\n- 1 l de caldo\n- 2 huevos\nPreparación:\nPoner el caldo a hervir durante 10 minutos.\nBatir los huevos en un cuenco.\nVerter los huevos al caldo y remover 2 minutos.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 3);
+    assert_eq!(doc.steps[0].timer_seconds, Some(600));
+    assert_eq!(doc.steps[2].timer_seconds, Some(120));
+
+    let wrapped = parse_ocr_recipe(
+        "Sopa envuelta\nIngredientes:\n- 1 l de caldo\n- 2 huevos\nPreparación:\nPoner el caldo a hervir en una\ncazuela durante 10 minutos.\nBatir los huevos en un cuenco.",
+        &catalog,
+    )
+    .expect("receta envuelta");
+    assert_eq!(wrapped.steps.len(), 2);
+    assert_eq!(
+        wrapped.steps[0].instruction,
+        "Poner el caldo a hervir en una cazuela durante 10 minutos."
+    );
+    assert_eq!(wrapped.steps[0].timer_seconds, Some(600));
+}
+
+#[test]
+fn sub_headers_are_not_ingredients() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Tarta de queso\nIngredientes:\nPara la base:\n- 200 g de galletas\n- 80 g de mantequilla\nPara la crema:\n- 500 g de queso crema\n- 3 huevos\nPreparación:\n1. Triturar las galletas.",
+        &catalog,
+    )
+    .expect("receta");
+    let textos: Vec<&str> = doc
+        .ingredients
+        .iter()
+        .map(|i| i.display_text.as_str())
+        .collect();
+    assert_eq!(doc.ingredients.len(), 4, "ingredientes: {textos:?}");
+
+    // "Sal: 1 pizca" sigue siendo ingrediente, "Para 4 personas" fija raciones y no entra como ingrediente,
+    // y cabeceras terminadas en ':' sin alimento/cantidad o "Para los/las/el/la ..." se descartan.
+    let doc_extra = parse_ocr_recipe(
+        "Tarta salada\nIngredientes:\nPara 6 personas\nPara el relleno:\n- 200 g de queso crema\n- Sal: 1 pizca\nCobertura:\n- 100 g de harina\nPara las natillas\n- 2 huevos\nPreparación:\n1. Hornear 20 min.",
+        &catalog,
+    )
+    .expect("receta extra");
+    let textos_extra: Vec<&str> = doc_extra
+        .ingredients
+        .iter()
+        .map(|i| i.display_text.as_str())
+        .collect();
+    assert_eq!(doc_extra.servings_base, 6);
+    assert_eq!(
+        doc_extra.ingredients.len(),
+        4,
+        "ingredientes extra: {textos_extra:?}"
+    );
+    assert!(
+        doc_extra
+            .ingredients
+            .iter()
+            .any(|i| i.canonical_food_id.as_deref() == Some("sal") && i.quantity_value == Some(1.0)),
+        "debe conservar 'Sal: 1 pizca' como ingrediente: {:?}",
+        doc_extra.ingredients
+    );
+}
+
+#[test]
+fn huge_hour_and_half_does_not_overflow() {
+    let secs = parse_timer_seconds("Dejar curar 2000000 horas y media");
+    assert_eq!(secs, Some(u32::MAX));
+}
+
+#[test]
+fn sum_of_step_timers_does_not_overflow() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Jamón curado\nIngredientes:\n- 1 kg de sal\nPreparación:\n1. Dejar curar 700000 horas.\n2. Dejar secar 700000 horas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.steps.len(), 2);
+}
+
+#[test]
+fn prep_plus_cook_does_not_overflow() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let doc = parse_ocr_recipe(
+        "Jamón curado\nIngredientes:\n- 1 kg de sal\n- 1 jamon\n- 2 ajos\n- 1 cebolla\n- 2 tomates\n- 1 pimiento\n- 3 huevos\n- 100 g de harina\n- 1 limon\n- 200 g de arroz\n- 1 zanahoria\n- 1 puerro\n- 100 g de azucar\n- 1 l de leche\n- 1 patata\nPreparación:\n1. Dejar curar 1092 horas.",
+        &catalog,
+    )
+    .expect("receta");
+    assert_eq!(doc.cook_minutes, 65_520);
+}
+
+#[test]
+fn durations_without_digits() {
+    assert_eq!(parse_timer_seconds("Cocer hora y media"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer una hora y cuarto"), Some(4500));
+    assert_eq!(parse_timer_seconds("Cocer 3 cuartos de hora"), Some(2700));
+    assert_eq!(parse_timer_seconds("Cocer 1.30 h"), Some(5400));
+    assert_eq!(
+        parse_timer_seconds("Cocer 10 minutos y hornear 20-25 minutos"),
+        Some(2100)
+    );
+
+    // Regresiones preservadas y variantes adicionales
+    assert_eq!(parse_timer_seconds("Cocer 1 hora y media"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer 1 hora y 30 minutos"), Some(5400));
+    assert_eq!(parse_timer_seconds("Hornear 2h 30min"), Some(9000));
+    assert_eq!(
+        parse_timer_seconds("Cocer tres cuartos de hora"),
+        Some(2700)
+    );
+    assert_eq!(
+        parse_timer_seconds("Cocer una hora menos cuarto"),
+        Some(2700)
+    );
+    assert_eq!(parse_timer_seconds("Cocer 1.5 h"), Some(5400));
+    assert_eq!(parse_timer_seconds("Cocer 1,5 h"), Some(5400));
+}
+
+#[test]
+fn fahrenheit_is_converted() {
+    let paso = parse_step_instruction(1, "Hornear a 350°F 30 minutos").expect("paso");
+    assert_eq!(paso.temperature_celsius, Some(177));
+    assert_eq!(paso.timer_seconds, Some(1800));
+
+    let paso_400 = parse_step_instruction(2, "Hornear a 400 °F").expect("paso 400");
+    assert_eq!(paso_400.temperature_celsius, Some(204));
+
+    let paso_f_word =
+        parse_step_instruction(3, "Precalentar a 350 grados Fahrenheit").expect("paso F");
+    assert_eq!(paso_f_word.temperature_celsius, Some(177));
+
+    let paso_c =
+        parse_step_instruction(4, "Hornear a 180 ºC entre 20 y 25 minutos").expect("paso C");
+    assert_eq!(paso_c.temperature_celsius, Some(180));
+    assert_eq!(paso_c.timer_seconds, Some(1500));
+}
+
+#[test]
+fn category_uses_whole_words() {
+    let catalog = FoodCatalogIndex::new(seed_builder::default_food_catalog());
+    let expected_table = [
+        ("Tartar de atún", DishCategory::Starter),
+        ("Cóctel de gambas", DishCategory::Starter),
+        ("Crema pastelera", DishCategory::Dessert),
+        ("Arroz caldoso con bogavante", DishCategory::Main),
+        ("Huevos batidos con jamón", DishCategory::Main),
+        ("Flan de verduras", DishCategory::Starter),
+        ("Sopaipillas", DishCategory::Dessert),
+        ("Crema de orujo", DishCategory::Drink),
+        ("Tostadas francesas", DishCategory::Dessert),
+    ];
+
+    for (titulo, expected) in expected_table {
+        let doc = parse_ocr_recipe(
+            &format!(
+                "{titulo}\nIngredientes:\n- 200 g de atún\n- 1 cebolla\nPreparación:\n1. Mezclar todo."
+            ),
+            &catalog,
+        )
+        .expect("receta");
+        assert_eq!(
+            doc.category, expected,
+            "categoría incorrecta para '{titulo}'"
+        );
+    }
 }

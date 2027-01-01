@@ -39,9 +39,9 @@ pub struct BookPhotoAsset {
     pub recipe_id: String,
     pub width_px: u32,
     pub height_px: u32,
-    /// Bytes opcionales de la imagen (PNG / JPEG) para incrustar en el PDF compilado por Typst.
+    /// Bytes opcionales de la imagen (PNG, JPEG, GIF o WebP — convertido automáticamente a PNG) para incrustar en el PDF compilado por Typst.
     pub image_bytes: Option<Vec<u8>>,
-    /// Extensión o formato (`"png"`, `"jpg"`).
+    /// Extensión o formato informativo (`"png"`, `"jpg"`, `"gif"`, `"webp"`); el compilador detecta el formato real por cabecera.
     pub format_ext: String,
 }
 

@@ -6,10 +6,11 @@
 pub mod remote;
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use recetario_crypto::{
     blake3_256, compress_zstd, decompress_zstd_bounded, decrypt_backup_with_passphrase,
@@ -17,6 +18,7 @@ use recetario_crypto::{
 };
 use recetario_db::{Database, DbError};
 use recetario_domain::new_uuid_v7;
+use rusqlite::{backup::Backup, Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, Header};
 use thiserror::Error;
@@ -25,6 +27,8 @@ pub use remote::{hex_lower, sha256_hex, WebDavBackupClient, WebDavConfig};
 
 /// Límite máximo de extracción de un archivo `.tar.zst` completo (512 MiB).
 pub const MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const TAR_BLOCK_SIZE: usize = 512;
+const TAR_EOF_BLOCKS_BYTES: usize = 2 * TAR_BLOCK_SIZE;
 const SNAPSHOT_FORMAT_VERSION: u8 = 1;
 const ENCRYPTED_BACKUP_PREFIX: &[u8; 8] = b"CMTBAK01";
 
@@ -64,6 +68,12 @@ pub enum BackupError {
 
     #[error("respuesta HTTP inesperada ({status}) en {detail}")]
     RemoteHttpStatus { status: u16, detail: String },
+
+    #[error("la copia de seguridad ({actual} bytes sin comprimir) supera el límite máximo soportado ({max} bytes)")]
+    SnapshotTooLarge { actual: usize, max: usize },
+
+    #[error("la base de datos de destino está en uso o tiene archivos WAL/SHM activos ({0}); ciérrala antes de restaurar por ruta o usa la restauración sobre conexión viva")]
+    DestinationInUse(String),
 }
 
 /// Modo de protección criptográfica local de un snapshot `.tar.zst`.
@@ -115,6 +125,20 @@ pub fn create_snapshot_bytes(
     media_dir: Option<&Path>,
     protection: &BackupProtection,
 ) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
+    create_snapshot_bytes_with_limit(
+        db,
+        media_dir,
+        protection,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn create_snapshot_bytes_with_limit(
+    db: &Database,
+    media_dir: Option<&Path>,
+    protection: &BackupProtection,
+    max_uncompressed_bytes: usize,
+) -> Result<(Vec<u8>, SnapshotManifest), BackupError> {
     let temp_sql_path =
         std::env::temp_dir().join(format!("cocinametu_snap_{}.sqlite", new_uuid_v7()));
     let escaped_path = temp_sql_path.to_string_lossy().replace('\'', "''");
@@ -164,8 +188,31 @@ pub fn create_snapshot_bytes(
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
+    // Calcular el tamaño exacto del archivo tar sin comprimir antes de construirlo
+    let mut estimated_tar_bytes = TAR_EOF_BLOCKS_BYTES
+        .saturating_add(tar_entry_padded_bytes(
+            "manifest.json".len(),
+            manifest_bytes.len(),
+        ))
+        .saturating_add(tar_entry_padded_bytes(
+            "recetario.sqlite".len(),
+            sqlite_bytes.len(),
+        ));
+    for (blob_hash, blob_bytes) in &unique_blobs {
+        let tar_path_len = "media/blobs/".len().saturating_add(blob_hash.len());
+        estimated_tar_bytes = estimated_tar_bytes
+            .saturating_add(tar_entry_padded_bytes(tar_path_len, blob_bytes.len()));
+    }
+
+    if estimated_tar_bytes > max_uncompressed_bytes {
+        return Err(BackupError::SnapshotTooLarge {
+            actual: estimated_tar_bytes,
+            max: max_uncompressed_bytes,
+        });
+    }
+
     // Construir archivo TAR determinista en memoria
-    let mut tar_buffer = Vec::new();
+    let mut tar_buffer = Vec::with_capacity(estimated_tar_bytes);
     {
         let mut tar_builder = Builder::new(&mut tar_buffer);
         append_tar_entry(&mut tar_builder, "manifest.json", &manifest_bytes)?;
@@ -175,6 +222,13 @@ pub fn create_snapshot_bytes(
             append_tar_entry(&mut tar_builder, &tar_path, blob_bytes)?;
         }
         tar_builder.finish()?;
+    }
+
+    if tar_buffer.len() > max_uncompressed_bytes {
+        return Err(BackupError::SnapshotTooLarge {
+            actual: tar_buffer.len(),
+            max: max_uncompressed_bytes,
+        });
     }
 
     let compressed_tar_zst = compress_zstd(&tar_buffer)?;
@@ -187,6 +241,18 @@ pub fn create_snapshot_bytes(
     };
 
     Ok((final_bytes, manifest))
+}
+
+fn tar_entry_padded_bytes(path_len: usize, data_len: usize) -> usize {
+    let long_name_overhead = if path_len > 100 {
+        TAR_BLOCK_SIZE
+            .saturating_add((path_len.saturating_add(1)).div_ceil(TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE)
+    } else {
+        0
+    };
+    long_name_overhead
+        .saturating_add(TAR_BLOCK_SIZE)
+        .saturating_add(data_len.div_ceil(TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE)
 }
 
 /// Exporta atómicamente un snapshot `.tar.zst` (o `.tar.zst.enc`) a disco usando archivo temporal + `fs::rename`
@@ -215,14 +281,18 @@ pub fn export_snapshot_atomic(
     Ok(manifest)
 }
 
-/// Restaura de forma atómica y verificada un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
-/// comprobando todos los hashes `BLAKE3` y `SHA-256` en un directorio de *staging* antes de mover los archivos finales.
-pub fn restore_snapshot_bytes_atomic(
+struct VerifiedSnapshotPayload {
+    manifest: SnapshotManifest,
+    sqlite_bytes: Vec<u8>,
+    blobs: BTreeMap<String, Vec<u8>>,
+    is_encrypted: bool,
+}
+
+fn parse_and_verify_snapshot(
     raw_archive_bytes: &[u8],
-    target_db_path: impl AsRef<Path>,
-    target_media_dir: impl AsRef<Path>,
     passphrase: Option<&str>,
-) -> Result<RestoreReport, BackupError> {
+    max_uncompressed_bytes: usize,
+) -> Result<VerifiedSnapshotPayload, BackupError> {
     let is_encrypted = raw_archive_bytes.get(..8) == Some(ENCRYPTED_BACKUP_PREFIX.as_slice());
     let tar_zst_bytes = if is_encrypted {
         let pwd = passphrase.ok_or(BackupError::PassphraseRequired)?;
@@ -231,7 +301,7 @@ pub fn restore_snapshot_bytes_atomic(
         raw_archive_bytes.to_vec()
     };
 
-    let tar_bytes = decompress_zstd_bounded(&tar_zst_bytes, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES)?;
+    let tar_bytes = decompress_zstd_bounded(&tar_zst_bytes, max_uncompressed_bytes)?;
 
     let mut archive = Archive::new(Cursor::new(tar_bytes));
     let mut manifest_opt: Option<SnapshotManifest> = None;
@@ -308,55 +378,388 @@ pub fn restore_snapshot_bytes_atomic(
         }
     }
 
-    // 3. Escribir primero en staging y validar que SQLite abre y lee correctamente antes de reemplazar destino
-    let dest_db = target_db_path.as_ref();
+    Ok(VerifiedSnapshotPayload {
+        manifest,
+        sqlite_bytes,
+        blobs,
+        is_encrypted,
+    })
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_sqlite_with_sidecars(db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-wal"));
+    let _ = fs::remove_file(sqlite_sidecar_path(db_path, "-shm"));
+}
+
+fn ensure_destination_not_in_use(dest_db: &Path) -> Result<(), BackupError> {
+    let wal_path = sqlite_sidecar_path(dest_db, "-wal");
+    let shm_path = sqlite_sidecar_path(dest_db, "-shm");
+    if wal_path.exists() || shm_path.exists() {
+        return Err(BackupError::DestinationInUse(format!(
+            "existen archivos auxiliares activos junto a '{}'",
+            dest_db.display()
+        )));
+    }
+
+    if dest_db.is_file() {
+        let conn_res = Connection::open_with_flags(
+            dest_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        );
+        match conn_res {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(Duration::ZERO);
+                if let Err(err) = conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK;") {
+                    if is_sqlite_busy_or_locked(&err) {
+                        return Err(BackupError::DestinationInUse(format!(
+                            "otra conexión mantiene bloqueada '{}'",
+                            dest_db.display()
+                        )));
+                    }
+                }
+            }
+            Err(err) if is_sqlite_busy_or_locked(&err) => {
+                return Err(BackupError::DestinationInUse(format!(
+                    "otra conexión mantiene bloqueada '{}'",
+                    dest_db.display()
+                )));
+            }
+            Err(_) => {
+                // Si el archivo no es una base SQLite válida (p. ej. está corrupto), permitimos
+                // sobrescribirlo al restaurar la copia verificada.
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_sqlite_busy_or_locked(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked,
+                ..
+            },
+            _
+        )
+    )
+}
+
+fn stage_and_verify_sqlite(sqlite_bytes: &[u8], staged_db: &Path) -> Result<(), BackupError> {
+    {
+        let mut f = File::create(staged_db)?;
+        f.write_all(sqlite_bytes)?;
+        f.sync_all()?;
+    }
+
+    let check_res = (|| -> Result<(), BackupError> {
+        let check_db = Database::open(staged_db)?;
+        let _ = check_db.list_active_recipes()?;
+        // Limpiar archivos WAL/SHM temporales del staging antes del rename atómico o copia
+        let _ = check_db
+            .connection()
+            .execute_batch("PRAGMA journal_mode = DELETE;");
+        Ok(())
+    })();
+    if let Err(err) = check_res {
+        remove_sqlite_with_sidecars(staged_db);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn append_sibling_suffix(path: &Path, suffix: &str) -> Result<PathBuf, BackupError> {
+    let trimmed = path.components().collect::<PathBuf>();
+    let parent = trimmed.parent().unwrap_or_else(|| Path::new(""));
+    let name = trimmed.file_name().ok_or_else(|| {
+        BackupError::InvalidArchive(format!("ruta de destino inválida: '{}'", path.display()))
+    })?;
+    let mut out_name = OsString::from(name);
+    out_name.push(suffix);
+    Ok(parent.join(out_name))
+}
+
+struct RestoreStagingGuard {
+    staged_db: PathBuf,
+    backup_db: PathBuf,
+    staged_media_dir: PathBuf,
+    backup_media_dir: PathBuf,
+    dest_db: PathBuf,
+    dest_media: PathBuf,
+    had_prior_db: bool,
+    db_swapped: bool,
+    committed: bool,
+}
+
+impl RestoreStagingGuard {
+    fn commit(mut self) {
+        self.committed = true;
+        remove_sqlite_with_sidecars(&self.backup_db);
+        if self.backup_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.backup_media_dir);
+        }
+    }
+}
+
+impl Drop for RestoreStagingGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.backup_media_dir.exists() {
+            if self.dest_media.exists() {
+                let _ = fs::remove_dir_all(&self.dest_media);
+            }
+            let _ = fs::rename(&self.backup_media_dir, &self.dest_media);
+        }
+        if self.db_swapped {
+            if self.had_prior_db && self.backup_db.exists() {
+                let _ = fs::rename(&self.backup_db, &self.dest_db);
+            } else if !self.had_prior_db {
+                remove_sqlite_with_sidecars(&self.dest_db);
+            }
+        }
+        remove_sqlite_with_sidecars(&self.staged_db);
+        remove_sqlite_with_sidecars(&self.backup_db);
+        if self.staged_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.staged_media_dir);
+        }
+        if self.backup_media_dir.exists() {
+            let _ = fs::remove_dir_all(&self.backup_media_dir);
+        }
+    }
+}
+
+fn stage_media_files_to_dir(
+    manifest: &SnapshotManifest,
+    blobs: &BTreeMap<String, Vec<u8>>,
+    staged_media_dir: &Path,
+) -> Result<(), BackupError> {
+    fs::create_dir_all(staged_media_dir)?;
+    for mf in &manifest.media_files {
+        if let Some(blob_data) = blobs.get(&mf.blob_blake3) {
+            let staged_file = staged_media_dir.join(&mf.rel_path);
+            if let Some(parent) = staged_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut f = File::create(&staged_file)?;
+            f.write_all(blob_data)?;
+            f.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// Restaura de forma verificada y reversible un snapshot `.tar.zst` (plano o cifrado con `Argon2id`)
+/// sobre una ruta de base de datos **cerrada**.
+///
+/// Garantías de atomicidad y limpieza:
+/// - Todo el contenido (base SQLite verificada y archivos multimedia) se escribe primero en rutas
+///   provisionales hermanas del destino (`<destino>.staging.<uuid>`), sin tocar `target_db_path` ni
+///   `target_media_dir` mientras pueda fallar la validación o la escritura.
+/// - El reemplazo se ejecuta en dos pasos seguidos y reversibles: primero renombra la base provisional
+///   sobre `target_db_path` (guardando respaldo temporal de la anterior) y después sustituye
+///   `target_media_dir` desde su directorio provisional; si el segundo paso falla, restaura la base
+///   anterior antes de devolver error.
+/// - Un guardián `Drop` elimina siempre los archivos provisionales (`staging`, `-wal`, `-shm` y
+///   respaldos temporales) tanto en caso de éxito como de error.
+///
+/// Precondiciones exigidas al destino (`target_db_path`):
+/// - No deben existir archivos auxiliares activos `<destino>-wal` ni `<destino>-shm`.
+/// - Si el archivo de destino ya existe, debe poder adquirirse un bloqueo exclusivo de SQLite sobre él
+///   (ninguna otra conexión puede tenerlo abierto o bloqueado).
+///
+/// Si alguna precondición no se cumple, devuelve `BackupError::DestinationInUse` sin modificar ni la
+/// base ni los archivos multimedia de destino. Para restaurar con la base abierta en modo WAL, usa
+/// [`restore_snapshot_bytes_into_database`].
+pub fn restore_snapshot_bytes_atomic(
+    raw_archive_bytes: &[u8],
+    target_db_path: impl AsRef<Path>,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+) -> Result<RestoreReport, BackupError> {
+    restore_snapshot_bytes_atomic_with_limit(
+        raw_archive_bytes,
+        target_db_path,
+        target_media_dir,
+        passphrase,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )
+}
+
+pub(crate) fn restore_snapshot_bytes_atomic_with_limit(
+    raw_archive_bytes: &[u8],
+    target_db_path: impl AsRef<Path>,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+    max_uncompressed_bytes: usize,
+) -> Result<RestoreReport, BackupError> {
+    restore_snapshot_bytes_atomic_inner(
+        raw_archive_bytes,
+        target_db_path.as_ref(),
+        target_media_dir.as_ref(),
+        passphrase,
+        max_uncompressed_bytes,
+        || Ok(()),
+    )
+}
+
+fn restore_snapshot_bytes_atomic_inner(
+    raw_archive_bytes: &[u8],
+    dest_db: &Path,
+    dest_media: &Path,
+    passphrase: Option<&str>,
+    max_uncompressed_bytes: usize,
+    before_media_swap: impl FnOnce() -> Result<(), BackupError>,
+) -> Result<RestoreReport, BackupError> {
+    let payload = parse_and_verify_snapshot(raw_archive_bytes, passphrase, max_uncompressed_bytes)?;
+
+    ensure_destination_not_in_use(dest_db)?;
+
     if let Some(parent) = dest_db.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let staged_db = dest_db.with_extension(format!("staging.{}", new_uuid_v7()));
-    {
-        let mut f = File::create(&staged_db)?;
-        f.write_all(&sqlite_bytes)?;
-        f.sync_all()?;
-    }
-
-    // Comprobar apertura limpia de la base restaurada
-    {
-        let check_db = Database::open(&staged_db)?;
-        let _ = check_db.list_active_recipes()?;
-        // Limpiar archivos WAL/SHM temporales del staging antes del rename atómico
-        let _ = check_db
-            .connection()
-            .execute_batch("PRAGMA journal_mode = DELETE;");
-    }
-
-    let dest_media = target_media_dir.as_ref();
-    fs::create_dir_all(dest_media)?;
-    for mf in &manifest.media_files {
-        if let Some(blob_data) = blobs.get(&mf.blob_blake3) {
-            let final_media_path = dest_media.join(&mf.rel_path);
-            if let Some(parent) = final_media_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let tmp_media = final_media_path.with_extension(format!("tmp.{}", new_uuid_v7()));
-            {
-                let mut f = File::create(&tmp_media)?;
-                f.write_all(blob_data)?;
-                f.sync_all()?;
-            }
-            fs::rename(&tmp_media, &final_media_path)?;
+    if let Some(parent) = dest_media.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
         }
     }
 
+    let uuid = new_uuid_v7();
+    let staged_db = append_sibling_suffix(dest_db, &format!(".staging.{uuid}"))?;
+    let backup_db = append_sibling_suffix(dest_db, &format!(".backup.{uuid}"))?;
+    let staged_media_dir = append_sibling_suffix(dest_media, &format!(".staging.{uuid}"))?;
+    let backup_media_dir = append_sibling_suffix(dest_media, &format!(".backup.{uuid}"))?;
+
+    let mut guard = RestoreStagingGuard {
+        staged_db: staged_db.clone(),
+        backup_db: backup_db.clone(),
+        staged_media_dir: staged_media_dir.clone(),
+        backup_media_dir: backup_media_dir.clone(),
+        dest_db: dest_db.to_path_buf(),
+        dest_media: dest_media.to_path_buf(),
+        had_prior_db: false,
+        db_swapped: false,
+        committed: false,
+    };
+
+    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+    stage_media_files_to_dir(&payload.manifest, &payload.blobs, &staged_media_dir)?;
+
+    ensure_destination_not_in_use(dest_db)?;
+
+    if dest_db.is_file() {
+        fs::copy(dest_db, &backup_db)?;
+        guard.had_prior_db = true;
+    }
+
+    // Paso 1: sustituir la base de datos de destino por la base validada en staging
     fs::rename(&staged_db, dest_db)?;
+    guard.db_swapped = true;
+
+    // Paso 2: sustituir los archivos multimedia desde el directorio provisional hermano
+    before_media_swap()?;
+    if dest_media.exists() {
+        fs::rename(dest_media, &backup_media_dir)?;
+    }
+    fs::rename(&staged_media_dir, dest_media)?;
+
+    guard.commit();
 
     Ok(RestoreReport {
-        restored_media_files: manifest.media_files.len(),
-        manifest,
+        restored_media_files: payload.manifest.media_files.len(),
+        manifest: payload.manifest,
         restored_db_path: dest_db.to_path_buf(),
-        was_encrypted: is_encrypted,
+        was_encrypted: payload.is_encrypted,
+    })
+}
+
+/// Restaura un snapshot `.tar.zst` directamente sobre una instancia viva de [`Database`] usando la API
+/// de copia en línea de SQLite (`rusqlite::backup::Backup`), segura con conexiones abiertas y en modo WAL.
+pub fn restore_snapshot_bytes_into_database(
+    raw_archive_bytes: &[u8],
+    target_db: &mut Database,
+    target_media_dir: impl AsRef<Path>,
+    passphrase: Option<&str>,
+) -> Result<RestoreReport, BackupError> {
+    let payload = parse_and_verify_snapshot(
+        raw_archive_bytes,
+        passphrase,
+        MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+    )?;
+
+    let dest_media = target_media_dir.as_ref();
+    if let Some(parent) = dest_media.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let uuid = new_uuid_v7();
+    let staged_db = std::env::temp_dir().join(format!("cocinametu_live_staging_{uuid}.sqlite"));
+    let staged_media_dir = append_sibling_suffix(dest_media, &format!(".staging.{uuid}"))?;
+    let backup_media_dir = append_sibling_suffix(dest_media, &format!(".backup.{uuid}"))?;
+
+    let guard = RestoreStagingGuard {
+        staged_db: staged_db.clone(),
+        backup_db: PathBuf::new(),
+        staged_media_dir: staged_media_dir.clone(),
+        backup_media_dir: backup_media_dir.clone(),
+        dest_db: PathBuf::new(),
+        dest_media: dest_media.to_path_buf(),
+        had_prior_db: false,
+        db_swapped: false,
+        committed: false,
+    };
+
+    stage_and_verify_sqlite(&payload.sqlite_bytes, &staged_db)?;
+    stage_media_files_to_dir(&payload.manifest, &payload.blobs, &staged_media_dir)?;
+
+    {
+        let src_db = Database::open_readonly(&staged_db)?;
+        {
+            let backup = Backup::new(src_db.connection(), target_db.connection_mut())
+                .map_err(DbError::from)?;
+            backup
+                .run_to_completion(100, Duration::from_millis(5), None)
+                .map_err(DbError::from)?;
+        }
+        let _ = target_db
+            .connection()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+    remove_sqlite_with_sidecars(&staged_db);
+
+    if dest_media.exists() {
+        fs::rename(dest_media, &backup_media_dir)?;
+    }
+    fs::rename(&staged_media_dir, dest_media)?;
+
+    guard.commit();
+
+    let restored_db_path = target_db
+        .connection()
+        .path()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_default();
+
+    Ok(RestoreReport {
+        restored_media_files: payload.manifest.media_files.len(),
+        manifest: payload.manifest,
+        restored_db_path,
+        was_encrypted: payload.is_encrypted,
     })
 }
 
@@ -600,5 +1003,604 @@ mod tests {
         assert!(import_cocina_file(&dir.join("no-existe.cocina"), None).is_err());
 
         fs::remove_dir_all(&dir).expect("limpiar");
+    }
+
+    #[test]
+    fn restore_rejects_snapshot_with_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("cry24-restore-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("create dir");
+        let src_db_path = dir.join("src.sqlite");
+        let snapshot_bytes = {
+            let db = Database::open(&src_db_path).expect("open src db");
+            db.connection()
+                .execute_batch(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (99, 0);",
+                )
+                .expect("bump schema version");
+            let (bytes, _) =
+                create_snapshot_bytes(&db, None, &BackupProtection::PlainTarZst).expect("snapshot");
+            bytes
+        };
+
+        // 1. Si no existe destino, devuelve error y no crea la base de destino.
+        let missing_dest_db = dir.join("dest_missing").join("recetario.sqlite");
+        let missing_dest_media = dir.join("dest_missing").join("media");
+        let err = restore_snapshot_bytes_atomic(
+            &snapshot_bytes,
+            &missing_dest_db,
+            &missing_dest_media,
+            None,
+        )
+        .expect_err("must reject newer schema snapshot");
+        assert!(matches!(
+            err,
+            BackupError::Db(DbError::SchemaTooNew { found: 99, .. })
+        ));
+        assert!(!missing_dest_db.exists());
+
+        // 2. Si existe destino con datos, devuelve error y deja la base intacta.
+        let existing_dest_db = dir.join("dest_existing").join("recetario.sqlite");
+        let existing_dest_media = dir.join("dest_existing").join("media");
+        fs::create_dir_all(existing_dest_db.parent().expect("parent")).expect("mkdir");
+        {
+            let mut db = Database::open(&existing_dest_db).expect("open dest");
+            db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                "Receta intacta",
+            )))
+            .expect("save existing recipe");
+        }
+        let original_bytes = fs::read(&existing_dest_db).expect("read original dest");
+        let err2 = restore_snapshot_bytes_atomic(
+            &snapshot_bytes,
+            &existing_dest_db,
+            &existing_dest_media,
+            None,
+        )
+        .expect_err("must reject newer schema snapshot over existing db");
+        assert!(matches!(
+            err2,
+            BackupError::Db(DbError::SchemaTooNew { found: 99, .. })
+        ));
+        assert_eq!(
+            fs::read(&existing_dest_db).expect("read after"),
+            original_bytes
+        );
+        let db_after = Database::open(&existing_dest_db).expect("reopen dest");
+        let recipes_after = db_after.list_active_recipes().expect("list");
+        assert_eq!(recipes_after.len(), 1);
+        assert_eq!(recipes_after[0].doc.title, "Receta intacta");
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn create_snapshot_rejects_content_over_limit() {
+        let dir = std::env::temp_dir().join(format!("cry14-over-{}", new_uuid_v7()));
+        let media_dir = dir.join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        fs::write(media_dir.join("foto.webp"), vec![0xAB_u8; 64 * 1024]).expect("write media");
+
+        let mut db = Database::open_in_memory().expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Arroz caldoso",
+        )))
+        .expect("save recipe");
+
+        let limit = 32 * 1024;
+        let err = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            limit,
+        )
+        .expect_err("must reject snapshot exceeding limit");
+
+        assert!(
+            matches!(
+                err,
+                BackupError::SnapshotTooLarge { actual, max } if max == limit && actual > limit
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn every_created_snapshot_restores() {
+        let dir = std::env::temp_dir().join(format!("cry14-ok-{}", new_uuid_v7()));
+        let media_dir = dir.join("media");
+        fs::create_dir_all(&media_dir).expect("create media dir");
+        let photo_bytes = vec![0x42_u8; 16 * 1024];
+        fs::write(media_dir.join("portada.webp"), &photo_bytes).expect("write media");
+
+        let mut db = Database::open_in_memory().expect("open db");
+        db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Paella valenciana",
+        )))
+        .expect("save recipe");
+
+        // Medir el tamaño exacto del tar sin comprimir y comprobar que el límite justo permite crear y restaurar,
+        // mientras que `exact_tar_len - 1` falla al crear.
+        let (baseline_bytes, _) = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+        )
+        .expect("baseline snapshot");
+        let exact_tar_len =
+            decompress_zstd_bounded(&baseline_bytes, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES)
+                .expect("decompress baseline")
+                .len();
+
+        let err = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            exact_tar_len - 1,
+        )
+        .expect_err("exact_tar_len - 1 must reject");
+        assert!(matches!(
+            err,
+            BackupError::SnapshotTooLarge { actual, max }
+                if actual == exact_tar_len && max == exact_tar_len - 1
+        ));
+
+        let (snapshot_bytes, manifest) = create_snapshot_bytes_with_limit(
+            &db,
+            Some(&media_dir),
+            &BackupProtection::PlainTarZst,
+            exact_tar_len,
+        )
+        .expect("snapshot just within limit must succeed");
+        assert_eq!(manifest.active_recipes_count, 1);
+
+        let dest_db = dir.join("restored").join("recetario.sqlite");
+        let dest_media = dir.join("restored").join("media");
+        let report = restore_snapshot_bytes_atomic_with_limit(
+            &snapshot_bytes,
+            &dest_db,
+            &dest_media,
+            None,
+            exact_tar_len,
+        )
+        .expect("restore with same limit must succeed");
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::read(dest_media.join("portada.webp")).expect("read restored media"),
+            photo_bytes
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_over_open_wal_database_applies_backup_or_fails() {
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        let dir = std::env::temp_dir().join(format!("cry04-wal-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let live_path = dir.join("recetario.sqlite");
+        let mut live = Database::open(&live_path).expect("open live");
+        for i in 0..30 {
+            live.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                "Local {i}"
+            ))))
+            .expect("save local recipe");
+        }
+
+        // Mientras la conexión WAL está abierta, restore_snapshot_bytes_atomic debe fallar sin tocar los datos.
+        let res = restore_snapshot_bytes_atomic(&snap, &live_path, dir.join("media"), None);
+        match res {
+            Ok(_) => {
+                let db2 = Database::open(&live_path).expect("open db2");
+                let titles: Vec<String> = db2
+                    .list_active_recipes()
+                    .expect("list")
+                    .into_iter()
+                    .map(|r| r.doc.title)
+                    .collect();
+                assert_eq!(titles, ["Del backup"]);
+            }
+            Err(err) => {
+                assert!(matches!(err, BackupError::DestinationInUse(_)), "{err:?}");
+                let db2 = Database::open(&live_path).expect("open db2");
+                assert_eq!(
+                    db2.list_active_recipes().expect("list").len(),
+                    30,
+                    "el destino debe conservar sus 30 recetas"
+                );
+                drop(db2);
+                drop(live);
+                let db3 = Database::open(&live_path).expect("open db3");
+                assert_eq!(
+                    db3.list_active_recipes().expect("list").len(),
+                    30,
+                    "tras cerrar la conexión antigua debe conservar sus 30 recetas"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_into_closed_destination_still_works() {
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        let dir = std::env::temp_dir().join(format!("cry04-closed-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let dest_path = dir.join("recetario.sqlite");
+        {
+            let mut old_db = Database::open(&dest_path).expect("open old");
+            for i in 0..5 {
+                old_db
+                    .save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                        "Vieja {i}"
+                    ))))
+                    .expect("save old");
+            }
+        }
+        assert!(!sqlite_sidecar_path(&dest_path, "-wal").exists());
+        assert!(!sqlite_sidecar_path(&dest_path, "-shm").exists());
+
+        let report = restore_snapshot_bytes_atomic(&snap, &dest_path, dir.join("media"), None)
+            .expect("restore into closed destination");
+        assert_eq!(report.manifest.active_recipes_count, 1);
+
+        let reopened = Database::open(&dest_path).expect("reopen");
+        let titles: Vec<String> = reopened
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Del backup"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_with_live_connection_replaces_content() {
+        let dir = std::env::temp_dir().join(format!("cry04-live-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"WEBP-BACKUP").expect("write media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup en vivo",
+        )))
+        .expect("save backup recipe");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let live_path = dir.join("recetario.sqlite");
+        let dest_media = dir.join("media");
+        let mut live = Database::open(&live_path).expect("open live");
+        for i in 0..30 {
+            live.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(&format!(
+                "Local {i}"
+            ))))
+            .expect("save local");
+        }
+
+        let report = restore_snapshot_bytes_into_database(&snap, &mut live, &dest_media, None)
+            .expect("live restore");
+        assert_eq!(report.manifest.active_recipes_count, 1);
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::canonicalize(&report.restored_db_path).expect("canonical restored path"),
+            fs::canonicalize(&live_path).expect("canonical live path")
+        );
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read media"),
+            b"WEBP-BACKUP"
+        );
+
+        let live_titles: Vec<String> = live
+            .list_active_recipes()
+            .expect("list live")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(live_titles, ["Del backup en vivo"]);
+
+        // Una segunda conexión abierta mientras la viva sigue abierta también ve los datos restaurados.
+        let second = Database::open(&live_path).expect("open second");
+        let second_titles: Vec<String> = second
+            .list_active_recipes()
+            .expect("list second")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(second_titles, ["Del backup en vivo"]);
+        drop(second);
+        drop(live);
+
+        // Y tras cerrar la conexión viva, los datos restaurados permanecen.
+        let reopened = Database::open(&live_path).expect("reopen");
+        let reopened_titles: Vec<String> = reopened
+            .list_active_recipes()
+            .expect("list reopened")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(reopened_titles, ["Del backup en vivo"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_restore_leaves_destination_untouched() {
+        let dir = std::env::temp_dir().join(format!("cry23-untouched-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        // Caso 1: fallo al renombrar la base (la ruta de destino es un directorio no vacío)
+        let dest = dir.join("dest1");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        let dest_db = dest.join("recetario.sqlite");
+        fs::create_dir_all(&dest_db).expect("mkdir dest_db");
+        fs::write(dest_db.join("ocupado"), b"x").expect("write marker");
+
+        assert!(
+            restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).is_err(),
+            "la restauración debe fallar si dest_db es un directorio no vacío"
+        );
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read media"),
+            b"ANTIGUA"
+        );
+
+        // Caso 2: fallo en el segundo paso (tras sustituir la base) revierte la base anterior y deja media intacta
+        let dest2 = dir.join("dest2");
+        let dest2_media = dest2.join("media");
+        fs::create_dir_all(&dest2_media).expect("mkdir dest2_media");
+        fs::write(dest2_media.join("cover.webp"), b"ANTIGUA").expect("write old media 2");
+        let dest2_db = dest2.join("recetario.sqlite");
+        {
+            let mut db = Database::open(&dest2_db).expect("open dest2_db");
+            db.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                "Receta original",
+            )))
+            .expect("save original");
+        }
+
+        let err = restore_snapshot_bytes_atomic_inner(
+            &snap,
+            &dest2_db,
+            &dest2_media,
+            None,
+            MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES,
+            || {
+                Err(BackupError::Io(std::io::Error::other(
+                    "fallo simulado al sustituir media",
+                )))
+            },
+        )
+        .expect_err("must fail on step 2");
+        assert!(matches!(err, BackupError::Io(_)));
+        assert_eq!(
+            fs::read(dest2_media.join("cover.webp")).expect("read media 2"),
+            b"ANTIGUA"
+        );
+        let db2 = Database::open(&dest2_db).expect("reopen dest2_db");
+        let titles: Vec<String> = db2
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta original"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_restore_removes_staging_files() {
+        let dir = std::env::temp_dir().join(format!("cry23-clean-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Del backup",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        let dest_db = dest.join("recetario.sqlite");
+        fs::create_dir_all(&dest_db).expect("mkdir dest_db");
+        fs::write(dest_db.join("ocupado"), b"x").expect("write marker");
+
+        assert!(restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).is_err());
+
+        let leftovers: Vec<String> = fs::read_dir(&dest)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("staging") || name.contains("backup"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no deben quedar archivos ni directorios provisionales: {leftovers:?}"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn successful_restore_replaces_media_and_database() {
+        let dir = std::env::temp_dir().join(format!("cry23-ok-{}", new_uuid_v7()));
+        let src_media = dir.join("src_media");
+        fs::create_dir_all(&src_media).expect("mkdir src_media");
+        fs::write(src_media.join("cover.webp"), b"NUEVA").expect("write new media");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Receta restaurada",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, Some(&src_media), &BackupProtection::PlainTarZst)
+                .expect("snapshot");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        fs::create_dir_all(&dest_media).expect("mkdir dest_media");
+        fs::write(dest_media.join("cover.webp"), b"ANTIGUA").expect("write old media");
+        fs::write(dest_media.join("obsoleta.webp"), b"SOBRA").expect("write obsolete media");
+        let dest_db = dest.join("recetario.sqlite");
+        {
+            let mut old_db = Database::open(&dest_db).expect("open old_db");
+            old_db
+                .save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+                    "Receta vieja",
+                )))
+                .expect("save old");
+        }
+
+        let report =
+            restore_snapshot_bytes_atomic(&snap, &dest_db, &dest_media, None).expect("restore ok");
+        assert_eq!(report.restored_media_files, 1);
+        assert_eq!(
+            fs::read(dest_media.join("cover.webp")).expect("read new media"),
+            b"NUEVA"
+        );
+        assert!(!dest_media.join("obsoleta.webp").exists());
+
+        let db = Database::open(&dest_db).expect("open restored db");
+        let titles: Vec<String> = db
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Receta restaurada"]);
+
+        let leftovers: Vec<String> = fs::read_dir(&dest)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("staging") || name.contains("backup"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no deben quedar archivos provisionales tras restauración exitosa: {leftovers:?}"
+        );
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn restore_ignores_wal_and_journal_entries_in_archive() {
+        let dir = std::env::temp_dir().join(format!("srv17-wal-{}", new_uuid_v7()));
+        fs::create_dir_all(&dir).expect("mkdir dir");
+
+        let mut src = Database::open_in_memory().expect("open src");
+        src.save_recipe(&recetario_db::SaveRecipeInput::from_doc(recipe(
+            "Guiso sin WAL externo",
+        )))
+        .expect("save backup");
+        let (snap, _) =
+            create_snapshot_bytes(&src, None, &BackupProtection::PlainTarZst).expect("snapshot");
+
+        // Descomprimir el snapshot válido e inyectar entradas maliciosas `-wal`, `-shm` y `-journal`
+        // (p. ej. un WAL con tamaño de página discordante como en RUSTSEC-2026-0459).
+        let orig_tar =
+            decompress_zstd_bounded(&snap, MAX_BACKUP_ARCHIVE_UNCOMPRESSED_BYTES).expect("unzstd");
+        let mut orig_archive = Archive::new(Cursor::new(orig_tar));
+        let mut tampered_tar = Vec::new();
+        {
+            let mut builder = Builder::new(&mut tampered_tar);
+            for entry_res in orig_archive.entries().expect("entries") {
+                let mut entry = entry_res.expect("entry");
+                let path = entry.path().expect("path").into_owned();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).expect("read entry");
+                append_tar_entry(&mut builder, &path.to_string_lossy(), &data)
+                    .expect("copy tar entry");
+            }
+            append_tar_entry(
+                &mut builder,
+                "recetario.sqlite-wal",
+                b"MALFORMED_WAL_MISMATCHED_PAGE_SIZE_PAYLOAD",
+            )
+            .expect("append wal");
+            append_tar_entry(
+                &mut builder,
+                "recetario.sqlite-journal",
+                b"MALFORMED_ROLLBACK_JOURNAL_PAYLOAD",
+            )
+            .expect("append journal");
+            append_tar_entry(&mut builder, "recetario.sqlite-shm", b"MALFORMED_SHM")
+                .expect("append shm");
+            builder.finish().expect("finish tar");
+        }
+        let tampered_snap = compress_zstd(&tampered_tar).expect("recompress zstd");
+
+        let dest = dir.join("dest");
+        let dest_media = dest.join("media");
+        let dest_db = dest.join("recetario.sqlite");
+
+        restore_snapshot_bytes_atomic(&tampered_snap, &dest_db, &dest_media, None)
+            .expect("restore ignores sidecar sqlite files");
+
+        assert!(dest_db.exists(), "recetario.sqlite debe restaurarse");
+        assert!(
+            !dest.join("recetario.sqlite-wal").exists(),
+            "recetario.sqlite-wal nunca debe escribirse en disco"
+        );
+        assert!(
+            !dest.join("recetario.sqlite-journal").exists(),
+            "recetario.sqlite-journal nunca debe escribirse en disco"
+        );
+        assert!(
+            !dest.join("recetario.sqlite-shm").exists(),
+            "recetario.sqlite-shm nunca debe escribirse en disco"
+        );
+
+        let restored_db = Database::open(&dest_db).expect("open restored db");
+        let titles: Vec<String> = restored_db
+            .list_active_recipes()
+            .expect("list")
+            .into_iter()
+            .map(|r| r.doc.title)
+            .collect();
+        assert_eq!(titles, ["Guiso sin WAL externo"]);
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

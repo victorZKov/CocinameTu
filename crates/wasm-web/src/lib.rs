@@ -16,8 +16,9 @@ use recetario_crypto::{
     SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1,
 };
 use recetario_domain::{
-    new_uuid_v7, normalize_search_text, CulinarySubstitution, DishCategory, DomainError,
-    FoodCatalogEntry, RecipeDocV1, SubstitutionGoal,
+    extract_explicit_filters, new_uuid_v7, normalize_search_text, recipe_matches_filters,
+    CulinarySubstitution, DishCategory, DomainError, FoodCatalogEntry, RecipeDocV1,
+    SubstitutionGoal,
 };
 use recetario_heuristic_nlp::{
     build_written_recipe, parse_ocr_recipe, HeuristicNlpError, WrittenRecipe,
@@ -311,106 +312,115 @@ pub struct WasmSearchOutput {
     pub dietary_flags: Vec<String>,
 }
 
+fn compute_doc_dietary_flags(
+    doc: &RecipeDocV1,
+    catalog: &FoodCatalogIndex,
+) -> Result<Vec<String>, WasmWebError> {
+    let report = analyze_recipe_nutrition(doc, catalog)?;
+    if !report.dietary_flags.is_empty() {
+        return Ok(report.dietary_flags);
+    }
+    let all_foods_known = !doc.ingredients.is_empty()
+        && report
+            .breakdown
+            .iter()
+            .zip(&doc.ingredients)
+            .all(|(contrib, ing)| ing.optional || contrib.canonical_food_id.is_some());
+    if !all_foods_known {
+        return Ok(Vec::new());
+    }
+    let mut flags = Vec::new();
+    if !report.allergens.iter().any(|a| a == "gluten") {
+        flags.push("gluten_free".to_string());
+    }
+    if !report.allergens.iter().any(|a| a == "milk") {
+        flags.push("lactose_free".to_string());
+    }
+    if !report.allergens.iter().any(|a| a == "egg") {
+        flags.push("egg_free".to_string());
+    }
+    Ok(flags)
+}
+
 /// Filtra y puntúa recetas en lenguaje natural español dentro de Rust/Wasm (cero parsing en TypeScript).
 pub fn search_recipes_json_core(
     recipes_json: &str,
     raw_query: &str,
+    catalog_json: &str,
 ) -> Result<String, WasmWebError> {
     let docs: Vec<RecipeDocV1> = serde_json::from_str(recipes_json)?;
-    let norm_q = normalize_search_text(raw_query);
+    let entries: Vec<FoodCatalogEntry> = serde_json::from_str(catalog_json)?;
+    let catalog = FoodCatalogIndex::new(entries);
+    let extracted = extract_explicit_filters(raw_query);
 
-    let mut max_minutes: Option<u16> = None;
-    let words: Vec<&str> = norm_q.split_whitespace().collect();
-    for (idx, w) in words.iter().enumerate() {
-        if (*w == "min" || *w == "minutos") && idx > 0 {
-            if let Ok(m) = words[idx - 1].parse::<u16>() {
-                if raw_query.contains('<')
-                    || norm_q.contains("menos de")
-                    || norm_q.contains("rapido")
-                {
-                    max_minutes = Some(m);
-                }
-            }
-        }
-    }
-
-    let category =
-        if norm_q.contains("cuchara") || norm_q.contains("sopa") || norm_q.contains("guiso") {
-            Some(DishCategory::Soup)
-        } else if norm_q.contains("postre") || norm_q.contains("dulce") {
-            Some(DishCategory::Dessert)
-        } else if norm_q.contains("entrante") || norm_q.contains("tapa") {
-            Some(DishCategory::Starter)
-        } else {
-            None
-        };
-
-    let min_spicy = if norm_q.contains("picante") {
-        Some(1)
-    } else {
-        None
-    };
-    let wants_gf = norm_q.contains("sin gluten");
-    let mut dietary_flags = Vec::new();
-    if wants_gf {
-        dietary_flags.push("gluten_free".to_string());
-    }
-
-    let stop = [
-        "menos", "minutos", "min", "con", "para", "sin", "gluten", "plato", "cuchara", "sopa",
-        "guiso", "postres", "postre", "dulces", "dulce", "caseros", "casero", "toque", "picante",
-        "rapido",
-    ];
-    let tokens: Vec<&str> = words
-        .into_iter()
-        .filter(|w| w.len() >= 3 && !stop.contains(w))
+    let tokens: Vec<&str> = extracted
+        .lexical_query
+        .split_whitespace()
+        .filter(|w| {
+            w.len() >= 3
+                && !matches!(
+                    *w,
+                    "con"
+                        | "del"
+                        | "las"
+                        | "los"
+                        | "para"
+                        | "por"
+                        | "sin"
+                        | "una"
+                        | "unos"
+                        | "unas"
+                )
+        })
         .collect();
 
     let mut matched_ids = Vec::new();
     for doc in &docs {
         let total = doc.prep_minutes.saturating_add(doc.cook_minutes);
-        if let Some(max_m) = max_minutes {
-            if total > max_m {
-                continue;
-            }
-        }
-        if let Some(cat) = category {
-            if doc.category != cat {
-                continue;
-            }
-        }
-        if let Some(sp) = min_spicy {
-            if doc.flavors.spicy < sp {
-                continue;
-            }
-        }
         let ing_joined = doc
             .ingredients
             .iter()
             .map(|i| i.display_text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let haystack = normalize_search_text(&format!(
-            "{} {} {}",
-            doc.title,
-            doc.author_note.as_deref().unwrap_or(""),
-            ing_joined
-        ));
-        if wants_gf && (haystack.contains("harina de trigo") || haystack.contains("pan")) {
+        let ing_norm = normalize_search_text(&ing_joined);
+        let doc_dietary_flags = if extracted.filters.required_dietary_flags.is_empty() {
+            Vec::new()
+        } else {
+            compute_doc_dietary_flags(doc, &catalog)?
+        };
+
+        if !recipe_matches_filters(
+            doc.category,
+            total,
+            &doc.flavors,
+            &doc_dietary_flags,
+            &ing_norm,
+            &extracted.filters,
+        ) {
             continue;
         }
-        if !tokens.is_empty() && !tokens.iter().any(|t| haystack.contains(t)) {
-            continue;
+
+        if !tokens.is_empty() {
+            let haystack = normalize_search_text(&format!(
+                "{} {} {}",
+                doc.title,
+                doc.author_note.as_deref().unwrap_or(""),
+                ing_joined
+            ));
+            if !tokens.iter().any(|t| haystack.contains(t)) {
+                continue;
+            }
         }
         matched_ids.push(doc.id.clone());
     }
 
     let out = WasmSearchOutput {
         matched_ids,
-        max_minutes,
-        category,
-        min_spicy,
-        dietary_flags,
+        max_minutes: extracted.filters.max_total_minutes,
+        category: extracted.filters.category,
+        min_spicy: extracted.filters.min_spicy,
+        dietary_flags: extracted.filters.required_dietary_flags,
     };
     Ok(serde_json::to_string(&out)?)
 }
@@ -743,8 +753,12 @@ pub fn wasm_decode_base64url(encoded: &str) -> Result<Vec<u8>, JsValue> {
 }
 
 #[wasm_bindgen]
-pub fn wasm_search_recipes_json(recipes_json: &str, raw_query: &str) -> Result<String, JsValue> {
-    search_recipes_json_core(recipes_json, raw_query).map_err(|e| to_js_error(&e))
+pub fn wasm_search_recipes_json(
+    recipes_json: &str,
+    raw_query: &str,
+    catalog_json: &str,
+) -> Result<String, JsValue> {
+    search_recipes_json_core(recipes_json, raw_query, catalog_json).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]
@@ -799,4 +813,130 @@ pub fn wasm_open_device_vault(
 #[wasm_bindgen]
 pub fn wasm_destroy_web_session() {
     destroy_web_session_core();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recetario_domain::{
+        new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1,
+        ScalingMode, StepItem,
+    };
+    use seed_builder::default_food_catalog;
+
+    fn receta(titulo: &str, ingredientes: &[&str]) -> RecipeDocV1 {
+        RecipeDocV1 {
+            schema_version: 1,
+            id: new_uuid_v7(),
+            title: titulo.to_string(),
+            author_note: None,
+            servings_base: 4,
+            prep_minutes: 10,
+            cook_minutes: 20,
+            difficulty: Difficulty::Easy,
+            category: DishCategory::Main,
+            flavors: FlavorProfile::default(),
+            ingredients: ingredientes
+                .iter()
+                .map(|texto| IngredientItem {
+                    id: new_uuid_v7(),
+                    display_text: (*texto).to_string(),
+                    canonical_food_id: None,
+                    quantity_value: None,
+                    quantity_unit: None,
+                    normalized_grams: None,
+                    scaling_mode: ScalingMode::Linear,
+                    optional: false,
+                })
+                .collect(),
+            steps: vec![StepItem {
+                step_number: 1,
+                instruction: "Mezclar todo.".to_string(),
+                timer_seconds: None,
+                temperature_celsius: None,
+            }],
+        }
+    }
+
+    fn buscar_web(docs: &[RecipeDocV1], consulta: &str) -> Vec<String> {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+        let salida: serde_json::Value = serde_json::from_str(
+            &search_recipes_json_core(
+                &serde_json::to_string(docs).expect("json"),
+                consulta,
+                &catalog_json,
+            )
+            .expect("búsqueda"),
+        )
+        .expect("salida");
+        let ids: Vec<&str> = salida["matched_ids"]
+            .as_array()
+            .expect("ids")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        docs.iter()
+            .filter(|d| ids.contains(&d.id.as_str()))
+            .map(|d| d.title.clone())
+            .collect()
+    }
+
+    #[test]
+    fn web_search_gluten_free_filter_uses_allergens() {
+        let docs = vec![
+            receta(
+                "Tortilla española",
+                &["4 huevos", "500 g de patatas", "1 cebolla"],
+            ),
+            receta(
+                "Macarrones con tomate",
+                &["300 g de macarrones", "400 g de tomate triturado"],
+            ),
+            receta(
+                "Bizcocho de yogur",
+                &["200 g de harina", "3 huevos", "1 yogur"],
+            ),
+        ];
+        assert_eq!(
+            buscar_web(&docs, "sin gluten"),
+            vec!["Tortilla española".to_string()]
+        );
+    }
+
+    #[test]
+    fn web_search_sweet_paprika_is_not_a_dessert_filter() {
+        let docs = vec![receta(
+            "Pollo al pimentón dulce",
+            &["1 pollo", "1 cucharadita de pimentón dulce"],
+        )];
+        assert_eq!(
+            buscar_web(&docs, "pimenton dulce"),
+            vec!["Pollo al pimentón dulce".to_string()]
+        );
+    }
+
+    #[test]
+    fn web_search_shares_sin_word_boundary_and_category_filters() {
+        let mut flan = receta(
+            "Flan casero",
+            &["500 ml de leche", "4 huevos", "100 g de azúcar"],
+        );
+        flan.category = DishCategory::Dessert;
+        let docs = vec![
+            flan,
+            receta("Ensalada de tomate", &["2 tomates", "1 cebolla"]),
+            receta(
+                "Lentejas estofadas",
+                &["300 g de lentejas", "1 pizca de sal"],
+            ),
+        ];
+        assert_eq!(
+            buscar_web(&docs, "postre sin gluten"),
+            vec!["Flan casero".to_string()]
+        );
+        assert_eq!(
+            buscar_web(&docs, "ensalada sin sal"),
+            vec!["Ensalada de tomate".to_string()]
+        );
+    }
 }

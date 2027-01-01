@@ -29,6 +29,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check Dockerfile image pins and shell pipes (check-dockerfile-pins)
+        run: ./scripts/check-dockerfile-pins.sh
+
       - name: Ensure Rust stable toolchain, components and wasm32 target
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
@@ -40,14 +43,21 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
+      - name: Audit Cargo advisories, licenses, bans and sources (cargo-deny)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -q '^cargo-deny 0\.21\.0$'; then
+            cargo install cargo-deny --locked --version 0.21.0
+          fi
+          cargo deny check advisories licenses bans sources
+
       - name: Check Wasm PQC web bindings (wasm32-unknown-unknown)
-        run: cargo check -p wasm-web --target wasm32-unknown-unknown
+        run: cargo check --locked -p wasm-web --target wasm32-unknown-unknown
 
       - name: Lint workspace (clippy -D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Setup Node.js 22 and enable Corepack pnpm
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -59,8 +69,14 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
 
+      - name: Audit production npm dependencies
+        run: pnpm audit --prod
+
       - name: Typecheck Svelte 5 and TypeScript packages
         run: pnpm check
 
       - name: Build WebAssembly PWA and Tauri frontend bundles
         run: pnpm build
+
+      - name: Lint desktop Tauri binary entrypoint (desktop-wry)
+        run: cargo clippy --locked -p recetario-tauri-app --features desktop-wry --all-targets -- -D warnings

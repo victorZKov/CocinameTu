@@ -9,7 +9,10 @@ pub mod dpi;
 
 use std::str::FromStr;
 
-pub use compiler::{compile_book_pdfs, compute_cover_dimensions, compute_text_block_thickness_mm};
+pub use compiler::{
+    compile_book_pdfs, compile_book_pdfs_with_food_names, compute_cover_dimensions,
+    compute_text_block_thickness_mm,
+};
 pub use curation::{
     curate_book_chapters, BookCurationOptions, CuratableRecipe, CuratedBookPlan,
     SAFE_ASSISTANT_BATCH_CHARS, SAFE_ASSISTANT_BATCH_RECIPES,

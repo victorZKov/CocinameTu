@@ -1,6 +1,8 @@
 //! Importación de recetas compartidas con resolución de duplicados y variantes (`SHARING_SPEC.md` §5),
 //! historial de versiones sustituidas y registro local de enlaces web activos (Canal A).
 
+use std::collections::HashSet;
+
 use recetario_domain::{
     detect_import_conflict, new_uuid_v7, plan_import, ExistingRecipeRef, ImportPlan, RecipeDocV1,
 };
@@ -93,12 +95,14 @@ impl Database {
         input: &SaveRecipeInput,
         resolution: Option<ImportResolution>,
     ) -> Result<ImportOutcome, DbError> {
-        input.doc.validate()?;
-        let conflict = self.detect_import_conflict(&input.doc)?;
+        let mut normalized_input = input.clone();
+        deduplicate_ingredient_ids_within_doc(&mut normalized_input.doc);
+        normalized_input.doc.validate()?;
+        let conflict = self.detect_import_conflict(&normalized_input.doc)?;
 
-        match plan_import(&input.doc, &conflict, resolution) {
+        match plan_import(&normalized_input.doc, &conflict, resolution) {
             ImportPlan::SaveNew { doc } => {
-                let mut to_save = input.clone();
+                let mut to_save = normalized_input;
                 to_save.doc = doc;
                 let tx = self.conn.transaction()?;
                 regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
@@ -121,10 +125,11 @@ impl Database {
                 doc,
                 variant_of_recipe_id,
             } => {
-                let mut to_save = input.clone();
+                let mut to_save = normalized_input;
                 to_save.doc = doc;
                 to_save.variant_of_recipe_id = Some(variant_of_recipe_id);
                 let tx = self.conn.transaction()?;
+                regenerate_colliding_ingredient_ids(&tx, &mut to_save.doc)?;
                 let stored = Self::save_recipe_in_tx(&tx, &to_save)?;
                 tx.commit()?;
                 Ok(ImportOutcome::SavedAsVariant(stored))
@@ -135,11 +140,11 @@ impl Database {
             } => {
                 let Some(existing) = self.get_recipe(&existing_recipe_id)? else {
                     return Err(DbError::ImportConflictUnresolved {
-                        existing_title: input.doc.title.clone(),
+                        existing_title: normalized_input.doc.title.clone(),
                         existing_recipe_id,
                     });
                 };
-                let mut to_save = input.clone();
+                let mut to_save = normalized_input;
                 to_save.doc = doc;
                 // La valoración y el vínculo de variante son datos locales del usuario: se conservan.
                 to_save.family_rating = input.family_rating.or(existing.family_rating);
@@ -380,9 +385,31 @@ impl Database {
     }
 }
 
+fn deduplicate_ingredient_ids_within_doc(doc: &mut RecipeDocV1) {
+    let mut seen = HashSet::with_capacity(doc.ingredients.len());
+    let original_ids: HashSet<String> = doc
+        .ingredients
+        .iter()
+        .map(|ing| ing.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for ingredient in &mut doc.ingredients {
+        if ingredient.id.trim().is_empty() {
+            continue;
+        }
+        if !seen.insert(ingredient.id.clone()) {
+            let mut candidate = new_uuid_v7();
+            while original_ids.contains(&candidate) || !seen.insert(candidate.clone()) {
+                candidate = new_uuid_v7();
+            }
+            ingredient.id = candidate;
+        }
+    }
+}
+
 /// `recipe_ingredients.id` es clave primaria global. Un paquete recibido puede traer identificadores de
-/// ingrediente que ya usa otra receta local (por ejemplo, una copia de la misma receta de origen): esos
-/// identificadores se regeneran para que la inserción no falle.
+/// ingrediente repetidos dentro del propio documento o que ya usa otra receta local (por ejemplo, una
+/// copia de la misma receta de origen): esos identificadores se regeneran para que la inserción no falle.
 fn regenerate_colliding_ingredient_ids(
     tx: &Transaction<'_>,
     doc: &mut RecipeDocV1,
@@ -390,15 +417,34 @@ fn regenerate_colliding_ingredient_ids(
     let mut stmt =
         tx.prepare("SELECT 1 FROM recipe_ingredients WHERE id = ?1 AND recipe_id != ?2 LIMIT 1")?;
     let recipe_id = doc.id.clone();
+    let mut seen = HashSet::with_capacity(doc.ingredients.len());
+    let original_ids: HashSet<String> = doc.ingredients.iter().map(|ing| ing.id.clone()).collect();
+
     for ingredient in &mut doc.ingredients {
-        let collides = stmt
-            .query_row(params![ingredient.id, recipe_id], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()?
-            .is_some();
-        if collides {
-            ingredient.id = new_uuid_v7();
+        let mut needs_new = !seen.insert(ingredient.id.clone());
+        if !needs_new {
+            needs_new = stmt
+                .query_row(params![ingredient.id, recipe_id], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+                .is_some();
+        }
+        if needs_new {
+            loop {
+                let candidate = new_uuid_v7();
+                if original_ids.contains(&candidate) {
+                    continue;
+                }
+                let db_collides = stmt
+                    .query_row(params![candidate, recipe_id], |row| row.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                if !db_collides && seen.insert(candidate.clone()) {
+                    ingredient.id = candidate;
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -836,5 +882,64 @@ mod tests {
         drop(db);
         Database::open(&path).expect("reopen");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_regenerates_duplicate_ingredient_ids_within_doc() {
+        let mut db = Database::open_in_memory().expect("open in memory");
+        let mut doc = croquetas();
+        doc.id = "r-dup".to_string();
+        doc.title = "Caldo con repetidos".to_string();
+        doc.ingredients = vec![
+            IngredientItem {
+                id: "i-same".to_string(),
+                display_text: "2 l de agua".to_string(),
+                canonical_food_id: None,
+                quantity_value: Some(2.0),
+                quantity_unit: Some("l".to_string()),
+                normalized_grams: None,
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            },
+            IngredientItem {
+                id: "i-same".to_string(),
+                display_text: "1 pizca de sal".to_string(),
+                canonical_food_id: None,
+                quantity_value: Some(2.0),
+                quantity_unit: Some("g".to_string()),
+                normalized_grams: Some(2.0),
+                scaling_mode: ScalingMode::Linear,
+                optional: false,
+            },
+        ];
+
+        let mut input = SaveRecipeInput::from_doc(doc);
+        input.source_type = SourceType::Shared;
+
+        // El guardado directo (no importación) debe rechazar ids repetidos con error de dominio claro.
+        let save_err = db
+            .save_recipe(&input)
+            .expect_err("direct save must reject duplicate ingredient ids");
+        assert!(matches!(
+            save_err,
+            DbError::Domain(recetario_domain::DomainError::DuplicateIngredientId { index: 1, .. })
+        ));
+
+        // La importación regenera el id repetido y guarda ambos ingredientes con ids distintos.
+        let outcome = db
+            .import_shared_recipe(&input, None)
+            .expect("import must regenerate duplicate ingredient ids");
+        let stored = outcome.stored_recipe().expect("saved recipe");
+        assert_eq!(stored.doc.ingredients.len(), 2);
+        assert_ne!(stored.doc.ingredients[0].id, stored.doc.ingredients[1].id);
+        assert_eq!(stored.doc.ingredients[0].id, "i-same");
+        assert!(stored.doc.validate().is_ok());
+
+        let loaded = db
+            .get_recipe("r-dup")
+            .expect("query")
+            .expect("recipe exists");
+        assert_eq!(loaded.doc.ingredients.len(), 2);
+        assert_ne!(loaded.doc.ingredients[0].id, loaded.doc.ingredients[1].id);
     }
 }

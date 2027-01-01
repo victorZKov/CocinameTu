@@ -4,12 +4,14 @@
 # Axum (`recetario-relay-server`) en un único binario ligero sin dependencias IA.
 # ==============================================================================
 
-FROM rust:1.93-bookworm AS builder
+# rust:1.93-bookworm
+FROM rust:1.93-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS builder
+
+# node:22.24.0-bookworm-slim
+COPY --from=node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e /usr/local/ /usr/local/
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates gnupg pkg-config \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && apt-get install -y --no-install-recommends ca-certificates pkg-config \
     && corepack enable \
     && rustup target add wasm32-unknown-unknown \
     && rm -rf /var/lib/apt/lists/*
@@ -30,22 +32,26 @@ RUN pnpm install --frozen-lockfile \
     && pnpm --filter @recetario/web-pwa build
 
 # 2. Compilar el micro-servidor ciego en modo release
-RUN cargo build -p recetario-relay-server --release
+RUN cargo build --locked -p recetario-relay-server --release
 
 # ==============================================================================
 # Etapa Runtime Mínima (sin compiladores, usuario sin privilegios)
 # ==============================================================================
-FROM debian:bookworm-slim AS runtime
+# debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin cocinametu \
     && mkdir -p /srv/www /var/lib/cocinametu \
-    && chown -R cocinametu:cocinametu /srv/www /var/lib/cocinametu
+    && chown -R cocinametu:cocinametu /var/lib/cocinametu
 
-COPY --from=builder --chown=cocinametu:cocinametu /build/target/release/recetario-relay-server /usr/local/bin/recetario-relay-server
-COPY --from=builder --chown=cocinametu:cocinametu /build/apps/web-pwa/dist /srv/www
+COPY --from=builder /build/target/release/recetario-relay-server /usr/local/bin/recetario-relay-server
+COPY --from=builder /build/apps/web-pwa/dist /srv/www
+
+RUN chmod 0555 /usr/local/bin/recetario-relay-server \
+    && chmod -R a+rX,go-w /srv/www
 
 # Aquí se monta la carpeta con la aplicación de Android (`docker-compose.yml`).
 RUN mkdir -p /srv/www/descargas

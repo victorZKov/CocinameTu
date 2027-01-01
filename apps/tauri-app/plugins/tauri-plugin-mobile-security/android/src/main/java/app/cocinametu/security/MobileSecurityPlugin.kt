@@ -3,6 +3,7 @@ package app.cocinametu.security
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -72,18 +73,16 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
     private val keyAlias = "cocinametu_vault_aes256"
     private val prefsName = "cocinametu_secure_vault"
 
-    // STRONG con el código del móvil no existe en Android 9 y 10. WEAK incluye también la cara.
-    private val unlockMethods = BiometricManager.Authenticators.BIOMETRIC_WEAK or
-        BiometricManager.Authenticators.DEVICE_CREDENTIAL
     @Volatile
     private var wakeLockActive = false
 
     @Command
     fun status(invoke: Invoke) {
         val manager = BiometricManager.from(activity)
-        val canAuth = manager.canAuthenticate(unlockMethods) == BiometricManager.BIOMETRIC_SUCCESS
+        val authenticators = allowedAuthenticators(Build.VERSION.SDK_INT)
+        val canAuth = manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
         val hasBiometric = manager.canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_WEAK
+            authenticators and BiometricManager.Authenticators.DEVICE_CREDENTIAL.inv()
         ) == BiometricManager.BIOMETRIC_SUCCESS
 
         val ret = JSObject()
@@ -269,9 +268,18 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
             val info = BiometricPrompt.PromptInfo.Builder()
                 .setTitle(title)
                 .setSubtitle(reason)
-                .setAllowedAuthenticators(unlockMethods)
+                .setAllowedAuthenticators(allowedAuthenticators(Build.VERSION.SDK_INT))
                 .build()
             prompt.authenticate(info)
         }
     }
 }
+
+internal fun allowedAuthenticators(sdkInt: Int): Int =
+    if (sdkInt >= Build.VERSION_CODES.R) {
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    } else {
+        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+    }

@@ -3,6 +3,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)
 )]
 
+pub mod native_bridge;
 pub mod orchestrator;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -16,7 +17,11 @@ pub use desktop::{
     SimulatedOnDeviceAssistant,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub use mobile::{map_mobile_error_string, LocalAi, MobileNativeAssistant};
+pub use mobile::{LocalAi, MobileNativeAssistant};
+pub use native_bridge::{
+    map_mobile_error_string, map_native_capability, NativeCapabilityResponse,
+    NativeStructuredIngredient, NativeStructuredRecipe, NativeStructuredStep,
+};
 pub use orchestrator::{
     LocalAiOrchestrator, OrchestratedBookOutlineResult, OrchestratedRecipeResult,
     OrchestratedTipsResult, OrchestratorError,

@@ -87,7 +87,9 @@ CREATE TABLE IF NOT EXISTS food_catalog (
     saturated_fat_g REAL NOT NULL,
     fiber_g REAL NOT NULL,
     sodium_mg REAL NOT NULL,
-    allergens_json TEXT NOT NULL              -- ["gluten", "milk", "egg", "nuts", ...]
+    allergens_json TEXT NOT NULL,             -- ["gluten", "milk", "egg", "nuts", ...]
+    source TEXT NOT NULL DEFAULT '',          -- Ej: 'USDA_FDC'
+    source_ref TEXT NOT NULL DEFAULT ''       -- Ej: 'NDB:04053' o 'FDC:2257044'
 );
 
 CREATE INDEX IF NOT EXISTS idx_food_catalog_role ON food_catalog(culinary_role);
@@ -115,8 +117,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS recipes_fts USING fts5(
     tokenize = 'unicode61 remove_diacritics 2'
 );
 
--- 8. Índice vectorial universal sqlite-vec (reservado para Fase 2 según SPEC.md §4 y §9)
--- CREATE VIRTUAL TABLE recipes_vec USING vec0(recipe_id TEXT PRIMARY KEY, embedding FLOAT[256]);
+-- 8. Tabla vectorial recipes_vec (BLOB IEEE-754 LE de 256 f32) creada en migrations_v2.sql; formato compatible con una futura adopción de sqlite-vec
 
 -- 9. Proyectos de Libros de Recetas
 CREATE TABLE IF NOT EXISTS book_projects (

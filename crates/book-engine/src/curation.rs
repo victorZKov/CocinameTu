@@ -104,15 +104,11 @@ pub fn curate_book_chapters(
                     }
                 }
             }
-            if options.only_with_family_notes
+            !(options.only_with_family_notes
                 && r.doc
                     .author_note
                     .as_deref()
-                    .is_none_or(|n| n.trim().is_empty())
-            {
-                return false;
-            }
-            true
+                    .is_none_or(|n| n.trim().is_empty()))
         })
         .collect();
 

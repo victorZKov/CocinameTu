@@ -244,26 +244,28 @@ fn convert_schema_org_recipe(
         .and_then(|v| parse_recipe_yield(v, rx))
         .unwrap_or(4);
 
-    let mut prep_minutes = node
+    let prep_opt = node
         .get("prepTime")
         .and_then(Value::as_str)
-        .and_then(|s| parse_iso8601_duration_minutes(s, rx))
-        .unwrap_or(0);
-    let mut cook_minutes = node
+        .and_then(|s| parse_iso8601_duration_minutes(s, rx));
+    let cook_opt = node
         .get("cookTime")
         .and_then(Value::as_str)
-        .and_then(|s| parse_iso8601_duration_minutes(s, rx))
-        .unwrap_or(0);
+        .and_then(|s| parse_iso8601_duration_minutes(s, rx));
     let total_opt = node
         .get("totalTime")
         .and_then(Value::as_str)
         .and_then(|s| parse_iso8601_duration_minutes(s, rx));
 
-    if prep_minutes == 0 && cook_minutes == 0 {
-        if let Some(total) = total_opt {
-            cook_minutes = total;
-        }
-    }
+    // Si hay `totalTime` y falta alguno de los otros tiempos, deducirlo con resta saturada;
+    // si solo hay `totalTime`, asignarlo a cocción dejando preparación en 0 para no superar el total.
+    let (mut prep_minutes, mut cook_minutes) = match (prep_opt, cook_opt, total_opt) {
+        (Some(p), Some(c), _) => (p, c),
+        (Some(p), None, Some(total)) => (p, total.saturating_sub(p)),
+        (None, Some(c), Some(total)) => (total.saturating_sub(c), c),
+        (None, None, Some(total)) => (0, total),
+        (p_opt, c_opt, None) => (p_opt.unwrap_or(0), c_opt.unwrap_or(0)),
+    };
 
     let raw_ingredients = extract_schema_ingredients(node);
     let mut ingredients: Vec<IngredientItem> = Vec::new();
@@ -289,16 +291,21 @@ fn convert_schema_org_recipe(
         return Err(ImporterError::MissingInstructions);
     }
 
-    // Si el JSON-LD no incluía `cookTime` ni `totalTime`, inferir desde los temporizadores extraídos en los pasos
-    if cook_minutes == 0 {
-        let step_secs: u32 = steps.iter().filter_map(|s| s.timer_seconds).sum();
-        if step_secs > 0 {
-            cook_minutes = u16::try_from(step_secs.div_ceil(60)).unwrap_or(30);
+    // Solo estimar tiempos cuando no hay `totalTime`, para respetar el total declarado por la receta
+    if total_opt.is_none() {
+        if cook_minutes == 0 {
+            let step_secs: u32 = steps
+                .iter()
+                .filter_map(|s| s.timer_seconds)
+                .fold(0_u32, u32::saturating_add);
+            if step_secs > 0 {
+                cook_minutes = u16::try_from(step_secs.div_ceil(60)).unwrap_or(30);
+            }
         }
-    }
-    if prep_minutes == 0 {
-        let est = (ingredients.len() * 2).clamp(5, 30);
-        prep_minutes = u16::try_from(est).unwrap_or(10);
+        if prep_minutes == 0 {
+            let est = ingredients.len().saturating_mul(2).clamp(5, 30);
+            prep_minutes = u16::try_from(est).unwrap_or(10);
+        }
     }
 
     let explicit_category = node

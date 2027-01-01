@@ -4,6 +4,7 @@
 )]
 
 use std::env;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,15 +13,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use recetario_relay_server::{
-    build_relay_router, spawn_periodic_purge, BlindStorage, FilesystemBlindStorage,
-    HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider,
-    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, DEFAULT_PRINT_FILE_MAX_BYTES,
-    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    build_relay_router, spawn_periodic_purge, validate_static_dir, BlindStorage,
+    FilesystemBlindStorage, HostedCheckoutPrintProvider, InMemoryBlindStorage, IpRateLimiter,
+    LocalEstimatorPrintProvider, PrintProvider, PrintProviderError, QrSyncHub, RelayAppState,
+    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
+    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
 const DEFAULT_SHARE_TTL_DAYS: u32 = 90;
 const DEFAULT_PUBLIC_BASE_URL: &str = "https://cocinametu.es";
+const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 20;
 const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 const BYTES_PER_MIB: usize = 1024 * 1024;
 
@@ -35,6 +38,7 @@ struct RelayConfig {
     print_checkout_base_url: Option<String>,
     print_checkout_merchant_id: Option<String>,
     public_base_url: String,
+    shutdown_timeout: Duration,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -88,10 +92,21 @@ fn load_config() -> Result<RelayConfig, String> {
         Some(megabytes) => megabytes.saturating_mul(BYTES_PER_MIB),
     };
 
+    let shutdown_timeout_secs = match parse_env::<u64>("RELAY_SHUTDOWN_TIMEOUT_SECS")? {
+        None => DEFAULT_SHUTDOWN_TIMEOUT_SECS,
+        Some(0) => return Err("RELAY_SHUTDOWN_TIMEOUT_SECS debe ser mayor que 0".to_string()),
+        Some(secs) => secs,
+    };
+
+    let static_dir = non_empty_env("RELAY_STATIC_DIR").map(PathBuf::from);
+    if let Some(ref dir) = static_dir {
+        validate_static_dir(dir)?;
+    }
+
     Ok(RelayConfig {
         bind_addr,
         data_dir,
-        static_dir: non_empty_env("RELAY_STATIC_DIR").map(PathBuf::from),
+        static_dir,
         max_storage_bytes,
         share_ttl_seconds,
         print_file_max_bytes,
@@ -99,7 +114,39 @@ fn load_config() -> Result<RelayConfig, String> {
         print_checkout_merchant_id: non_empty_env("PRINT_CHECKOUT_MERCHANT_ID"),
         public_base_url: non_empty_env("RELAY_PUBLIC_BASE_URL")
             .unwrap_or_else(|| DEFAULT_PUBLIC_BASE_URL.to_string()),
+        shutdown_timeout: Duration::from_secs(shutdown_timeout_secs),
     })
+}
+
+/// Espera `SIGINT` (Ctrl+C) o `SIGTERM` (en Unix) y devuelve el nombre de la señal recibida.
+async fn shutdown_signal() -> &'static str {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            eprintln!("No se pudo escuchar SIGINT: {err}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                sigterm.recv().await;
+            }
+            Err(err) => {
+                eprintln!("No se pudo instalar el manejador SIGTERM: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => "SIGINT",
+        () = terminate => "SIGTERM",
+    }
 }
 
 #[tokio::main]
@@ -162,8 +209,12 @@ async fn main() -> ExitCode {
         None => Arc::new(LocalEstimatorPrintProvider),
     };
 
+    if let Some(ref static_dir) = config.static_dir {
+        println!("Web estática: {}", static_dir.display());
+    }
+
     // Purga de caducados: una pasada al arrancar y después cada 6 horas.
-    let _purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
+    let purge_task = spawn_periodic_purge(Arc::clone(&storage), PURGE_INTERVAL);
 
     let state = RelayAppState {
         storage,
@@ -188,16 +239,57 @@ async fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let bound_addr = listener.local_addr().unwrap_or(config.bind_addr);
 
     println!(
         "Relay ciego PQC escuchando en http://{} (caducidad de enlaces: {} días)",
-        config.bind_addr,
+        bound_addr,
         config.share_ttl_seconds / 86_400
     );
-    if let Err(err) = axum::serve(listener, app).await {
-        eprintln!("Error en servidor Axum: {err}");
-        return ExitCode::from(1);
-    }
 
-    ExitCode::SUCCESS
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut serve_fut = std::pin::pin!(axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .into_future());
+
+    let exit_code = tokio::select! {
+        res = &mut serve_fut => {
+            match res {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Error en servidor Axum: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        sig = shutdown_signal() => {
+            println!(
+                "Señal {sig} recibida; iniciando cierre ordenado del servidor (drenaje máx. {}s)",
+                config.shutdown_timeout.as_secs()
+            );
+            let _ = shutdown_tx.send(());
+            match tokio::time::timeout(config.shutdown_timeout, serve_fut).await {
+                Ok(Ok(())) => {
+                    println!("Cierre ordenado del servidor completado.");
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(err)) => {
+                    eprintln!("Error en servidor Axum durante el cierre: {err}");
+                    ExitCode::from(1)
+                }
+                Err(_) => {
+                    println!(
+                        "Plazo de drenaje agotado ({}s); cerrando conexiones restantes.",
+                        config.shutdown_timeout.as_secs()
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+        }
+    };
+
+    purge_task.abort();
+    exit_code
 }

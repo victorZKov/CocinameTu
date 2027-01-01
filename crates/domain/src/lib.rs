@@ -6,7 +6,9 @@
 mod amounts;
 pub mod import;
 pub mod local_ai;
+pub mod search_filters;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -17,6 +19,9 @@ pub use import::{
 pub use local_ai::{
     BookChapterPlan, BookOutline, LocalAiCapability, LocalAiError, OnDeviceAssistant,
     MAX_BOOK_OUTLINE_CATALOG_LINES, MAX_LOCAL_AI_OCR_CHARS,
+};
+pub use search_filters::{
+    extract_explicit_filters, recipe_matches_filters, ExtractedQuery, SearchFilters,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -66,6 +71,9 @@ pub enum DomainError {
 
     #[error("el ingrediente en posición {index} es inválido: {reason}")]
     InvalidIngredient { index: usize, reason: String },
+
+    #[error("identificador de ingrediente repetido '{id}' en posición {index}")]
+    DuplicateIngredientId { index: usize, id: String },
 
     #[error("la receta debe contener al menos un paso de preparación")]
     EmptySteps,
@@ -648,8 +656,15 @@ impl RecipeDocV1 {
         if self.ingredients.is_empty() {
             return Err(DomainError::EmptyIngredients);
         }
+        let mut seen_ingredient_ids = HashSet::with_capacity(self.ingredients.len());
         for (idx, ingredient) in self.ingredients.iter().enumerate() {
             ingredient.validate(idx)?;
+            if !seen_ingredient_ids.insert(ingredient.id.as_str()) {
+                return Err(DomainError::DuplicateIngredientId {
+                    index: idx,
+                    id: ingredient.id.clone(),
+                });
+            }
         }
 
         if self.steps.is_empty() {
@@ -786,6 +801,10 @@ pub struct FoodCatalogEntry {
     pub fiber_g: f64,
     pub sodium_mg: f64,
     pub allergens: Vec<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub source_ref: String,
 }
 
 /// Regla verificada de sustitución culinaria (`culinary_substitutions`).
@@ -810,10 +829,14 @@ pub fn round_culinary(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-/// Elimina tildes/diacríticos comunes del español y lenguas europeas manteniendo la base ASCII.
+/// Elimina tildes/diacríticos comunes del español y lenguas europeas manteniendo la base ASCII,
+/// descartando marcas combinantes del bloque Unicode U+0300..=U+036F para tratar NFD igual que NFC.
 pub fn strip_diacritics(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
         match ch {
             'á' | 'à' | 'ä' | 'â' | 'ã' => out.push('a'),
             'Á' | 'À' | 'Ä' | 'Â' | 'Ã' => out.push('A'),
@@ -1101,6 +1124,20 @@ mod tests {
             Err(DomainError::FlavorScoreOutOfRange {
                 dimension: "umami".to_string(),
                 score: 6
+            })
+        );
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_ingredient_ids() {
+        let mut doc = sample_recipe();
+        let dup_id = doc.ingredients[0].id.clone();
+        doc.ingredients[1].id = dup_id.clone();
+        assert_eq!(
+            doc.validate(),
+            Err(DomainError::DuplicateIngredientId {
+                index: 1,
+                id: dup_id,
             })
         );
     }
@@ -1445,5 +1482,33 @@ mod tests {
             }
             other => panic!("se esperaba UpdateExisting, recibido {other:?}"),
         }
+    }
+
+    #[test]
+    fn nfd_text_normalizes_like_nfc() {
+        // "albóndigas con pimentón" con las tildes como caracteres combinantes (U+0301).
+        assert_eq!(
+            normalize_search_text("albo\u{301}ndigas con pimento\u{301}n"),
+            "albondigas con pimenton"
+        );
+        assert_eq!(
+            normalize_search_text("albo\u{301}ndigas con pimento\u{301}n"),
+            normalize_search_text("albóndigas con pimentón")
+        );
+        // La eñe descompuesta ("n" + U+0303) y la diéresis ("u" + U+0308) coinciden con NFC.
+        assert_eq!(
+            normalize_search_text("can\u{303}a y pingu\u{308}ino"),
+            normalize_search_text("caña y pingüino")
+        );
+        assert_eq!(normalize_search_text("N\u{303}OQUIS"), "noquis");
+    }
+
+    #[test]
+    fn nfd_title_slugifies_like_nfc() {
+        assert_eq!(slugify("Pure\u{301} de calabaza"), "pure-de-calabaza");
+        assert_eq!(
+            slugify("Pure\u{301} de calabaza"),
+            slugify("Puré de calabaza")
+        );
     }
 }

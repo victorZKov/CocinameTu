@@ -1,5 +1,6 @@
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 use axum::body::{to_bytes, Body};
@@ -15,8 +16,8 @@ use recetario_domain::{
 };
 use recetario_relay_server::{
     build_relay_router, ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
-    CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
-    RelayAppState, DEFAULT_QR_SESSION_TTL_SECONDS,
+    CreateQrSessionResponse, IpRateLimiter, ListSyncDeltasResponse, PostSyncDeltaResponse,
+    QrPairedNotification, RelayAppState, DEFAULT_QR_SESSION_TTL_SECONDS,
 };
 use tower::ServiceExt;
 use wasm_web::{
@@ -551,4 +552,110 @@ async fn phase6_static_spa_routes_and_strict_security_headers() {
         .is_some_and(|v| v.contains("\"storage\"")));
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn relay_exits_with_error_when_static_dir_is_missing_or_empty() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_recetario-relay-server"))
+        .env("RELAY_STATIC_DIR", "/ruta/que/no/existe")
+        .output()
+        .expect("ejecutar binario del relay");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("RELAY_STATIC_DIR no es una carpeta con index.html: /ruta/que/no/existe"),
+        "mensaje de stderr inesperado:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_response_carries_security_headers() {
+    let state = RelayAppState {
+        rate_limiter: Arc::new(IpRateLimiter::new(1, Duration::from_secs(60))),
+        max_blob_bytes: 128,
+        ..RelayAppState::new_in_memory()
+    };
+    let app = build_relay_router(state);
+
+    let first = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .header("x-forwarded-for", "198.51.100.1")
+                .body(Body::empty())
+                .expect("req 1"),
+        )
+        .await
+        .expect("resp 1");
+    assert_eq!(first.status(), StatusCode::OK);
+
+    let second = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/healthz")
+                .header("x-forwarded-for", "198.51.100.1")
+                .body(Body::empty())
+                .expect("req 2"),
+        )
+        .await
+        .expect("resp 2");
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    for hdr in [
+        "content-security-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+    ] {
+        assert!(
+            second.headers().contains_key(hdr),
+            "falta cabecera de seguridad `{hdr}` en 429"
+        );
+    }
+
+    // 413 Payload Too Large desde otra IP también debe llevar las cabeceras de seguridad.
+    let too_large = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/share")
+                .header("x-forwarded-for", "198.51.100.2")
+                .body(Body::from(vec![0x55_u8; 100_000]))
+                .expect("req 413"),
+        )
+        .await
+        .expect("resp 413");
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for hdr in [
+        "content-security-policy",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+    ] {
+        assert!(
+            too_large.headers().contains_key(hdr),
+            "falta cabecera de seguridad `{hdr}` en 413"
+        );
+    }
+
+    // La ruta con capa propia (/v1/print/files/...) sigue llevando las cabeceras.
+    let print_file_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/print/files/order-1/interior.pdf")
+                .header("x-forwarded-for", "198.51.100.3")
+                .body(Body::empty())
+                .expect("req print"),
+        )
+        .await
+        .expect("resp print");
+    assert_eq!(print_file_resp.status(), StatusCode::NOT_FOUND);
+    assert!(print_file_resp
+        .headers()
+        .contains_key("content-security-policy"));
 }

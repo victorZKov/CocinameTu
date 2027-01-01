@@ -15,8 +15,8 @@ pub use desktop::{DesktopOcrEngine, LocalOcr};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use mobile::LocalOcr;
 pub use models::{
-    LocalOcrError, OcrBackendKind, OcrImageRequest, OcrRecognitionResponse, OcrRecognizedBlock,
-    OcrStatus,
+    LocalOcrError, NativeStatusPayload, OcrBackendKind, OcrImageRequest, OcrRecognitionResponse,
+    OcrRecognizedBlock, OcrStatus,
 };
 
 use tauri::plugin::{Builder, TauriPlugin};
@@ -111,5 +111,27 @@ mod tests {
         let ing_pos = resp.reassembled_text.find("Ingredientes:").expect("ing");
         let prep_pos = resp.reassembled_text.find("Preparación:").expect("prep");
         assert!(ing_pos < prep_pos);
+    }
+
+    #[test]
+    fn native_status_payload_deserializes_with_and_without_reason() {
+        let unavailable_json =
+            r#"{"available":false,"reason":"No se pudo inicializar ML Kit Text Recognition"}"#;
+        let unavailable: NativeStatusPayload =
+            serde_json::from_str(unavailable_json).expect("deserialize unavailable payload");
+        let status = unavailable.into_ocr_status(OcrBackendKind::AndroidMlKitTextV2);
+        assert!(!status.available);
+        assert_eq!(status.backend, OcrBackendKind::AndroidMlKitTextV2);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("No se pudo inicializar ML Kit Text Recognition")
+        );
+
+        let available_json = r#"{"available":true}"#;
+        let available: NativeStatusPayload = serde_json::from_str(available_json)
+            .expect("deserialize available payload without reason");
+        let ok_status = available.into_ocr_status(OcrBackendKind::AndroidMlKitTextV2);
+        assert!(ok_status.available);
+        assert_eq!(ok_status.reason, None);
     }
 }

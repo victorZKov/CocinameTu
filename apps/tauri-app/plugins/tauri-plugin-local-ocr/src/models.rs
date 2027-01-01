@@ -18,6 +18,29 @@ pub struct OcrStatus {
     pub backend: OcrBackendKind,
     pub available: bool,
     pub supports_spatial_boxes: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Respuesta cruda del comando nativo `status` en iOS y Android.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeStatusPayload {
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl NativeStatusPayload {
+    #[must_use]
+    pub fn into_ocr_status(self, backend: OcrBackendKind) -> OcrStatus {
+        OcrStatus {
+            backend,
+            available: self.available,
+            supports_spatial_boxes: true,
+            reason: self.reason,
+        }
+    }
 }
 
 /// Bloque de texto reconocido con coordenadas espaciales (origen arriba-izquierda) y nivel de confianza `[0.0, 1.0]`.

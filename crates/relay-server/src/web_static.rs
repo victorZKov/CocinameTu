@@ -16,6 +16,17 @@ pub const GENERIC_SHARE_OG_DESCRIPTION: &str =
 /// Valor de `og:site_name`.
 pub const SHARE_OG_SITE_NAME: &str = "CocinameTu";
 
+/// Comprueba que `path` es un directorio que contiene `index.html` (la web compilada).
+pub fn validate_static_dir(path: &Path) -> Result<(), String> {
+    if !path.is_dir() || !path.join("index.html").is_file() {
+        return Err(format!(
+            "RELAY_STATIC_DIR no es una carpeta con index.html: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Cabeceras estrictas de seguridad para servir `cocinametu.es` (`CSP`, `COOP/COEP`, `CORP`, `HSTS`, `nosniff`, `DENY`).
 pub async fn security_headers_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -357,5 +368,32 @@ mod tests {
             "<meta property=\"og:title\" content=\"Tarta &quot;de&quot; &lt;b&gt;casa&lt;/b&gt; &amp; &#39;co&#39;\">"
         ));
         assert!(!tags.contains("<b>"));
+    }
+
+    #[test]
+    fn static_dir_without_index_html_is_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "cocinametu_static_dir_test_{}",
+            recetario_domain::new_uuid_v7()
+        ));
+        let missing = base.join("no-existe");
+        assert!(validate_static_dir(&missing).is_err());
+
+        std::fs::create_dir_all(&base).expect("crear base temporal");
+        let file_instead_of_dir = base.join("soy_un_fichero");
+        std::fs::write(&file_instead_of_dir, b"hola").expect("escribir fichero");
+        assert!(validate_static_dir(&file_instead_of_dir).is_err());
+
+        let empty_dir = base.join("vacio");
+        std::fs::create_dir_all(&empty_dir).expect("crear dir vacío");
+        assert!(validate_static_dir(&empty_dir).is_err());
+
+        let valid_dir = base.join("dist");
+        std::fs::create_dir_all(&valid_dir).expect("crear dir válido");
+        std::fs::write(valid_dir.join("index.html"), b"<!doctype html>")
+            .expect("escribir index.html");
+        assert!(validate_static_dir(&valid_dir).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

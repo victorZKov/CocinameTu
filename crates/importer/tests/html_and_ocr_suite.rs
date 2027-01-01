@@ -298,3 +298,51 @@ fn cleans_two_column_spatial_ocr_blocks_and_repairs_hyphens_and_digit_glitches()
     assert_eq!(doc.steps[1].timer_seconds, Some(1080));
     assert_eq!(doc.steps[1].temperature_celsius, Some(180));
 }
+
+#[test]
+fn total_time_is_respected() {
+    const HTML_TOTAL: &str = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"Ensalada rápida","totalTime":"PT30M","recipeYield":"4","recipeIngredient":["2 tomates","1 cebolla","1 pepino","1 pimiento verde","100 g de atún","2 huevos","1 lechuga","50 g de aceitunas","1 chorrito de aceite","1 pizca de sal","1 zanahoria","1 aguacate"],"recipeInstructions":[{"@type":"HowToStep","text":"Cortar todo y mezclar."}]}</script></head></html>"#;
+
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+
+    let doc = import_recipe_from_html(HTML_TOTAL, &catalog).expect("importar");
+    assert_eq!(doc.prep_minutes + doc.cook_minutes, 30);
+
+    let con_coccion = HTML_TOTAL.replace(
+        r#""totalTime":"PT30M""#,
+        r#""totalTime":"PT30M","cookTime":"PT10M""#,
+    );
+    let doc = import_recipe_from_html(&con_coccion, &catalog).expect("importar");
+    assert_eq!((doc.prep_minutes, doc.cook_minutes), (20, 10));
+
+    let con_preparacion = HTML_TOTAL.replace(
+        r#""totalTime":"PT30M""#,
+        r#""totalTime":"PT30M","prepTime":"PT12M""#,
+    );
+    let doc = import_recipe_from_html(&con_preparacion, &catalog).expect("importar");
+    assert_eq!((doc.prep_minutes, doc.cook_minutes), (12, 18));
+
+    let ambos_sin_total = HTML_TOTAL.replace(
+        r#""totalTime":"PT30M""#,
+        r#""prepTime":"PT15M","cookTime":"PT25M""#,
+    );
+    let doc = import_recipe_from_html(&ambos_sin_total, &catalog).expect("importar");
+    assert_eq!((doc.prep_minutes, doc.cook_minutes), (15, 25));
+
+    let sin_tiempos = HTML_TOTAL.replace(r#""totalTime":"PT30M","#, "");
+    let doc = import_recipe_from_html(&sin_tiempos, &catalog).expect("importar");
+    assert_eq!((doc.prep_minutes, doc.cook_minutes), (24, 0));
+}
+
+#[test]
+fn huge_step_timers_do_not_overflow_on_ocr_clean_or_html_import() {
+    let catalog = FoodCatalogIndex::new(default_food_catalog());
+    let raw_ocr = "Jamón curado\nIngredientes:\n- 1 kg de sal\nPreparación:\n1. Dejar curar 700000 horas.\n2. Dejar secar 700000 horas.";
+    let cleaned = clean_raw_ocr_text(raw_ocr);
+    let doc_ocr = parse_ocr_recipe(&cleaned, &catalog).expect("parse cleaned ocr");
+    assert_eq!(doc_ocr.steps.len(), 2);
+
+    let html = r#"<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"Jamón curado","recipeYield":"4","recipeIngredient":["1 kg de sal"],"recipeInstructions":[{"@type":"HowToStep","text":"Dejar curar 700000 horas."},{"@type":"HowToStep","text":"Dejar secar 700000 horas."}]}</script></head></html>"#;
+    let doc_html = import_recipe_from_html(html, &catalog).expect("import huge timer html");
+    assert_eq!(doc_html.steps.len(), 2);
+}
