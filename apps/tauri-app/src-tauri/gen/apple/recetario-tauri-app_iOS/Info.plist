@@ -45,6 +45,6 @@
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Para elegir fotos de tus recetas.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Para confirmar que eres tú al vincular un navegador o abrir tus copias.</string>
+	<string>Para que solo tú puedas abrir tus recetas.</string>
 </dict>
 </plist>
