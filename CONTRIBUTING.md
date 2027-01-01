@@ -14,15 +14,19 @@
 
 ## Verificación Obligatoria Antes de Abrir un PR
 
-Ejecuta estos tres comandos localmente y asegúrate de que terminan en verde sin ningún *warning*:
+Ejecuta estos comandos localmente y asegúrate de que terminan en verde sin ningún *warning*:
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo deny check advisories licenses bans sources
+pnpm audit --prod
 ```
 
-El CI del repositorio no se ejecuta de forma automática en los pull requests. Corre en un runner propio, solo con los commits de `main` o cuando un mantenedor lo lanza a mano después de leer el cambio. Por eso las tres órdenes anteriores deben pasar en tu máquina antes de abrir el PR.
+*(Requiere [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) instalado, p. ej. `cargo install cargo-deny --locked --version 0.21.0`).*
+
+El CI del repositorio no se ejecuta de forma automática en los pull requests. Corre en un runner propio, solo con los commits de `main` o cuando un mantenedor lo lanza a mano después de leer el cambio. Por eso las comprobaciones anteriores deben pasar en tu máquina antes de abrir el PR.
 
 Si modificas los datos base de [`crates/seed-builder`](./crates/seed-builder), regenera la semilla antes de hacer commit:
 

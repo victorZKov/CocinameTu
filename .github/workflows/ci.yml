@@ -43,6 +43,13 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
+      - name: Audit Cargo advisories, licenses, bans and sources (cargo-deny)
+        run: |
+          if ! cargo deny --version 2>/dev/null | grep -q '^cargo-deny 0\.21\.0$'; then
+            cargo install cargo-deny --locked --version 0.21.0
+          fi
+          cargo deny check advisories licenses bans sources
+
       - name: Check Wasm PQC web bindings (wasm32-unknown-unknown)
         run: cargo check --locked -p wasm-web --target wasm32-unknown-unknown
 
@@ -61,6 +68,9 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
+
+      - name: Audit production npm dependencies
+        run: pnpm audit --prod
 
       - name: Typecheck Svelte 5 and TypeScript packages
         run: pnpm check
