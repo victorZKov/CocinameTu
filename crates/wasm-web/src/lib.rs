@@ -941,4 +941,42 @@ mod tests {
             vec!["Ensalada de tomate".to_string()]
         );
     }
+
+    #[test]
+    fn written_recipe_preserves_titles_and_servings_verbatim() {
+        let catalog_json = serde_json::to_string(&default_food_catalog()).expect("catalog json");
+        let cases = [
+            ("Lentejas estofadas de mamá", 4_u8),
+            ("Bizcocho de yogur", 6),
+            ("Pollo al ajillo", 4),
+            ("Tarta 3 chocolates", 8),
+            ("Cocido", 4),
+            ("Sopa de ajo", 2),
+            ("La receta secreta", 4),
+            ("Lentejas (receta de mi madre)", 5),
+            ("Arroz para 2 (versión rápida)", 2),
+            ("Flan", 3),
+            ("Pan 5 minutos", 1),
+            ("Tortilla (sin cebolla)", 6),
+        ];
+
+        for (title, servings) in cases {
+            let fields = WrittenRecipe {
+                title: title.to_string(),
+                servings,
+                ingredients: "300 g de lentejas\n2 zanahorias".to_string(),
+                steps: "Cocer 40 minutos a fuego suave.".to_string(),
+                note: "Nota familiar".to_string(),
+            };
+            let fields_json = serde_json::to_string(&fields).expect("fields json");
+            let doc_json =
+                build_written_recipe_json_core(&fields_json, "", &catalog_json).expect("build");
+            let doc: RecipeDocV1 = serde_json::from_str(&doc_json).expect("doc json");
+            assert_eq!(doc.title, title, "título truncado o reinterpretado");
+            assert_eq!(doc.servings_base, servings);
+            assert_eq!(doc.author_note.as_deref(), Some("Nota familiar"));
+            assert_eq!(doc.ingredients.len(), 2);
+            assert_eq!(doc.steps.len(), 1);
+        }
+    }
 }
