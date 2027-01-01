@@ -6,7 +6,7 @@ Este documento refleja el estado real de implementación frente a [`SPEC.md`](./
 | :--- | :--- | :--- | :---: | :--- |
 | **Fase 0** | Inicialización limpia del workspace, higiene Open Source y CI local | `Cargo.toml`, `.github/workflows/ci.yml` | ✅ Completada | `cargo fmt`, `clippy -D warnings`, `cargo test` |
 | **Fase 1** | Dominio, catálogo nutricional español/mediterráneo, SQLite+FTS5, nutrición determinista y parser OCR heurístico | `crates/domain`, `crates/db`, `crates/nutrition`, `crates/heuristic-nlp`, `crates/seed-builder` | ✅ Completada | 12 tests en verde, incl. suite E2E de 20 recetas caseras reales (100 % cobertura nutricional) |
-| **Fase 2** | Búsqueda semántica local (`candle` `FLOAT[256]` + `recipes_vec` + fusión híbrida RRF) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` en test ignorado de latencia `hybrid_search_latency_budget` sobre máquina de desarrollo sin carga + suite HTML/OCR) |
+| **Fase 2** | Búsqueda híbrida local (`DeterministicEmbedder` `FLOAT[256]` activo en la app + `recipes_vec` + fusión RRF; `CandleBertEmbedder` disponible en el crate sin conectar) e importador Web `schema.org/Recipe` | `crates/local-embed`, `crates/importer`, `crates/db` | ✅ Completada | 21 tests en verde (`< 50 ms` en test ignorado de latencia `hybrid_search_latency_budget` sobre máquina de desarrollo sin carga + suite HTML/OCR) |
 | **Fase 3** | Plugins móviles Tauri v2 de OCR nativo, LLM del SO (`FoundationModels` / `Gemini Nano`) con fallback a Rust y seguridad biométrica | `tauri-plugin-local-ocr`, `tauri-plugin-local-ai`, `tauri-plugin-mobile-security` | ✅ Completada | 27 tests en verde (contrato `OnDeviceAssistant`, degradación sin pérdida y plugins móviles/desktop) |
 | **Fase 4** | Cifrado E2EE Híbrido Post-Cuántico (`XChaCha20-Poly1305`, `X-Wing`, `Ed25519+ML-DSA-65`), backups `.tar.zst` (`Argon2id`) + WebDAV (el cliente S3 se retiró en la Fase 7), `wasm-web` y relay ciego en Axum | `crates/crypto`, `crates/sync-backup`, `crates/wasm-web`, `crates/relay-server` | ✅ Completada | 36 tests en verde (E2EE `#key`, buzón `X-Wing` anti-MITM, firmas PQ/T, backup cifrado y target `wasm32`) |
 | **Fase 5** | Interfaz Svelte 5 + Tauri v2 (Modo Cocina) y motor editorial Typst (`interior.pdf` + `cover.pdf`) | `apps/ui-shared`, `apps/tauri-app`, `apps/web-pwa`, `crates/book-engine` | ✅ Completada | 38 tests Rust + `svelte-check`/`tsc` + `pnpm build` en verde (`< 0.7 s` libro de 15 recetas con sangrado y lomo exactos) |
@@ -36,11 +36,11 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] `crates/nutrition`: Conversión determinista de medidas caseras españolas a gramos, suma exacta de macros/alérgenos por ración, `confidence_coverage` y sugerencias culinarias con atribución porcentual.
 - [x] `crates/heuristic-nlp`: Parser determinista de texto OCR/manuscritos en español (sin LLM) validado con suite E2E de 20 recetas reales.
 
-### Fase 2 — Búsqueda Semántica Local e Importador Web
-- [x] `crates/local-embed`: Motor de embeddings locales en Rust (`candle`) con salida normalizada `FLOAT[256]`, modo ligero/fixture determinista offline para tests rápidos y script reproducible de descarga de modelo con verificación SHA-256 en `assets/models/`.
+### Fase 2 — Búsqueda Híbrida Local e Importador Web
+- [x] `crates/local-embed`: Generación de vectores normalizados `FLOAT[256]` mediante `DeterministicEmbedder` (hash de términos + grupos conceptuales culinarios, único motor conectado en la app) y `CandleBertEmbedder` (`candle`, implementado en el crate junto al script de descarga SHA-256 en `assets/models/`, pero no conectado al arranque de la app).
 - [x] `crates/db`: Indexación vectorial (`FLOAT[256]`), extractor determinista de filtros explícitos en lenguaje natural (tiempo máximo, sabor/picante, categoría, exclusiones dietéticas) y fusión híbrida RRF (`Reciprocal Rank Fusion`) con `recipes_fts` en `< 50 ms`.
 - [x] `crates/importer`: Extractor HTML de `application/ld+json` (`schema.org/Recipe`, incluyendo `@graph`, arrays, duraciones ISO-8601 `PT...` y entidades HTML) hacia `RecipeDocV1` sin IA + limpiador de salida OCR.
-- [x] Suite de tests de integración para importación HTML (varios formatos reales de blogs) y búsqueda semántica/híbrida RRF offline.
+- [x] Suite de tests de integración para importación HTML (varios formatos reales de blogs) y búsqueda híbrida RRF por clústeres conceptuales offline.
 
 ### Fase 3 — Plugins Móviles de IA Nativa y Seguridad
 - [x] `tauri-plugin-local-ocr`: OCR nativo (`VisionKit` en Swift / `ML Kit Text Recognition v2` en Kotlin) con bloques espaciales + confianza y motor mock/fallback en Linux/macOS.

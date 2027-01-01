@@ -191,7 +191,7 @@ fn seed_corpus_recipes(db: &mut Database, catalog: &FoodCatalogIndex, embedder: 
 }
 
 #[test]
-fn semantic_rainy_day_query_finds_warm_stews_and_soups_without_word_overlap() {
+fn concept_cluster_rainy_day_query_finds_warm_stews_and_soups_without_word_overlap() {
     let mut db = Database::open_in_memory().expect("db");
     db.import_seed_from_sqlite(workspace_seed_path())
         .expect("seed");
