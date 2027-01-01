@@ -21,6 +21,8 @@ android {
 }
 
 dependencies {
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation(project(":tauri-android"))
+    testImplementation("junit:junit:4.13.2")
 }
