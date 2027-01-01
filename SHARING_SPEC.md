@@ -65,6 +65,7 @@ pub struct SharedRecipeEntry {
 
 ### Canal B: Archivo Offline `.cocina` (AirDrop, WhatsApp adjunto, Email, USB)
 * Exporta el `ShareBundleV1` comprimido con `zstd` (en claro para máxima compatibilidad futura, o protegido con contraseña opcional vía `Argon2id` + `XChaCha20-Poly1305`) con extensión **`.cocina`** y MIME `application/vnd.cocinametu.bundle`.
+* Un `.cocina` con contraseña lleva en su cabecera los parámetros de Argon2id. Al abrirlo solo se admiten entre 8 MiB y 128 MiB de memoria, de 1 a 6 iteraciones y de 1 a 4 hilos; la app escribe 64 MiB, 3 iteraciones y 1 hilo. Un archivo con otros valores se rechaza sin derivar la clave (`unsupported_backup_params`).
 * Funciona 100 % sin conexión y sigue siendo válido dentro de 20 años aunque el servidor web no exista.
 
 ### Canal C: Código QR Directo Offline (Pantalla a Pantalla en la Cocina)

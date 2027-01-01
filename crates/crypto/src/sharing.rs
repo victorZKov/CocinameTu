@@ -901,6 +901,29 @@ mod tests {
     }
 
     #[test]
+    fn cocina_import_reports_unsupported_params() {
+        // Archivo `.cocina` de 100 bytes cuya cabecera pide 512 MiB de memoria a Argon2id.
+        let mut file = COCINA_ENCRYPTED_MAGIC.to_vec();
+        file.extend_from_slice(b"CMTBAK01");
+        file.extend_from_slice(&524_288_u32.to_le_bytes()); // memoria en KiB
+        file.extend_from_slice(&1_u32.to_le_bytes()); // iteraciones
+        file.extend_from_slice(&1_u32.to_le_bytes()); // hilos
+        file.extend_from_slice(&[7_u8; 16]); // sal
+        file.extend_from_slice(&[9_u8; 24]); // nonce
+        file.extend_from_slice(&[0_u8; 32]); // relleno
+        assert_eq!(file.len(), 100);
+
+        assert_eq!(
+            import_cocina_bundle(&file, Some("x")).map(|_| ()),
+            Err(CryptoError::UnsupportedBackupParams {
+                m_cost_kib: 524_288,
+                t_cost_iterations: 1,
+                p_cost_lanes: 1,
+            })
+        );
+    }
+
+    #[test]
     fn cocina_import_rejects_unknown_headers_truncated_and_invalid_bundles() {
         assert_eq!(
             import_cocina_bundle(b"COCINA01", None),

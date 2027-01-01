@@ -130,6 +130,13 @@ pub enum CryptoError {
     #[error("cabecera de archivo de backup cifrado inválida o versión no soportada")]
     InvalidBackupHeader,
 
+    #[error("archivo creado con parámetros de contraseña que esta versión no admite (memoria {m_cost_kib} KiB, {t_cost_iterations} iteraciones, {p_cost_lanes} hilos)")]
+    UnsupportedBackupParams {
+        m_cost_kib: u32,
+        t_cost_iterations: u32,
+        p_cost_lanes: u32,
+    },
+
     #[error("cabecera de archivo .cocina inválida o versión no reconocida")]
     InvalidCocinaHeader,
 
@@ -666,12 +673,49 @@ fn build_domain_separated_message(message: &[u8]) -> Vec<u8> {
 // 4. CIFRADO DE BACKUPS LOCALES (.tar.zst + Argon2id + XChaCha20-Poly1305)
 // ============================================================================
 
+/// Memoria mínima de `Argon2id`, en KiB, admitida en un archivo cifrado con contraseña (8 MiB).
+pub const MIN_BACKUP_ARGON2_M_COST_KIB: u32 = 8_192;
+/// Memoria máxima de `Argon2id`, en KiB, admitida en un archivo cifrado con contraseña (128 MiB).
+///
+/// Los parámetros se leen de la cabecera antes de poder autenticar el archivo, así que los máximos
+/// acotan la memoria y el tiempo que un archivo cualquiera puede hacer gastar al abrirlo. La app
+/// escribe 64 MiB, 3 iteraciones y 1 hilo.
+pub const MAX_BACKUP_ARGON2_M_COST_KIB: u32 = 131_072;
+/// Número máximo de iteraciones de `Argon2id` admitido en un archivo cifrado con contraseña.
+pub const MAX_BACKUP_ARGON2_T_COST_ITERATIONS: u32 = 6;
+/// Número máximo de hilos de `Argon2id` admitido en un archivo cifrado con contraseña.
+pub const MAX_BACKUP_ARGON2_P_COST_LANES: u32 = 4;
+
 /// Parámetros de endurecimiento `Argon2id` para proteger copias de seguridad `.tar.zst` con contraseña.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Argon2BackupParams {
     pub m_cost_kib: u32,
     pub t_cost_iterations: u32,
     pub p_cost_lanes: u32,
+}
+
+impl Argon2BackupParams {
+    /// Indica si los parámetros están dentro de los límites con los que esta versión cifra y descifra.
+    pub const fn is_supported(&self) -> bool {
+        self.m_cost_kib >= MIN_BACKUP_ARGON2_M_COST_KIB
+            && self.m_cost_kib <= MAX_BACKUP_ARGON2_M_COST_KIB
+            && self.t_cost_iterations >= 1
+            && self.t_cost_iterations <= MAX_BACKUP_ARGON2_T_COST_ITERATIONS
+            && self.p_cost_lanes >= 1
+            && self.p_cost_lanes <= MAX_BACKUP_ARGON2_P_COST_LANES
+    }
+
+    fn ensure_supported(self) -> Result<(), CryptoError> {
+        if self.is_supported() {
+            Ok(())
+        } else {
+            Err(CryptoError::UnsupportedBackupParams {
+                m_cost_kib: self.m_cost_kib,
+                t_cost_iterations: self.t_cost_iterations,
+                p_cost_lanes: self.p_cost_lanes,
+            })
+        }
+    }
 }
 
 impl Default for Argon2BackupParams {
@@ -713,6 +757,8 @@ pub fn encrypt_backup_with_passphrase(
             "la contraseña de backup no puede estar vacía".to_string(),
         ));
     }
+    // Un archivo cifrado con parámetros fuera de los límites no se podría volver a abrir.
+    params.ensure_supported()?;
 
     let mut salt = [0_u8; 16];
     let mut nonce = [0_u8; XCHACHA20_NONCE_BYTES];
@@ -748,7 +794,12 @@ pub fn encrypt_backup_with_passphrase(
     Ok(out)
 }
 
-/// Descifra un backup `.tar.zst.enc` derivando la clave `Argon2id` desde los parámetros autenticados en su cabecera.
+/// Descifra un backup `.tar.zst.enc` derivando la clave `Argon2id` con los parámetros de su cabecera.
+///
+/// Si los parámetros están fuera de los límites admitidos (`MIN_BACKUP_ARGON2_M_COST_KIB`,
+/// `MAX_BACKUP_ARGON2_M_COST_KIB`, `MAX_BACKUP_ARGON2_T_COST_ITERATIONS`,
+/// `MAX_BACKUP_ARGON2_P_COST_LANES`) devuelve `CryptoError::UnsupportedBackupParams` sin ejecutar
+/// `Argon2id`.
 pub fn decrypt_backup_with_passphrase(
     encrypted_bytes: &[u8],
     passphrase: &str,
@@ -779,24 +830,20 @@ pub fn decrypt_backup_with_passphrase(
         encrypted_bytes[19],
     ]);
 
-    // Límites defensivos frente a cabeceras maliciosas con m_cost desorbitado (máx. 512 MiB, 16 iteraciones)
-    if !(8_192..=524_288).contains(&m_cost_kib)
-        || !(1..=16).contains(&t_cost_iterations)
-        || !(1..=8).contains(&p_cost_lanes)
-    {
-        return Err(CryptoError::InvalidBackupHeader);
-    }
+    // La cabecera todavía no está autenticada. Se comprueba que los parámetros están dentro de los
+    // límites admitidos antes de ejecutar Argon2id con ellos.
+    let params = Argon2BackupParams {
+        m_cost_kib,
+        t_cost_iterations,
+        p_cost_lanes,
+    };
+    params.ensure_supported()?;
 
     let salt = &encrypted_bytes[20..36];
     let nonce = &encrypted_bytes[36..60];
     let header_aad = &encrypted_bytes[..BACKUP_HEADER_BYTES];
     let ciphertext = &encrypted_bytes[BACKUP_HEADER_BYTES..];
 
-    let params = Argon2BackupParams {
-        m_cost_kib,
-        t_cost_iterations,
-        p_cost_lanes,
-    };
     let mut derived_key = derive_argon2id_key(passphrase.as_bytes(), salt, params)?;
     let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(&derived_key));
     derived_key.zeroize();
@@ -994,6 +1041,122 @@ mod tests {
         let decrypted = decrypt_backup_with_passphrase(&encrypted, "clave-de-una-copia-antigua")
             .expect("a backup written with the reduced profile must still open");
         assert_eq!(decrypted, archive);
+    }
+
+    /// Cabecera de backup cifrado con los parámetros indicados y 32 bytes de relleno como cifrado.
+    fn backup_header_with_params(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Vec<u8> {
+        let mut f = BACKUP_MAGIC.to_vec();
+        f.extend_from_slice(&m_cost_kib.to_le_bytes());
+        f.extend_from_slice(&t_cost.to_le_bytes());
+        f.extend_from_slice(&p_cost.to_le_bytes());
+        f.extend_from_slice(&[7_u8; 16]); // sal
+        f.extend_from_slice(&[9_u8; 24]); // nonce
+        f.extend_from_slice(&[0_u8; 32]); // relleno
+        f
+    }
+
+    #[test]
+    fn decrypt_rejects_oversized_argon2_params_without_running_kdf() {
+        // 92 bytes que piden 512 MiB de memoria. Ejecutar Argon2id con ellos tarda cientos de
+        // milisegundos; rechazarlos antes, microsegundos. Se toma el mejor de tres intentos para
+        // que una pausa del planificador no cuente.
+        let oversized = backup_header_with_params(524_288, 1, 1);
+        assert_eq!(oversized.len(), 92);
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let res = decrypt_backup_with_passphrase(&oversized, "x");
+            best = best.min(started.elapsed());
+            assert_eq!(
+                res,
+                Err(CryptoError::UnsupportedBackupParams {
+                    m_cost_kib: 524_288,
+                    t_cost_iterations: 1,
+                    p_cost_lanes: 1,
+                })
+            );
+        }
+        assert!(
+            best < std::time::Duration::from_millis(50),
+            "the header must be rejected before running Argon2id; took {best:?}"
+        );
+
+        for (m, t, p) in [
+            (MAX_BACKUP_ARGON2_M_COST_KIB + 1, 1, 1),
+            (MIN_BACKUP_ARGON2_M_COST_KIB - 1, 1, 1),
+            (65_536, MAX_BACKUP_ARGON2_T_COST_ITERATIONS + 1, 1),
+            (65_536, 0, 1),
+            (65_536, 3, MAX_BACKUP_ARGON2_P_COST_LANES + 1),
+            (65_536, 3, 0),
+        ] {
+            assert_eq!(
+                decrypt_backup_with_passphrase(&backup_header_with_params(m, t, p), "x"),
+                Err(CryptoError::UnsupportedBackupParams {
+                    m_cost_kib: m,
+                    t_cost_iterations: t,
+                    p_cost_lanes: p,
+                }),
+                "m={m} t={t} p={p}"
+            );
+        }
+
+        // Dentro de los límites, la cabecera se acepta y el fallo es el de autenticación.
+        assert_eq!(
+            decrypt_backup_with_passphrase(
+                &backup_header_with_params(MIN_BACKUP_ARGON2_M_COST_KIB, 1, 1),
+                "x"
+            ),
+            Err(CryptoError::AeadAuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn decrypt_accepts_default_and_reduced_profiles() {
+        let archive = b"copia de seguridad de prueba".repeat(30);
+        let profiles = [
+            Argon2BackupParams::default(),
+            Argon2BackupParams {
+                m_cost_kib: 16_384,
+                t_cost_iterations: 2,
+                p_cost_lanes: 1,
+            },
+            Argon2BackupParams {
+                m_cost_kib: MAX_BACKUP_ARGON2_M_COST_KIB,
+                t_cost_iterations: 1,
+                p_cost_lanes: MAX_BACKUP_ARGON2_P_COST_LANES,
+            },
+        ];
+        for params in profiles {
+            assert!(params.is_supported(), "{params:?}");
+            let encrypted = encrypt_backup_with_passphrase(&archive, "clave-de-prueba", params)
+                .expect("encrypt");
+            let decrypted =
+                decrypt_backup_with_passphrase(&encrypted, "clave-de-prueba").expect("decrypt");
+            assert_eq!(decrypted, archive, "{params:?}");
+        }
+        assert!(Argon2BackupParams {
+            m_cost_kib: MAX_BACKUP_ARGON2_M_COST_KIB,
+            t_cost_iterations: MAX_BACKUP_ARGON2_T_COST_ITERATIONS,
+            p_cost_lanes: MAX_BACKUP_ARGON2_P_COST_LANES,
+        }
+        .is_supported());
+    }
+
+    #[test]
+    fn encrypt_rejects_params_outside_accepted_range() {
+        let params = Argon2BackupParams {
+            m_cost_kib: MAX_BACKUP_ARGON2_M_COST_KIB + 1,
+            t_cost_iterations: 3,
+            p_cost_lanes: 1,
+        };
+        assert_eq!(
+            encrypt_backup_with_passphrase(b"contenido", "clave-de-prueba", params),
+            Err(CryptoError::UnsupportedBackupParams {
+                m_cost_kib: MAX_BACKUP_ARGON2_M_COST_KIB + 1,
+                t_cost_iterations: 3,
+                p_cost_lanes: 1,
+            })
+        );
     }
 
     fn shannon_entropy_bits_per_byte(data: &[u8]) -> f64 {
