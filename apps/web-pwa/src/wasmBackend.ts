@@ -1349,11 +1349,18 @@ export class WasmPwaBackend implements RecetarioBackend {
 
     let pubkeyBytes = this.localMailboxes.get(boxId);
     if (!pubkeyBytes) {
-      const resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
-      if (!resp.ok) {
+      let pubkeyResp: Response;
+      try {
+        pubkeyResp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
+      } catch {
+        throw new Error(
+          'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
+        );
+      }
+      if (!pubkeyResp.ok) {
         throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
       }
-      pubkeyBytes = new Uint8Array(await resp.arrayBuffer());
+      pubkeyBytes = new Uint8Array(await pubkeyResp.arrayBuffer());
     }
 
     const sealed = wasm_seal_recipe_for_mailbox(
@@ -1363,21 +1370,33 @@ export class WasmPwaBackend implements RecetarioBackend {
       JSON.stringify(recipe),
     );
 
-    let delivered = false;
+    const copy = new Uint8Array(sealed.byteLength);
+    copy.set(sealed);
+    let resp: Response;
     try {
-      const copy = new Uint8Array(sealed.byteLength);
-      copy.set(sealed);
-      const resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
+      resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
         method: 'POST',
         headers: { 'content-type': 'application/octet-stream' },
         body: copy.buffer,
       });
-      delivered = resp.ok;
     } catch {
-      delivered = false;
+      throw new Error(
+        'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
+      );
     }
-    if (!delivered) {
-      throw new Error('No se ha podido enviar la receta. Comprueba la conexión a internet y prueba otra vez.');
+    if (resp.status === 404 || resp.status === 410) {
+      throw new Error('Ese buzón familiar no existe o ha caducado. Pide una nueva invitación.');
+    }
+    if (resp.status === 413) {
+      throw new Error('La receta enviada es demasiado grande para guardarla en el buzón.');
+    }
+    if (resp.status === 429) {
+      throw new Error('Demasiados intentos seguidos. Espera unos minutos y vuelve a intentarlo.');
+    }
+    if (!resp.ok) {
+      throw new Error(
+        'El servidor no ha podido guardar la receta en el buzón. Inténtalo de nuevo en unos minutos.',
+      );
     }
 
     return {
