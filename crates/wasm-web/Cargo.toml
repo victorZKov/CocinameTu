@@ -26,4 +26,5 @@ getrandom_02 = { workspace = true, features = ["js"] }
 getrandom_04 = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
+recetario-crypto = { workspace = true, features = ["test-params"] }
 seed-builder.workspace = true

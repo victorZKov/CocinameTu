@@ -42,6 +42,7 @@ zeroize.workspace = true
 tauri-build.workspace = true
 
 [dev-dependencies]
+recetario-crypto = { workspace = true, features = ["test-params"] }
 axum.workspace = true
 recetario-relay-server.workspace = true
 tokio.workspace = true

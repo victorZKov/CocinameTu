@@ -1369,7 +1369,7 @@ impl TauriCoreState {
         let protection = match passphrase.filter(|p| !p.trim().is_empty()) {
             Some(pw) => BackupProtection::EncryptedPassphrase {
                 passphrase: pw,
-                params: Argon2BackupParams::interactive_fast(),
+                params: Argon2BackupParams::default(),
             },
             None => BackupProtection::PlainTarZst,
         };
@@ -3639,6 +3639,40 @@ mod tests {
                 .windows(b"/Subtype /Image".len())
                 .any(|w| w == b"/Subtype /Image"),
             "el PDF interior de classic_family debe incluir el objeto de imagen"
+        );
+    }
+
+    #[test]
+    fn exported_backup_uses_default_argon2_profile() {
+        let state = TauriCoreState::new_in_memory_seeded().expect("state");
+        let exported = state
+            .export_encrypted_backup(Some("clave-de-la-copia".to_string()))
+            .expect("export");
+        let bytes = BASE64_STD
+            .decode(exported.bytes_b64.as_bytes())
+            .expect("base64");
+
+        // Cabecera: 8 bytes de marca y tres enteros de 32 bits en little-endian
+        // (memoria en KiB, iteraciones, hilos).
+        let field = |start: usize| {
+            let mut raw = [0_u8; 4];
+            raw.copy_from_slice(&bytes[start..start + 4]);
+            u32::from_le_bytes(raw)
+        };
+        assert_eq!(&bytes[..8], b"CMTBAK01");
+        assert_eq!(
+            (field(8), field(12), field(16)),
+            (65_536, 3, 1),
+            "la copia con contraseña debe usar 64 MiB, 3 iteraciones y 1 hilo"
+        );
+        let default = Argon2BackupParams::default();
+        assert_eq!(
+            (field(8), field(12), field(16)),
+            (
+                default.m_cost_kib,
+                default.t_cost_iterations,
+                default.p_cost_lanes
+            )
         );
     }
 

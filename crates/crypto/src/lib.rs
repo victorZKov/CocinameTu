@@ -685,8 +685,13 @@ impl Default for Argon2BackupParams {
     }
 }
 
+#[cfg(any(test, feature = "test-params"))]
 impl Argon2BackupParams {
-    /// Perfil ligero (16 MiB, 2 iteraciones) para tests automatizados rápidos manteniendo seguridad Argon2id real.
+    /// Perfil reducido (16 MiB, 2 iteraciones) para que los tests automatizados tarden menos.
+    ///
+    /// Solo existe al compilar tests: en `crates/crypto` con `cfg(test)` y en los demás crates
+    /// con la feature `test-params`, que se activa únicamente desde `[dev-dependencies]`. El
+    /// código de la app usa `Argon2BackupParams::default()`.
     pub const fn interactive_fast() -> Self {
         Self {
             m_cost_kib: 16_384,
@@ -968,6 +973,27 @@ mod tests {
         let decrypted = decrypt_backup_with_passphrase(&encrypted, "clave-familiar-soberana-2026")
             .expect("decrypt backup");
         assert_eq!(decrypted, tar_zst_mock);
+    }
+
+    #[test]
+    fn backup_created_with_reduced_profile_still_decrypts() {
+        let archive = b"copia creada por una version anterior de la app".repeat(20);
+        let reduced = Argon2BackupParams {
+            m_cost_kib: 16_384,
+            t_cost_iterations: 2,
+            p_cost_lanes: 1,
+        };
+        let encrypted =
+            encrypt_backup_with_passphrase(&archive, "clave-de-una-copia-antigua", reduced)
+                .expect("encrypt with reduced profile");
+
+        assert_eq!(&encrypted[8..12], &16_384_u32.to_le_bytes());
+        assert_eq!(&encrypted[12..16], &2_u32.to_le_bytes());
+        assert_eq!(&encrypted[16..20], &1_u32.to_le_bytes());
+
+        let decrypted = decrypt_backup_with_passphrase(&encrypted, "clave-de-una-copia-antigua")
+            .expect("a backup written with the reduced profile must still open");
+        assert_eq!(decrypted, archive);
     }
 
     fn shannon_entropy_bits_per_byte(data: &[u8]) -> f64 {
