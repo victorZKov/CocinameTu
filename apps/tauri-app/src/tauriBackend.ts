@@ -43,18 +43,30 @@ export class TauriIpcBackend implements RecetarioBackend {
   readonly canMakeBook = true;
   readonly shareText?: (text: string) => Promise<void>;
   readonly shareFile?: (filename: string, mimeType: string, bytesB64: string) => Promise<void>;
+  readonly saveExportedFile?: (
+    filename: string,
+    mimeType: string,
+    bytesB64: string,
+  ) => Promise<string | null>;
   readonly readQrPhoto?: (width: number, height: number, lumaB64: string) => Promise<string>;
 
   constructor() {
-    if (!isMobile()) return;
-    this.shareText = async (text) => {
-      await invoke<null>('cmd_share_text', { text });
-    };
-    this.shareFile = async (filename, mimeType, bytesB64) => {
-      await invoke<null>('cmd_share_file', { filename, mimeType, bytesB64 });
-    };
-    this.readQrPhoto = (width, height, lumaB64) =>
-      invoke<string>('cmd_read_qr_photo', { width, height, lumaB64 });
+    if (isMobile()) {
+      this.shareText = async (text) => {
+        await invoke<null>('cmd_share_text', { text });
+      };
+      this.shareFile = async (filename, mimeType, bytesB64) => {
+        await invoke<null>('cmd_share_file', { filename, mimeType, bytesB64 });
+      };
+      this.readQrPhoto = (width, height, lumaB64) =>
+        invoke<string>('cmd_read_qr_photo', { width, height, lumaB64 });
+      return;
+    }
+    this.saveExportedFile = async (filename, _mimeType, bytesB64) =>
+      invoke<string | null>('cmd_save_exported_file', {
+        fileName: filename,
+        bytesB64,
+      });
   }
 
   setup(): Promise<SetupState> {

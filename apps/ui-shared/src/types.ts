@@ -215,6 +215,10 @@ export interface PrintQuoteView {
   shipping_cents: number;
   total_cents: number;
   estimated_delivery_days: number;
+  trim_size?: string;
+  paper_ppi?: number;
+  shipping_included?: boolean;
+  shipping_note?: string | null;
 }
 
 export interface BackupStatusView {
@@ -372,6 +376,8 @@ export interface RecetarioBackend {
   shareText?(text: string): Promise<void>;
   /** Menú del móvil para guardar o enviar un archivo. Ausente donde se puede descargar. */
   shareFile?(filename: string, mimeType: string, bytesB64: string): Promise<void>;
+  /** Guarda un archivo exportado de forma nativa en escritorio y devuelve la ruta guardada, o `null` si se cancela. */
+  saveExportedFile?(filename: string, mimeType: string, bytesB64: string): Promise<string | null>;
   /** Lee un código QR de una foto, dada en píxeles grises. */
   readQrPhoto?(width: number, height: number, lumaB64: string): Promise<string>;
   listRecipes(): Promise<RecipeCardItem[]>;

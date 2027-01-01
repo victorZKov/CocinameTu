@@ -68,6 +68,102 @@ fn cmd_share_text(app: AppHandle, text: String) -> Result<(), TauriBoundaryError
     })
 }
 
+/// Valida que el nombre de archivo exportado sea un nombre simple sin rutas ni traversal (`..`, `/`, `\`).
+pub fn validate_export_file_name(file_name: &str) -> Result<String, TauriBoundaryError> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+    {
+        return Err(message_error(
+            "invalid_export_filename",
+            "El nombre del archivo no es válido.",
+        ));
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(message_error(
+            "invalid_export_filename",
+            "El nombre del archivo no es válido.",
+        )),
+    }
+}
+
+/// Escribe de forma atómica `bytes` en `target_dir/<file_name>` evitando escritura parcial o traversal.
+pub fn save_exported_file_to_dir(
+    target_dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, TauriBoundaryError> {
+    let valid_name = validate_export_file_name(file_name)?;
+    std::fs::create_dir_all(target_dir).map_err(|e| {
+        eprintln!("crear carpeta de exportación: {e}");
+        message_error(
+            "save_exported_file",
+            "No se ha podido crear la carpeta de descargas para guardar el archivo.",
+        )
+    })?;
+    let dest = target_dir.join(&valid_name);
+    let tmp = target_dir.join(format!(
+        ".{valid_name}.{}.tmp",
+        recetario_domain::new_uuid_v7()
+    ));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("escribir archivo exportado: {err}");
+        return Err(message_error(
+            "save_exported_file",
+            "No se ha podido escribir el archivo en esa carpeta.",
+        ));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("renombrar archivo exportado: {err}");
+        return Err(message_error(
+            "save_exported_file",
+            "No se ha podido guardar el archivo en esa carpeta.",
+        ));
+    }
+    Ok(dest)
+}
+
+/// Guarda de forma atómica un archivo exportado (PDF del libro, `.cocina` o copia) en Descargas/Documentos.
+#[tauri::command(async)]
+fn cmd_save_exported_file(
+    app: AppHandle,
+    file_name: String,
+    bytes_b64: String,
+) -> Result<String, TauriBoundaryError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_b64.trim())
+        .map_err(|_| {
+            message_error(
+                "invalid_export_payload",
+                "El contenido del archivo exportado no es válido.",
+            )
+        })?;
+    let target_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .or_else(|| app.path().document_dir().ok())
+        .or_else(|| app.path().app_data_dir().ok())
+        .ok_or_else(|| {
+            message_error(
+                "save_exported_file",
+                "No se ha encontrado una carpeta de descargas disponible.",
+            )
+        })?;
+    let saved = save_exported_file_to_dir(&target_dir, &file_name, &bytes)?;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
 /// Abre el menú del móvil para guardar o enviar un archivo recién creado.
 #[tauri::command(async)]
 fn cmd_share_file(
@@ -294,6 +390,7 @@ pub fn try_run() -> tauri::Result<()> {
             cmd_recognize_photo,
             cmd_share_text,
             cmd_share_file,
+            cmd_save_exported_file,
             cmd_read_qr_photo,
             commands::cmd_written_fields,
             commands::cmd_save_written_recipe,
@@ -545,6 +642,75 @@ mod tests {
             resolve_and_migrate_data_root(app_data.clone(), None).expect("resolve without HOME");
         assert_eq!(resolved_without_home, app_data);
         assert!(app_data.is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_exported_file_writes_pdf_and_cocina_atomically() {
+        let base = temp_dir("export-ok");
+        let downloads = base.join("Downloads");
+
+        let pdf_path = save_exported_file_to_dir(&downloads, "libro-paginas.pdf", b"%PDF-1.7\n")
+            .expect("pdf export");
+        assert_eq!(pdf_path, downloads.join("libro-paginas.pdf"));
+        assert_eq!(std::fs::read(&pdf_path).expect("read pdf"), b"%PDF-1.7\n");
+
+        let cocina_path =
+            save_exported_file_to_dir(&downloads, "copia-familiar.cocina", b"COCINA1\x01\x02")
+                .expect("cocina export");
+        assert_eq!(cocina_path, downloads.join("copia-familiar.cocina"));
+        assert_eq!(
+            std::fs::read(&cocina_path).expect("read cocina"),
+            b"COCINA1\x01\x02"
+        );
+
+        // Ningún archivo temporal .tmp debe quedar en la carpeta tras el rename atómico.
+        let leftover_tmp = std::fs::read_dir(&downloads)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmp);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_exported_file_rejects_path_traversal_and_invalid_names() {
+        let base = temp_dir("export-traversal");
+        for bad_name in [
+            "",
+            "   ",
+            ".",
+            "..",
+            ".hidden.cocina",
+            "../secreto.pdf",
+            "sub/archivo.pdf",
+            "sub\\archivo.pdf",
+            "/etc/passwd",
+            "a..b.pdf",
+            "nombre\0malo.pdf",
+        ] {
+            let err = save_exported_file_to_dir(&base, bad_name, b"data")
+                .expect_err(&format!("debe rechazar nombre inseguro: {bad_name:?}"));
+            assert!(
+                matches!(err, TauriBoundaryError::Sharing { .. }),
+                "error inesperado para {bad_name:?}: {err:?}"
+            );
+        }
+        assert!(!base.exists());
+    }
+
+    #[test]
+    fn save_exported_file_fails_when_destination_is_not_writable_dir() {
+        let base = temp_dir("export-unwritable");
+        std::fs::create_dir_all(&base).expect("create base");
+        let file_as_dir = base.join("not-a-directory");
+        std::fs::write(&file_as_dir, b"blocking-file").expect("write blocking file");
+
+        let err = save_exported_file_to_dir(&file_as_dir, "interior.pdf", b"%PDF")
+            .expect_err("debe fallar cuando target_dir es un archivo");
+        assert!(matches!(err, TauriBoundaryError::Sharing { .. }));
 
         let _ = std::fs::remove_dir_all(&base);
     }

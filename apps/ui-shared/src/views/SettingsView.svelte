@@ -39,6 +39,7 @@
   let busy = $state(false);
   let error = $state('');
   let saved = $state(false);
+  let savedPath = $state<string | null>(null);
   let computers = $state<LinkedBrowserView[]>([]);
   let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
 
@@ -85,6 +86,7 @@
   async function saveCopy(): Promise<void> {
     busy = true;
     error = '';
+    savedPath = null;
     try {
       const covers: Record<string, string> = {};
       for (const recipe of recipes) {
@@ -102,12 +104,16 @@
         password.trim() ? password : null,
       );
       if (file.bytes_b64) {
-        await deliverFile(
+        const result = await deliverFile(
           backend,
           file.filename,
           file.bytes_b64,
           'application/vnd.cocinametu.bundle',
         );
+        if (!result.saved) return;
+        savedPath = result.savedPath ?? file.saved_path;
+      } else {
+        savedPath = file.saved_path;
       }
       saved = true;
     } catch (err) {
@@ -157,6 +163,9 @@
     <BackHeader {onBack} />
     {#if saved}
       <h1>Copia hecha</h1>
+      {#if savedPath}
+        <p role="status">Guardada en: <span class="path-text">{savedPath}</span></p>
+      {/if}
       <p>
         Guárdala en un sitio seguro. Para recuperar tus recetas, entra en «Añadir una receta», elige
         «Me la han enviado» y abre ese archivo.

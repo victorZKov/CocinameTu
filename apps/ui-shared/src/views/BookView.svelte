@@ -51,6 +51,7 @@
   let files = $state<CompiledBookDownload | null>(null);
   let busy = $state(false);
   let error = $state('');
+  let savedPath = $state<string | null>(null);
 
   let count = $derived(book.chapters.reduce((sum, chapter) => sum + chapter.recipe_ids.length, 0));
 
@@ -89,6 +90,7 @@
   async function make(): Promise<void> {
     busy = true;
     error = '';
+    savedPath = null;
     try {
       files = await backend.compileBookPdfs(spec(), $state.snapshot(book.chapters));
       onGo('done');
@@ -101,8 +103,12 @@
 
   async function deliver(filename: string, bytes: string): Promise<void> {
     error = '';
+    savedPath = null;
     try {
-      await deliverFile(backend, filename, bytes, 'application/pdf');
+      const result = await deliverFile(backend, filename, bytes, 'application/pdf');
+      if (result.saved) {
+        savedPath = result.savedPath;
+      }
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar el archivo.');
     }
@@ -215,6 +221,9 @@
     >
       Guardar la tapa
     </button>
+    {#if savedPath}
+      <p class="notice" role="status">Guardado en: <span class="path-text">{savedPath}</span></p>
+    {/if}
   {:else}
     <h1>El libro de tu familia</h1>
     <div class="book" aria-hidden="true">
