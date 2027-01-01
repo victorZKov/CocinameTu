@@ -12,7 +12,7 @@ use recetario_crypto::{decode_base64url, SharedRecipeBundle, SyncDeltaPayloadV1}
 use recetario_db::ImportConflict;
 use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
-    StepItem,
+    SourceType, StepItem,
 };
 use recetario_relay_server::{
     build_relay_router, CreateQrSessionRequest, ListSyncDeltasResponse, PostSyncDeltaResponse,
@@ -651,4 +651,189 @@ async fn sync_pull_respects_timeout_and_size_limit() {
     pair_handle.abort();
     slow_handle.abort();
     big_handle.abort();
+}
+
+async fn fetch_decrypted_deltas(
+    base_url: &str,
+    channel_id: &str,
+    after_seq: u64,
+) -> Vec<(u64, SyncDeltaPayloadV1)> {
+    let list: ListSyncDeltasResponse = reqwest::Client::new()
+        .get(format!(
+            "{base_url}/v1/sync/{channel_id}?after_seq={after_seq}"
+        ))
+        .send()
+        .await
+        .expect("GET /v1/sync")
+        .json()
+        .await
+        .expect("JSON ListSyncDeltasResponse");
+
+    list.deltas
+        .into_iter()
+        .map(|wire| {
+            let raw = decode_base64url(&wire.blob_b64).expect("decode delta b64");
+            let json = open_active_sync_delta_core(&raw).expect("open sync delta in wasm");
+            let payload: SyncDeltaPayloadV1 =
+                serde_json::from_str(&json).expect("parse SyncDeltaPayloadV1");
+            (wire.seq, payload)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn saving_a_recipe_publishes_a_delta_to_linked_browsers() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile seeded");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-rust22-save-01").await;
+
+    let new_recipe = sample_web_recipe(
+        new_uuid_v7(),
+        "Bacalao al pil pil desde el móvil",
+        "4 lomos de bacalao desalado",
+    );
+    mobile
+        .save_recipe(new_recipe.clone(), SourceType::Manual)
+        .expect("save recipe locally");
+    let pushed = mobile
+        .push_pending_sync_deltas()
+        .await
+        .expect("push pending delta");
+    assert_eq!(pushed.channels_pushed, 1);
+    assert_eq!(pushed.upserted_recipes, 1);
+
+    let deltas = fetch_decrypted_deltas(&base_url, &linked.channel_id, 1).await;
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].0, 2);
+    assert_eq!(deltas[0].1.upserted_recipes.len(), 1);
+    assert_eq!(deltas[0].1.upserted_recipes[0].recipe.id, new_recipe.id);
+    assert_eq!(
+        deltas[0].1.upserted_recipes[0].recipe.title,
+        new_recipe.title
+    );
+    assert!(deltas[0].1.deleted_recipe_ids.is_empty());
+
+    destroy_web_session_core();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn delta_contains_only_changes_since_last_push() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let relay_state = RelayAppState::new_in_memory();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let state_for_server_1 = relay_state.clone();
+    let mut server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_relay_router(state_for_server_1)).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("rust22-delta-outbox-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let mobile = TauriCoreState::open_at_path(db_path.clone(), None).expect("open mobile db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-rust22-diff-01").await;
+
+    // 1. Primer guardado: solo contiene la receta A.
+    let recipe_a = sample_web_recipe(new_uuid_v7(), "Fabada asturiana móvil", "400 g de fabes");
+    mobile
+        .save_recipe(recipe_a.clone(), SourceType::Manual)
+        .expect("save A");
+    mobile.push_pending_sync_deltas().await.expect("push A");
+
+    let d1 = fetch_decrypted_deltas(&base_url, &linked.channel_id, 1).await;
+    assert_eq!(d1.len(), 1);
+    assert_eq!(d1[0].1.upserted_recipes.len(), 1);
+    assert_eq!(d1[0].1.upserted_recipes[0].recipe.id, recipe_a.id);
+
+    // 2. Segundo guardado: solo contiene la receta B, sin repetir la receta A.
+    let recipe_b = sample_web_recipe(new_uuid_v7(), "Pulpo á feira móvil", "1 kg de pulpo cocido");
+    mobile
+        .save_recipe(recipe_b.clone(), SourceType::Manual)
+        .expect("save B");
+    mobile.push_pending_sync_deltas().await.expect("push B");
+
+    let d2 = fetch_decrypted_deltas(&base_url, &linked.channel_id, d1[0].0).await;
+    assert_eq!(d2.len(), 1);
+    assert_eq!(d2[0].1.upserted_recipes.len(), 1);
+    assert_eq!(d2[0].1.upserted_recipes[0].recipe.id, recipe_b.id);
+
+    // 3. Edición de A y borrado de B: el delta lleva solo A editada y B en deleted_recipe_ids.
+    let mut recipe_a_edited = recipe_a.clone();
+    recipe_a_edited.title = "Fabada asturiana mejorada".to_string();
+    mobile
+        .update_recipe(recipe_a_edited.clone())
+        .expect("update A");
+    mobile.delete_recipe(&recipe_b.id).expect("delete B");
+    mobile
+        .push_pending_sync_deltas()
+        .await
+        .expect("push edit+delete");
+
+    let d3 = fetch_decrypted_deltas(&base_url, &linked.channel_id, d2[0].0).await;
+    assert_eq!(d3.len(), 1);
+    assert_eq!(d3[0].1.upserted_recipes.len(), 1);
+    assert_eq!(d3[0].1.upserted_recipes[0].recipe.id, recipe_a.id);
+    assert_eq!(
+        d3[0].1.upserted_recipes[0].recipe.title,
+        "Fabada asturiana mejorada"
+    );
+    assert_eq!(d3[0].1.deleted_recipe_ids, vec![recipe_b.id.clone()]);
+
+    // 4. Con el servidor parado: el guardado local termina bien y queda pendiente en SQLite.
+    server_handle.abort();
+    let _ = (&mut server_handle).await;
+
+    let recipe_c = sample_web_recipe(
+        new_uuid_v7(),
+        "Arroz negro guardado sin red",
+        "300 g de arroz bomba",
+    );
+    let saved_c = mobile
+        .save_recipe(recipe_c.clone(), SourceType::Manual)
+        .expect("offline local save must succeed");
+    assert_eq!(saved_c.doc.title, "Arroz negro guardado sin red");
+
+    let offline_push = mobile.push_pending_sync_deltas().await;
+    assert!(
+        offline_push.is_err(),
+        "el push con el servidor parado debe fallar dejando la cola pendiente"
+    );
+
+    // Simular reinicio de la app y vuelta de la conexión: al abrir/sincronizar se publica C.
+    drop(mobile);
+    let reopened = TauriCoreState::open_at_path(db_path, None).expect("reopen db");
+
+    let reconnected_listener = TcpListener::bind(addr).await.expect("rebind same port");
+    let state_for_server_2 = relay_state.clone();
+    let reconnected_handle = tokio::spawn(async move {
+        let _ = axum::serve(reconnected_listener, build_relay_router(state_for_server_2)).await;
+    });
+
+    reopened
+        .pull_linked_browsers_sync()
+        .await
+        .expect("sync al volver la conexión");
+
+    let d4 = fetch_decrypted_deltas(&base_url, &linked.channel_id, d3[0].0).await;
+    assert_eq!(d4.len(), 1);
+    assert_eq!(d4[0].1.upserted_recipes.len(), 1);
+    assert_eq!(d4[0].1.upserted_recipes[0].recipe.id, recipe_c.id);
+    assert!(d4[0].1.deleted_recipe_ids.is_empty());
+
+    destroy_web_session_core();
+    reconnected_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

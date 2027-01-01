@@ -30,7 +30,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 pub use sharing::{
     ConflictMatch, ImportConflict, ImportOutcome, ImportResolution, LinkedBrowserRow,
-    RecipeHistoryEntry, ShareLinkRecord,
+    PendingSyncOp, PendingSyncOutboxRow, RecipeHistoryEntry, ShareLinkRecord,
 };
 use thiserror::Error;
 
@@ -249,6 +249,7 @@ impl Database {
         ensure_food_catalog_provenance_columns(&mut self.conn)?;
         ensure_app_settings_table(&mut self.conn)?;
         ensure_linked_browsers_table(&mut self.conn)?;
+        ensure_pending_sync_outbox_table(&mut self.conn)?;
 
         Ok(())
     }
@@ -1452,6 +1453,20 @@ fn ensure_linked_browsers_table(conn: &mut Connection) -> Result<(), DbError> {
             last_synced_seq INTEGER NOT NULL DEFAULT 1,
             last_pulled_seq INTEGER NOT NULL DEFAULT 0,
             revoked INTEGER NOT NULL DEFAULT 0
+        );",
+    )?;
+    Ok(())
+}
+
+fn ensure_pending_sync_outbox_table(conn: &mut Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_sync_outbox (
+            channel_id TEXT NOT NULL,
+            recipe_id TEXT NOT NULL,
+            op TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (channel_id, recipe_id)
         );",
     )?;
     Ok(())
