@@ -315,6 +315,10 @@ pub fn parse_ocr_recipe(
                 {
                     section = ParseSection::Steps;
                     raw_step_lines.push(line.to_string());
+                } else if is_ingredient_subsection_header(line, catalog, pat) {
+                    // `RecipeDocV1` no modela subsecciones de ingredientes sin migración de esquema;
+                    // se descarta la cabecera para no emitirla como ingrediente sin alimento.
+                    continue;
                 } else {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 }
@@ -326,6 +330,10 @@ pub fn parse_ocr_recipe(
                 if looks_like_numbered_step(line, pat) || starts_with_cooking_verb(line) {
                     section = ParseSection::Steps;
                     raw_step_lines.push(line.to_string());
+                } else if is_ingredient_subsection_header(line, catalog, pat) {
+                    // Subsección detectada antes de los ingredientes: activar sección y descartar cabecera.
+                    section = ParseSection::Ingredients;
+                    continue;
                 } else if looks_like_clear_ingredient(line, catalog, pat) {
                     raw_ingredient_lines.extend(split_inline_ingredients(line));
                 } else if line.split_whitespace().count() >= 7 {
@@ -664,6 +672,41 @@ fn starts_with_cooking_verb(line: &str) -> bool {
         return false;
     }
     COOKING_VERB_PREFIXES.contains(&first_word.as_str())
+}
+
+fn is_ingredient_subsection_header(
+    line: &str,
+    catalog: &FoodCatalogIndex,
+    pat: &CompiledPatterns,
+) -> bool {
+    let stripped = strip_leading_bullet(line).trim();
+    if stripped.is_empty() {
+        return false;
+    }
+
+    let norm = normalize_search_text(stripped.trim_end_matches(':').trim());
+    for prefix in ["para el ", "para la ", "para los ", "para las "] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            let word_count = rest.split_whitespace().count();
+            if (1..=2).contains(&word_count) && !rest.chars().any(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(without_colon) = stripped.strip_suffix(':') {
+        let head = without_colon.trim();
+        if head.is_empty() {
+            return true;
+        }
+        let has_digit = head.chars().any(|c| c.is_ascii_digit());
+        let (qty, _, _) = extract_quantity_and_unit(head, pat);
+        if qty.is_none() && !has_digit && catalog.resolve_food(head).is_none() {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn looks_like_clear_ingredient(
