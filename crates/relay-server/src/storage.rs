@@ -926,28 +926,48 @@ impl FilesystemBlindStorage {
         Ok(to_u64(total))
     }
 
-    /// Comprueba que caben `incoming_bytes`. Si no caben, purga lo caducado y vuelve a comprobar.
+    /// `true` si el índice tiene alguna fila caducada. Se resuelve con los índices de
+    /// `expires_at`: no recorre tablas ni directorios.
+    fn has_expired_rows_locked(conn: &Connection, now_unix: i64) -> Result<bool, StorageError> {
+        let found: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM shares WHERE expires_at <= ?1)
+                 OR EXISTS (SELECT 1 FROM mailbox_items WHERE expires_at <= ?1)
+                 OR EXISTS (SELECT 1 FROM print_orders WHERE expires_at <= ?1)",
+            [now_unix],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// Comprueba que caben `incoming_bytes`. Si no caben y el índice tiene algo caducado, lo
+    /// borra y vuelve a comprobar.
+    ///
+    /// Aquí no se recorren los directorios del almacén (temporales abandonados y ficheros sin
+    /// fila): con la cuota llena, cada subida rechazada repetiría ese recorrido con el índice
+    /// bloqueado y las descargas esperarían. Ese recorrido lo hace [`BlindStorage::purge_expired`]
+    /// al arrancar y en la tarea periódica.
     fn ensure_capacity(
         &self,
         conn: &Connection,
         incoming_bytes: u64,
         now_unix: i64,
     ) -> Result<(), StorageError> {
-        let used_bytes = Self::used_bytes_locked(conn)?;
+        let mut used_bytes = Self::used_bytes_locked(conn)?;
         if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
             return Ok(());
         }
-        self.purge_expired_locked(conn, now_unix)?;
-        let used_bytes = Self::used_bytes_locked(conn)?;
-        if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
-            Ok(())
-        } else {
-            Err(StorageError::QuotaExceeded {
-                requested_bytes: incoming_bytes,
-                used_bytes,
-                max_bytes: self.max_total_bytes,
-            })
+        if Self::has_expired_rows_locked(conn, now_unix)? {
+            self.purge_expired_rows_locked(conn, now_unix)?;
+            used_bytes = Self::used_bytes_locked(conn)?;
+            if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
+                return Ok(());
+            }
         }
+        Err(StorageError::QuotaExceeded {
+            requested_bytes: incoming_bytes,
+            used_bytes,
+            max_bytes: self.max_total_bytes,
+        })
     }
 
     fn mailbox_exists(conn: &Connection, box_id: &str) -> Result<bool, StorageError> {
@@ -961,7 +981,8 @@ impl FilesystemBlindStorage {
             .is_some())
     }
 
-    fn purge_expired_locked(
+    /// Borra lo que el índice da por caducado: las filas y sus ficheros. No recorre directorios.
+    fn purge_expired_rows_locked(
         &self,
         conn: &Connection,
         now_unix: i64,
@@ -1028,6 +1049,12 @@ impl FilesystemBlindStorage {
             }
         }
 
+        Ok(report)
+    }
+
+    /// Recorre los directorios del almacén y borra los temporales que dejó una escritura
+    /// interrumpida hace más de [`STALE_TEMP_FILE_SECONDS`].
+    fn sweep_stale_temp_files_in_tree(&self, now_unix: i64, report: &mut PurgeReport) {
         for top_level in ["shares", "mailboxes", "print"] {
             sweep_stale_temp_files(
                 &self.root.join(top_level),
@@ -1036,8 +1063,6 @@ impl FilesystemBlindStorage {
                 &mut report.stale_temp_files_removed,
             );
         }
-
-        Ok(report)
     }
 
     /// Concilia disco e índice borrando `.bin` y `.pdf` huérfanos (sin fila en `index.sqlite`)
@@ -1646,7 +1671,8 @@ impl BlindStorage for FilesystemBlindStorage {
 
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
         let conn = self.lock_index()?;
-        let mut report = self.purge_expired_locked(&conn, now_unix)?;
+        let mut report = self.purge_expired_rows_locked(&conn, now_unix)?;
+        self.sweep_stale_temp_files_in_tree(now_unix, &mut report);
         self.reconcile_orphan_blobs_locked(&conn, now_unix, &mut report)?;
         Ok(report)
     }
