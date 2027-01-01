@@ -8,7 +8,7 @@
   "scripts": {
     "check": "pnpm --filter @recetario/ui-shared check && pnpm --filter @recetario/web-pwa check && pnpm --filter @recetario/tauri-app check",
     "build": "pnpm --filter @recetario/web-pwa build && pnpm --filter @recetario/tauri-app build",
-    "test": "pnpm --filter @recetario/ui-shared test"
+    "test": "pnpm --filter @recetario/ui-shared test && pnpm --filter @recetario/web-pwa test"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
