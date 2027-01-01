@@ -27,8 +27,9 @@ use recetario_tauri_app_lib::{
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use wasm_web::{
-    begin_qr_web_session_core, complete_qr_web_session_core, destroy_web_session_core,
-    open_active_sync_delta_core, seal_active_sync_delta_core, WasmQrSessionStarted,
+    active_sync_channel_token_core, begin_qr_web_session_core, complete_qr_web_session_core,
+    destroy_web_session_core, open_active_sync_delta_core, seal_active_sync_delta_core,
+    WasmQrSessionStarted,
 };
 
 static WASM_SESSION_GUARD: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -140,6 +141,11 @@ async fn pair_mobile_and_web_live(
     linked
 }
 
+/// Token de canal que el navegador vinculado envía en `X-Sync-Token`, derivado en Wasm de `K_sync`.
+fn web_sync_token() -> String {
+    active_sync_channel_token_core().expect("token de canal de la sesión web")
+}
+
 async fn push_web_delta(
     base_url: &str,
     channel_id: &str,
@@ -164,6 +170,7 @@ async fn push_web_delta(
     let resp = reqwest::Client::new()
         .post(format!("{base_url}/v1/sync/{channel_id}"))
         .header("content-type", "application/octet-stream")
+        .header("x-sync-token", web_sync_token())
         .body(opaque)
         .send()
         .await
@@ -268,6 +275,7 @@ async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
             "{base_url}/v1/sync/{}?after_seq=0",
             linked.channel_id
         ))
+        .header("x-sync-token", web_sync_token())
         .send()
         .await
         .expect("GET sync")
@@ -289,6 +297,7 @@ async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
 
     let gone_resp = http
         .get(format!("{base_url}/v1/sync/{}", linked.channel_id))
+        .header("x-sync-token", web_sync_token())
         .send()
         .await
         .expect("GET tras revocar");
@@ -664,6 +673,7 @@ async fn fetch_decrypted_deltas(
         .get(format!(
             "{base_url}/v1/sync/{channel_id}?after_seq={after_seq}"
         ))
+        .header("x-sync-token", web_sync_token())
         .send()
         .await
         .expect("GET /v1/sync")

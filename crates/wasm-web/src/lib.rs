@@ -733,6 +733,21 @@ pub fn open_active_sync_delta_core(opaque_blob: &[u8]) -> Result<String, WasmWeb
     Ok(serde_json::to_string(&delta)?)
 }
 
+/// Token de canal de la vinculación activa, para la cabecera `X-Sync-Token` de las peticiones a
+/// `/v1/sync/{channel_id}`. Se deriva aquí de `K_sync`; la clave no sale de Wasm.
+pub fn active_sync_channel_token_core() -> Result<String, WasmWebError> {
+    let guard = ACTIVE_SYNC_SESSION
+        .lock()
+        .map_err(|_| WasmWebError::Json("mutex de sesión bloqueado".to_string()))?;
+    let active = guard
+        .as_ref()
+        .ok_or(WasmWebError::Crypto(CryptoError::AeadAuthenticationFailed))?;
+    Ok(active
+        .sync_key
+        .channel_token_b64(&active.channel_id)
+        .to_string())
+}
+
 /// Cifra el estado local para persistencia opcional ("Recordar en este equipo") en OPFS / IndexedDB.
 pub fn seal_device_vault_core(
     device_token: &str,
@@ -992,6 +1007,11 @@ pub fn wasm_complete_qr_web_session(sealed_handshake: &[u8]) -> Result<String, J
 #[wasm_bindgen]
 pub fn wasm_seal_active_sync_delta(delta_json: &str) -> Result<Vec<u8>, JsValue> {
     seal_active_sync_delta_core(delta_json).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_active_sync_channel_token() -> Result<String, JsValue> {
+    active_sync_channel_token_core().map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]

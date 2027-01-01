@@ -5,8 +5,9 @@
 
 use recetario_crypto::{
     approve_qr_session_from_mobile, blake3_256, build_qr_pairing_uri, encode_base64url,
-    parse_qr_pairing_uri, verify_and_seal_for_mailbox, CryptoError, HybridSigningKeypair,
-    QrPairingSecret, QrWebEphemeralSession, QR_PAIRING_SECRET_BYTES,
+    parse_qr_pairing_uri, verify_and_seal_for_mailbox, verify_sync_channel_token, CryptoError,
+    HybridSigningKeypair, QrPairingSecret, QrWebEphemeralSession, SyncChannelKey,
+    QR_PAIRING_SECRET_BYTES,
 };
 
 const SESSION_ID: &str = "qrs-0123456789abcdef0123";
@@ -36,6 +37,78 @@ fn approval_with_qr_secret_completes_handshake() {
         verified.sync_key.to_base64url(),
         approval.sync_key.to_base64url()
     );
+}
+
+/// Los dos extremos obtienen el mismo token de canal a partir de la misma `K_sync`, el token no
+/// es la clave y el servidor lo puede comprobar con el hash que registró el móvil.
+#[test]
+fn channel_token_is_deterministic_and_differs_from_sync_key() {
+    let web = QrWebEphemeralSession::generate(SESSION_ID.to_string()).expect("sesión web");
+    let parsed = parse_qr_pairing_uri(&web.qr_uri()).expect("QR válido");
+    let mobile = HybridSigningKeypair::generate().expect("identidad del móvil");
+    let approval = approve_qr_session_from_mobile(
+        &parsed,
+        web.public_key_bytes(),
+        &mobile,
+        "ch-familia",
+        "Móvil de Ana",
+    )
+    .expect("aprobación");
+    let verified = web
+        .complete_handshake(&approval.sealed_handshake)
+        .expect("handshake");
+
+    let mobile_token = approval.sync_key.channel_token_b64("ch-familia");
+    let web_token = verified.sync_key.channel_token_b64("ch-familia");
+    assert_eq!(mobile_token.as_str(), web_token.as_str());
+    assert_eq!(
+        mobile_token.as_str(),
+        approval.sync_key.channel_token_b64("ch-familia").as_str(),
+        "la derivación es determinista"
+    );
+
+    let sync_key_b64 = approval.sync_key.to_base64url();
+    assert_ne!(
+        mobile_token.as_str(),
+        sync_key_b64,
+        "el token no es la clave"
+    );
+    assert_ne!(
+        mobile_token.as_str(),
+        approval.sync_key.channel_token_b64("ch-otra").as_str(),
+        "otro canal con la misma clave da otro token"
+    );
+    let other_key = SyncChannelKey::generate().expect("otra clave");
+    assert_ne!(
+        mobile_token.as_str(),
+        other_key.channel_token_b64("ch-familia").as_str(),
+        "otra clave da otro token"
+    );
+
+    assert_eq!(
+        approval.sync_token_hash_b64,
+        verified.sync_key.channel_token_hash_b64("ch-familia")
+    );
+    assert!(verify_sync_channel_token(
+        &web_token,
+        &approval.sync_token_hash_b64
+    ));
+    assert!(!verify_sync_channel_token(
+        &sync_key_b64,
+        &approval.sync_token_hash_b64
+    ));
+    assert!(!verify_sync_channel_token(
+        &other_key.channel_token_b64("ch-familia"),
+        &approval.sync_token_hash_b64
+    ));
+    assert!(!verify_sync_channel_token(
+        "",
+        &approval.sync_token_hash_b64
+    ));
+    assert!(!verify_sync_channel_token(
+        "no es base64url!",
+        &approval.sync_token_hash_b64
+    ));
 }
 
 #[test]

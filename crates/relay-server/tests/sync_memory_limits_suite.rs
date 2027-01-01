@@ -23,6 +23,8 @@ use tower::ServiceExt;
 
 const KIB: usize = 1024;
 const REVOKE_SECRET: [u8; 32] = [9_u8; 32];
+/// Token de canal que usan estas pruebas; el servidor solo recibe su hash al aprobar.
+const SYNC_TOKEN: [u8; 32] = [0x33_u8; 32];
 
 struct Relay {
     app: Router,
@@ -72,6 +74,7 @@ fn approve_request(channel_id: &str, initial_blob: Option<&[u8]>) -> ApproveQrSe
     ApproveQrSessionRequest {
         channel_id: channel_id.to_string(),
         revoke_token_hash_b64: encode_base64url(&blake3_256(&REVOKE_SECRET)),
+        sync_token_hash_b64: encode_base64url(&blake3_256(&SYNC_TOKEN)),
         sealed_handshake_b64: encode_base64url(&vec![
             7_u8;
             XWING_CIPHERTEXT_BYTES
@@ -111,29 +114,52 @@ async fn pair(
     .await
 }
 
+/// Envía un bloque con el token del canal, como haría uno de sus dos extremos.
 async fn post_delta(app: &Router, channel_id: &str, size: usize) -> (StatusCode, Vec<u8>) {
+    post_delta_with_token(app, channel_id, size, Some(&encode_base64url(&SYNC_TOKEN))).await
+}
+
+/// Envía un bloque con la cabecera `X-Sync-Token` indicada, o sin ella si es `None`.
+async fn post_delta_with_token(
+    app: &Router,
+    channel_id: &str,
+    size: usize,
+    token: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/sync/{channel_id}"))
+        .header("content-type", "application/octet-stream");
+    if let Some(token) = token {
+        builder = builder.header("x-sync-token", token);
+    }
     send(
         app,
-        Request::builder()
-            .method("POST")
-            .uri(format!("/v1/sync/{channel_id}"))
-            .header("content-type", "application/octet-stream")
+        builder
             .body(Body::from(vec![0x5a_u8; size]))
             .expect("petición"),
     )
     .await
 }
 
+/// Lista los bloques con el token del canal, como haría uno de sus dos extremos.
 async fn list_deltas(app: &Router, channel_id: &str) -> (StatusCode, Vec<u8>) {
-    send(
-        app,
-        Request::builder()
-            .method("GET")
-            .uri(format!("/v1/sync/{channel_id}?after_seq=0"))
-            .body(Body::empty())
-            .expect("petición"),
-    )
-    .await
+    list_deltas_with_token(app, channel_id, Some(&encode_base64url(&SYNC_TOKEN))).await
+}
+
+/// Lista los bloques con la cabecera `X-Sync-Token` indicada, o sin ella si es `None`.
+async fn list_deltas_with_token(
+    app: &Router,
+    channel_id: &str,
+    token: Option<&str>,
+) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(format!("/v1/sync/{channel_id}?after_seq=0"));
+    if let Some(token) = token {
+        builder = builder.header("x-sync-token", token);
+    }
+    send(app, builder.body(Body::empty()).expect("petición")).await
 }
 
 #[tokio::test]
@@ -531,4 +557,143 @@ async fn revoked_channel_stays_revoked_after_second_approve() {
         list_deltas(&relay.app, "canal-revocado").await.0,
         StatusCode::GONE
     );
+}
+
+// ---------------------------------------------------------------------------
+// Token de canal (`X-Sync-Token`)
+// ---------------------------------------------------------------------------
+
+/// Sin el token del canal, o con otro valor, `POST /v1/sync/{channel_id}` responde 403 y la cola
+/// no cambia: quien solo conoce el identificador no puede expulsar los bloques legítimos.
+#[tokio::test]
+async fn sync_post_without_channel_token_is_rejected() {
+    let relay = relay_with(SyncLimits::default(), 10_000);
+    let (status, _) = pair(&relay.app, "canal-token", Some(&[b'L'; 64])).await;
+    assert_eq!(status, StatusCode::OK);
+    let bytes_before = relay.hub.stored_sync_bytes();
+
+    // 64 envíos sin cabecera: los que bastaban para vaciar la cola cuando no se pedía el token.
+    for _ in 0..64 {
+        let (status, body) = post_delta_with_token(&relay.app, "canal-token", 64, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&body), "missing_sync_token");
+    }
+
+    // Otro token, un valor que no es base64url y el propio hash que guarda el servidor.
+    let other_token = encode_base64url(&[0x44_u8; 32]);
+    let stored_hash = encode_base64url(&blake3_256(&SYNC_TOKEN));
+    for token in [
+        other_token.as_str(),
+        "no-es-base64url!",
+        stored_hash.as_str(),
+    ] {
+        let (status, body) =
+            post_delta_with_token(&relay.app, "canal-token", 64, Some(token)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{token}");
+        assert_eq!(error_code(&body), "invalid_sync_token", "{token}");
+    }
+    assert_eq!(relay.hub.stored_sync_bytes(), bytes_before);
+
+    let (status, body) = list_deltas(&relay.app, "canal-token").await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: ListSyncDeltasResponse = serde_json::from_slice(&body).expect("lista");
+    assert_eq!(listed.latest_seq, 1);
+    assert_eq!(
+        listed.deltas.iter().map(|d| d.seq).collect::<Vec<_>>(),
+        vec![1],
+        "el bloque legítimo sigue en la cola"
+    );
+
+    // Con el token del canal el envío se acepta.
+    let (status, _) = post_delta(&relay.app, "canal-token", 64).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+/// `GET /v1/sync/{channel_id}` no entrega bloques, ni su número ni sus fechas, sin el token.
+#[tokio::test]
+async fn sync_get_without_channel_token_is_rejected() {
+    let relay = relay_with(SyncLimits::default(), 10_000);
+    let (status, _) = pair(&relay.app, "canal-token", Some(&[b'L'; 64])).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = list_deltas_with_token(&relay.app, "canal-token", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error_code(&body), "missing_sync_token");
+    assert!(!String::from_utf8_lossy(&body).contains("blob_b64"));
+
+    let other_token = encode_base64url(&[0x44_u8; 32]);
+    let (status, body) =
+        list_deltas_with_token(&relay.app, "canal-token", Some(&other_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(error_code(&body), "invalid_sync_token");
+    assert!(!String::from_utf8_lossy(&body).contains("blob_b64"));
+
+    // Un canal revocado tampoco dice que lo está a quien no presenta el token.
+    assert_eq!(
+        pair(&relay.app, "canal-anulado", None).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = send(
+        &relay.app,
+        Request::builder()
+            .method("DELETE")
+            .uri("/v1/sync/canal-anulado")
+            .header("x-revoke-secret", encode_base64url(&REVOKE_SECRET))
+            .body(Body::empty())
+            .expect("petición"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = list_deltas_with_token(&relay.app, "canal-anulado", Some(&other_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        list_deltas(&relay.app, "canal-anulado").await.0,
+        StatusCode::GONE
+    );
+
+    let (status, body) = list_deltas(&relay.app, "canal-token").await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: ListSyncDeltasResponse = serde_json::from_slice(&body).expect("lista");
+    assert_eq!(listed.deltas.len(), 1);
+}
+
+/// La aprobación tiene que traer el hash del token de canal con su tamaño; si no, no crea el canal.
+#[tokio::test]
+async fn approval_requires_a_valid_sync_token_hash() {
+    let relay = relay_with(SyncLimits::default(), 10_000);
+    for (hash, expected_code) in [
+        ("no es base64url!".to_string(), "invalid_sync_token_hash"),
+        (
+            encode_base64url(&[1_u8; 16]),
+            "invalid_sync_token_hash_size",
+        ),
+    ] {
+        let (status, body) = send(
+            &relay.app,
+            json_post(
+                "/v1/qr/session",
+                &CreateQrSessionRequest {
+                    session_id: None,
+                    xwing_pubkey_b64: encode_base64url(&vec![3_u8; XWING_PUBLIC_KEY_BYTES]),
+                },
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let session: CreateQrSessionResponse = serde_json::from_slice(&body).expect("sesión");
+
+        let mut request = approve_request("canal-sin-hash", None);
+        request.sync_token_hash_b64 = hash;
+        let (status, body) = send(
+            &relay.app,
+            json_post(
+                &format!("/v1/qr/session/{}/approve", session.session_id),
+                &request,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error_code(&body), expected_code);
+    }
+    assert_eq!(relay.hub.sync_channel_count(), 0);
 }

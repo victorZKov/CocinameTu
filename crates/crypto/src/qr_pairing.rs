@@ -23,6 +23,9 @@ pub const QR_PAIRING_SECRET_BYTES: usize = 16;
 const QR_APPROVAL_MAGIC_V2: &[u8; 8] = b"CMTQRP02";
 const QR_APPROVAL_KEY_CONTEXT: &str = "cocinametu qr pairing v2 approval key";
 const QR_APPROVAL_AAD_DOMAIN: &[u8] = b"cocinametu-qr-approval-v2|";
+/// Contexto de derivación del token de canal. Es distinto del de cualquier clave de cifrado, de
+/// modo que el token no sirve para descifrar ni para obtener `K_sync`.
+const SYNC_CHANNEL_TOKEN_CONTEXT: &str = "cocinametu sync channel v1 relay token";
 const AEAD_TAG_BYTES: usize = 16;
 
 /// Secreto aleatorio de 128 bits que el navegador genera para cada sesión QR.
@@ -122,6 +125,31 @@ impl SyncChannelKey {
 
     pub const fn as_bytes(&self) -> &[u8; SYMMETRIC_KEY_BYTES] {
         &self.0
+    }
+
+    fn channel_token_raw(&self, channel_id: &str) -> zeroize::Zeroizing<[u8; BLAKE3_HASH_BYTES]> {
+        let mut hasher = blake3::Hasher::new_derive_key(SYNC_CHANNEL_TOKEN_CONTEXT);
+        hasher.update(&self.0);
+        hasher.update(channel_id.as_bytes());
+        zeroize::Zeroizing::new(*hasher.finalize().as_bytes())
+    }
+
+    /// Token con el que los dos extremos de un canal se identifican ante el servidor (cabecera
+    /// `X-Sync-Token`), en base64url.
+    ///
+    /// Sale de `K_sync` y del identificador del canal con `BLAKE3 derive_key` y un contexto propio.
+    /// El servidor recibe el token, pero no puede obtener de él la clave con la que se cifran los
+    /// bloques.
+    pub fn channel_token_b64(&self, channel_id: &str) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(encode_base64url(
+            self.channel_token_raw(channel_id).as_ref(),
+        ))
+    }
+
+    /// `base64url(BLAKE3(token de canal))`: lo que el móvil registra en el servidor al aprobar la
+    /// vinculación. El servidor guarda este valor, no el token.
+    pub fn channel_token_hash_b64(&self, channel_id: &str) -> String {
+        encode_base64url(&blake3_256(self.channel_token_raw(channel_id).as_ref()))
     }
 }
 
@@ -405,6 +433,8 @@ pub struct MobileQrApprovalBundle {
     pub sync_key: SyncChannelKey,
     pub revoke_secret_b64: zeroize::Zeroizing<String>,
     pub revoke_token_hash_b64: String,
+    /// `base64url(BLAKE3(token de canal))`, para `sync_token_hash_b64` de la aprobación.
+    pub sync_token_hash_b64: String,
     pub sealed_handshake: Vec<u8>,
 }
 
@@ -488,18 +518,33 @@ pub fn approve_qr_session_from_mobile(
         &envelope,
     )?;
 
+    let sync_token_hash_b64 = sync_key.channel_token_hash_b64(channel_id);
+
     Ok(MobileQrApprovalBundle {
         channel_id: channel_id.to_string(),
         sync_key,
         revoke_secret_b64,
         revoke_token_hash_b64,
+        sync_token_hash_b64,
         sealed_handshake,
     })
 }
 
 /// Verifica en tiempo constante un `X-Revoke-Secret` recibido contra el `revoke_token_hash_b64` registrado.
 pub fn verify_revoke_secret(revoke_secret_b64: &str, expected_hash_b64: &str) -> bool {
-    let Ok(mut raw_secret) = decode_base64url(revoke_secret_b64) else {
+    secret_matches_blake3_hash(revoke_secret_b64, expected_hash_b64)
+}
+
+/// Verifica en tiempo constante un `X-Sync-Token` recibido contra el `sync_token_hash_b64`
+/// registrado al aprobar la vinculación.
+pub fn verify_sync_channel_token(token_b64: &str, expected_hash_b64: &str) -> bool {
+    secret_matches_blake3_hash(token_b64, expected_hash_b64)
+}
+
+/// `true` si `BLAKE3(secret)` coincide con el hash esperado. La comparación de `blake3::Hash`
+/// es en tiempo constante.
+fn secret_matches_blake3_hash(secret_b64: &str, expected_hash_b64: &str) -> bool {
+    let Ok(mut raw_secret) = decode_base64url(secret_b64) else {
         return false;
     };
     let Ok(expected_raw) = decode_base64url(expected_hash_b64) else {

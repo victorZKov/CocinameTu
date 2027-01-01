@@ -1780,6 +1780,7 @@ impl TauriCoreState {
         let req = ApproveQrSessionRequest {
             channel_id,
             revoke_token_hash_b64: approval.revoke_token_hash_b64,
+            sync_token_hash_b64: approval.sync_token_hash_b64,
             sealed_handshake_b64: encode_base64url(&approval.sealed_handshake),
             initial_sync_blob_b64: Some(encode_base64url(&encrypted_snapshot)),
         };

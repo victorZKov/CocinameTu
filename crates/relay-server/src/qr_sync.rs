@@ -11,14 +11,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
 use recetario_crypto::{
-    decode_base64url, encode_base64url, verify_revoke_secret, BLAKE3_HASH_BYTES,
-    XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES,
+    decode_base64url, encode_base64url, verify_revoke_secret, verify_sync_channel_token,
+    BLAKE3_HASH_BYTES, XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_domain::new_uuid_v7;
 pub use recetario_domain::relay_protocol::{
     ApproveQrSessionRequest, ApproveQrSessionResponse, CreateQrSessionRequest,
     CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
-    RevokeSyncChannelResponse, SyncDeltaWire, SyncFetchQuery,
+    RevokeSyncChannelResponse, SyncDeltaWire, SyncFetchQuery, SYNC_TOKEN_HEADER,
 };
 use tokio::sync::watch;
 
@@ -85,6 +85,8 @@ pub enum SyncStoreError {
     ChannelAlreadyExists,
     #[error("secreto de revocación inválido")]
     InvalidRevokeSecret,
+    #[error("token de canal inválido")]
+    InvalidSyncToken,
     #[error("almacén de canales bloqueado por un fallo anterior")]
     Poisoned,
 }
@@ -110,6 +112,8 @@ struct StoredSyncDelta {
 
 struct SyncChannelEntry {
     revoke_token_hash_b64: String,
+    /// `base64url(BLAKE3(token de canal))`. Leer o escribir en el canal exige presentar el token.
+    sync_token_hash_b64: String,
     /// Instante de la revocación; `None` mientras el canal está activo.
     revoked_at: Option<Instant>,
     next_seq: u64,
@@ -155,6 +159,7 @@ impl SyncChannelStore {
         limits: &SyncLimits,
         channel_id: String,
         revoke_token_hash_b64: String,
+        sync_token_hash_b64: String,
         initial_blob: Option<Bytes>,
         now: Instant,
     ) -> Result<Option<u64>, SyncStoreError> {
@@ -192,6 +197,7 @@ impl SyncChannelStore {
             channel_id,
             SyncChannelEntry {
                 revoke_token_hash_b64,
+                sync_token_hash_b64,
                 revoked_at: None,
                 next_seq,
                 deltas,
@@ -203,12 +209,14 @@ impl SyncChannelStore {
         Ok(initial_seq)
     }
 
-    /// Añade un blob a un canal. Antes descarta los bloques más antiguos del propio canal que hagan
-    /// falta para respetar sus topes; si aun así no cabe en el presupuesto global, no cambia nada.
+    /// Añade un blob a un canal si `token_b64` es el token del canal. Antes descarta los bloques
+    /// más antiguos del propio canal que hagan falta para respetar sus topes; si aun así no cabe
+    /// en el presupuesto global, no cambia nada.
     fn push(
         &mut self,
         limits: &SyncLimits,
         channel_id: &str,
+        token_b64: &str,
         blob: Bytes,
         now: Instant,
     ) -> Result<u64, SyncStoreError> {
@@ -216,6 +224,9 @@ impl SyncChannelStore {
             .channels
             .get_mut(channel_id)
             .ok_or(SyncStoreError::ChannelNotFound)?;
+        if !verify_sync_channel_token(token_b64, &ch.sync_token_hash_b64) {
+            return Err(SyncStoreError::InvalidSyncToken);
+        }
         if ch.revoked_at.is_some() {
             return Err(SyncStoreError::ChannelRevoked);
         }
@@ -263,10 +274,12 @@ impl SyncChannelStore {
         Ok(seq)
     }
 
-    /// Devuelve el último número de secuencia y los bloques posteriores a `after_seq`.
+    /// Devuelve el último número de secuencia y los bloques posteriores a `after_seq`, si
+    /// `token_b64` es el token del canal. Una lectura sin el token no cuenta como actividad.
     fn fetch(
         &mut self,
         channel_id: &str,
+        token_b64: &str,
         after_seq: u64,
         now: Instant,
     ) -> Result<(u64, Vec<StoredSyncDelta>), SyncStoreError> {
@@ -274,6 +287,9 @@ impl SyncChannelStore {
             .channels
             .get_mut(channel_id)
             .ok_or(SyncStoreError::ChannelNotFound)?;
+        if !verify_sync_channel_token(token_b64, &ch.sync_token_hash_b64) {
+            return Err(SyncStoreError::InvalidSyncToken);
+        }
         if ch.revoked_at.is_some() {
             return Err(SyncStoreError::ChannelRevoked);
         }
@@ -370,6 +386,7 @@ impl QrSyncHub {
         &self,
         channel_id: String,
         revoke_token_hash_b64: String,
+        sync_token_hash_b64: String,
         initial_blob: Option<Bytes>,
         now: Instant,
     ) -> Result<Option<u64>, SyncStoreError> {
@@ -380,6 +397,7 @@ impl QrSyncHub {
                 &self.sync_limits,
                 channel_id,
                 revoke_token_hash_b64,
+                sync_token_hash_b64,
                 initial_blob,
                 now,
             )
@@ -388,25 +406,27 @@ impl QrSyncHub {
     fn push_delta(
         &self,
         channel_id: &str,
+        token_b64: &str,
         blob: Bytes,
         now: Instant,
     ) -> Result<u64, SyncStoreError> {
         self.channels
             .lock()
             .map_err(|_| SyncStoreError::Poisoned)?
-            .push(&self.sync_limits, channel_id, blob, now)
+            .push(&self.sync_limits, channel_id, token_b64, blob, now)
     }
 
     fn fetch_deltas(
         &self,
         channel_id: &str,
+        token_b64: &str,
         after_seq: u64,
         now: Instant,
     ) -> Result<(u64, Vec<StoredSyncDelta>), SyncStoreError> {
         self.channels
             .lock()
             .map_err(|_| SyncStoreError::Poisoned)?
-            .fetch(channel_id, after_seq, now)
+            .fetch(channel_id, token_b64, after_seq, now)
     }
 
     fn revoke_channel(
@@ -482,12 +502,34 @@ fn sync_store_error_response(err: SyncStoreError) -> Response {
             "invalid_revoke_secret",
             "secreto de revocación inválido",
         ),
+        SyncStoreError::InvalidSyncToken => json_error(
+            StatusCode::FORBIDDEN,
+            "invalid_sync_token",
+            "el token de canal no corresponde a este canal",
+        ),
         SyncStoreError::Poisoned => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "lock_error",
             "error interno",
         ),
     }
+}
+
+/// Token de canal de la cabecera `X-Sync-Token`, sin espacios alrededor. `None` si falta o está vacía.
+fn sync_token_from_headers(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(SYNC_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn missing_sync_token_response() -> Response {
+    json_error(
+        StatusCode::FORBIDDEN,
+        "missing_sync_token",
+        "falta la cabecera X-Sync-Token",
+    )
 }
 
 /// `POST /v1/qr/session` — Registra `pk_web` (`1.216` B) en memoria con `TTL` estricto de 120s.
@@ -640,6 +682,21 @@ pub async fn handle_approve_qr_session(
         );
     }
 
+    let Ok(sync_token_hash_raw) = decode_base64url(&req.sync_token_hash_b64) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_sync_token_hash",
+            "sync_token_hash_b64 inválido",
+        );
+    };
+    if sync_token_hash_raw.len() != BLAKE3_HASH_BYTES {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_sync_token_hash_size",
+            "sync_token_hash debe medir 32 bytes",
+        );
+    }
+
     let Ok(handshake_bytes) = decode_base64url(&req.sealed_handshake_b64) else {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -706,6 +763,7 @@ pub async fn handle_approve_qr_session(
         initial_seq = match state.qr_hub.register_channel(
             req.channel_id.clone(),
             req.revoke_token_hash_b64,
+            req.sync_token_hash_b64,
             initial_blob_opt,
             Instant::now(),
         ) {
@@ -857,9 +915,11 @@ pub async fn handle_qr_session_stream(
 }
 
 /// `POST /v1/sync/{channel_id}` — Almacena un delta diferencial cifrado opaco (`XChaCha20-Poly1305`).
+/// Exige el token del canal en `X-Sync-Token`; sin él o con otro valor responde `403`.
 pub async fn handle_post_sync_delta(
     State(state): State<RelayAppState>,
     AxumPath(channel_id): AxumPath<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if !is_safe_identifier(&channel_id) {
@@ -869,6 +929,9 @@ pub async fn handle_post_sync_delta(
             "channel_id inválido",
         );
     }
+    let Some(token_b64) = sync_token_from_headers(&headers) else {
+        return missing_sync_token_response();
+    };
     if body.len() < XCHACHA20_NONCE_BYTES + 16 {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -885,7 +948,10 @@ pub async fn handle_post_sync_delta(
     }
 
     let size_bytes = body.len();
-    let seq = match state.qr_hub.push_delta(&channel_id, body, Instant::now()) {
+    let seq = match state
+        .qr_hub
+        .push_delta(&channel_id, token_b64, body, Instant::now())
+    {
         Ok(seq) => seq,
         Err(err) => return sync_store_error_response(err),
     };
@@ -902,10 +968,12 @@ pub async fn handle_post_sync_delta(
 }
 
 /// `GET /v1/sync/{channel_id}?after_seq=N` — Descarga los deltas cifrados opacos pendientes.
+/// Exige el token del canal en `X-Sync-Token`; sin él o con otro valor responde `403`.
 pub async fn handle_get_sync_deltas(
     State(state): State<RelayAppState>,
     AxumPath(channel_id): AxumPath<String>,
     Query(query): Query<SyncFetchQuery>,
+    headers: HeaderMap,
 ) -> Response {
     if !is_safe_identifier(&channel_id) {
         return json_error(
@@ -914,16 +982,20 @@ pub async fn handle_get_sync_deltas(
             "channel_id inválido",
         );
     }
+    let Some(token_b64) = sync_token_from_headers(&headers) else {
+        return missing_sync_token_response();
+    };
     let after = query.after_seq.unwrap_or(0);
 
     // Los bloques se copian por referencia dentro del cerrojo y se codifican fuera de él.
-    let (latest_seq, pending) = match state
-        .qr_hub
-        .fetch_deltas(&channel_id, after, Instant::now())
-    {
-        Ok(found) => found,
-        Err(err) => return sync_store_error_response(err),
-    };
+    let (latest_seq, pending) =
+        match state
+            .qr_hub
+            .fetch_deltas(&channel_id, token_b64, after, Instant::now())
+        {
+            Ok(found) => found,
+            Err(err) => return sync_store_error_response(err),
+        };
     let deltas = pending
         .iter()
         .map(|d| SyncDeltaWire {

@@ -34,9 +34,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use qr_pairing::{
     approve_qr_session_from_mobile, build_qr_pairing_uri, encode_qr_svg_geometry, open_sync_delta,
     parse_qr_pairing_uri, render_qr_code_svg, seal_sync_delta, verify_revoke_secret,
-    MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret, QrSvgGeometry,
-    QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1, VerifiedWebSyncChannel,
-    QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
+    verify_sync_channel_token, MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret,
+    QrSvgGeometry, QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1,
+    VerifiedWebSyncChannel, QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
 };
 pub use recetario_domain::{ShareBundleV1, SharedRecipeEntry, SHARE_BUNDLE_VERSION_V1};
 pub use sharing::{

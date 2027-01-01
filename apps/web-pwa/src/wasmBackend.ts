@@ -46,6 +46,7 @@ import {
 } from './deviceVault.js';
 import seedData from './generated/catalog_seed.json';
 import initWasm, {
+  wasm_active_sync_channel_token,
   wasm_analyze_nutrition,
   wasm_apply_import,
   wasm_begin_qr_web_session,
@@ -632,8 +633,17 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.ensureOpened();
     if (!this.linkedChannelId) return { appliedDeltas: 0, revoked: false };
 
+    // El servidor solo entrega los bloques a quien presenta el token del canal. Sin sesión
+    // vinculada en Wasm no hay token y no se pide nada.
+    let syncToken: string;
+    try {
+      syncToken = wasm_active_sync_channel_token();
+    } catch {
+      return { appliedDeltas: 0, revoked: false };
+    }
     const resp = await fetch(
       `/v1/sync/${encodeURIComponent(this.linkedChannelId)}?after_seq=${this.lastSyncedSeq}`,
+      { headers: { 'x-sync-token': syncToken } },
     );
     if (resp.status === 410) {
       await this.logoutAndWipeLocalData();
@@ -694,7 +704,10 @@ export class WasmPwaBackend implements RecetarioBackend {
       copy.set(opaque);
       const resp = await fetch(`/v1/sync/${encodeURIComponent(this.linkedChannelId)}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
+        headers: {
+          'content-type': 'application/octet-stream',
+          'x-sync-token': wasm_active_sync_channel_token(),
+        },
         body: copy.buffer,
       });
       if (resp.status === 410) {

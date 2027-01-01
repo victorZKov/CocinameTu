@@ -27,6 +27,7 @@ use recetario_db::{
 use recetario_domain::relay_protocol::{
     current_unix_seconds, ListMailboxItemsResponse, ListSyncDeltasResponse, MailboxItemMeta,
     PostSyncDeltaResponse, RegisterMailboxRequest, ShareUploadResponse, DELETE_SECRET_HEADER,
+    SYNC_TOKEN_HEADER,
 };
 use recetario_domain::{
     new_uuid_v7, sanitize_public_hint_title, slugify, ExtractionEngine, RecipeDocV1, ShareBundleV1,
@@ -1799,6 +1800,7 @@ impl TauriCoreState {
             channel_id: String,
             base_url: String,
             next_seq: u64,
+            sync_token: zeroize::Zeroizing<String>,
             sealed_blob: Vec<u8>,
             ack_items: Vec<(String, i64)>,
             upserted_count: u32,
@@ -1874,6 +1876,7 @@ impl TauriCoreState {
                     channel_id: channel_id.clone(),
                     base_url: rec.info.relay_base_url.trim_end_matches('/').to_string(),
                     next_seq,
+                    sync_token: rec.sync_key.channel_token_b64(channel_id),
                     sealed_blob,
                     ack_items,
                     upserted_count,
@@ -1901,6 +1904,7 @@ impl TauriCoreState {
             let response = client
                 .post(&url)
                 .header("content-type", "application/octet-stream")
+                .header(SYNC_TOKEN_HEADER, job.sync_token.as_str())
                 .body(job.sealed_blob)
                 .send()
                 .await
@@ -2029,7 +2033,13 @@ impl TauriCoreState {
                 ));
             }
             let url = format!("{base_url}/v1/sync/{channel_id}?after_seq={after_seq}");
-            let response = client.get(&url).send().await.map_err(|err| {
+            let sync_token = sync_key.channel_token_b64(&channel_id);
+            let response = client
+                .get(&url)
+                .header(SYNC_TOKEN_HEADER, sync_token.as_str())
+                .send()
+                .await
+                .map_err(|err| {
                 if err.is_timeout() {
                     sharing_error(
                         "sync_timeout",

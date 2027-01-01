@@ -4,6 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Cabecera con el secreto de borrado en base64url (`DELETE /v1/share/{id}` y confirmación de buzón).
 pub const DELETE_SECRET_HEADER: &str = "x-delete-secret";
 
+/// Cabecera con el token de canal en base64url (`POST` y `GET /v1/sync/{channel_id}`).
+pub const SYNC_TOKEN_HEADER: &str = "x-sync-token";
+
 /// Longitud en bytes del secreto de borrado que genera el cliente.
 pub const DELETE_SECRET_BYTES: usize = 32;
 
@@ -119,6 +122,9 @@ pub struct CreateQrSessionResponse {
 pub struct ApproveQrSessionRequest {
     pub channel_id: String,
     pub revoke_token_hash_b64: String,
+    /// `base64url(BLAKE3(token de canal))`. El servidor exige después ese token en la cabecera
+    /// `X-Sync-Token` para leer o escribir en el canal.
+    pub sync_token_hash_b64: String,
     pub sealed_handshake_b64: String,
     pub initial_sync_blob_b64: Option<String>,
 }

@@ -21,9 +21,9 @@ use recetario_relay_server::{
 };
 use tower::ServiceExt;
 use wasm_web::{
-    begin_qr_web_session_core, complete_qr_web_session_core, destroy_web_session_core,
-    open_active_sync_delta_core, open_device_vault_core, seal_active_sync_delta_core,
-    seal_device_vault_core, WasmQrSessionPaired, WasmQrSessionStarted,
+    active_sync_channel_token_core, begin_qr_web_session_core, complete_qr_web_session_core,
+    destroy_web_session_core, open_active_sync_delta_core, open_device_vault_core,
+    seal_active_sync_delta_core, seal_device_vault_core, WasmQrSessionPaired, WasmQrSessionStarted,
 };
 
 /// Serializa tests que usan los singletons estáticos `PENDING_QR_SESSION` / `ACTIVE_SYNC_SESSION` de `wasm-web`.
@@ -202,6 +202,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     let approve_req = ApproveQrSessionRequest {
         channel_id: channel_id.to_string(),
         revoke_token_hash_b64: mobile_approval.revoke_token_hash_b64.clone(),
+        sync_token_hash_b64: mobile_approval.sync_token_hash_b64.clone(),
         sealed_handshake_b64: encode_base64url(&mobile_approval.sealed_handshake),
         initial_sync_blob_b64: Some(encode_base64url(&initial_opaque_blob)),
     };
@@ -262,6 +263,16 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
     assert_eq!(paired.channel_id, channel_id);
     assert_eq!(paired.device_label, "iPhone de la Abuela");
 
+    // El navegador deriva de `K_sync` el mismo token de canal que el móvil registró con su hash.
+    let web_sync_token = active_sync_channel_token_core().expect("token de canal en Wasm");
+    assert_eq!(
+        web_sync_token,
+        mobile_approval
+            .sync_key
+            .channel_token_b64(channel_id)
+            .as_str()
+    );
+
     // 5. El navegador descarga el delta opaco desde `/v1/sync/{channel_id}` y lo descifra en RAM Wasm
     let sync_get_resp = app
         .clone()
@@ -269,6 +280,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
             Request::builder()
                 .method("GET")
                 .uri(format!("/v1/sync/{channel_id}?after_seq=0"))
+                .header("x-sync-token", web_sync_token.as_str())
                 .body(Body::empty())
                 .expect("GET sync"),
         )
@@ -316,6 +328,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
                 .method("POST")
                 .uri(format!("/v1/sync/{channel_id}"))
                 .header("content-type", "application/octet-stream")
+                .header("x-sync-token", web_sync_token.as_str())
                 .body(Body::from(web_cipher))
                 .expect("POST sync"),
         )
@@ -381,6 +394,7 @@ async fn phase6_e2e_qr_pairing_sse_opaque_sync_vault_and_revocation() {
             Request::builder()
                 .method("GET")
                 .uri(format!("/v1/sync/{channel_id}"))
+                .header("x-sync-token", web_sync_token.as_str())
                 .body(Body::empty())
                 .expect("GET tras revocación"),
         )
@@ -506,6 +520,7 @@ async fn relay_never_receives_qr_secret() {
     let approve_body = serde_json::to_string(&ApproveQrSessionRequest {
         channel_id: approval.channel_id.clone(),
         revoke_token_hash_b64: approval.revoke_token_hash_b64.clone(),
+        sync_token_hash_b64: approval.sync_token_hash_b64.clone(),
         sealed_handshake_b64: encode_base64url(&approval.sealed_handshake),
         initial_sync_blob_b64: None,
     })
