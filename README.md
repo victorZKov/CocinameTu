@@ -81,9 +81,9 @@ CocinameTu/
 ```bash
 # Verificar formato, compilación Wasm post-cuántica, linter estricto y tests en Rust
 cargo fmt --all -- --check
-cargo check -p wasm-web --target wasm32-unknown-unknown
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo check --locked -p wasm-web --target wasm32-unknown-unknown
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # Instalar dependencias frontend, pasar svelte-check + tsc estricto y empaquetar PWA + Tauri UI
 pnpm install
@@ -131,7 +131,7 @@ El binario `recetario-relay-server` puede servir tanto la API ciega post-cuánti
 ```bash
 # Ejecución directa local sirviendo estáticos compilados y datos ciegos en disco
 pnpm --filter @recetario/web-pwa build
-RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run -p recetario-relay-server
+RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BIND_ADDR=127.0.0.1:8787 cargo run --locked -p recetario-relay-server
 
 # O despliegue contenedorizado endurecido (read-only rootfs, usuario no-root)
 docker compose up --build -d

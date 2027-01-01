@@ -15,5 +15,5 @@ Lee `SPEC.md` y `progress.md` antes de escribir código. Toda decisión arquitec
 ## Criterio de "Terminado" por Fase
 Antes de dar una tarea por completada, debes ejecutar y dejar en verde:
 - `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`
+- `cargo test --locked --workspace`
