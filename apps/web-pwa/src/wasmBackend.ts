@@ -286,6 +286,7 @@ export interface WasmPwaBackendDeps {
   buildRecipeCardJson: (docJson: string, catalogJson: string) => string;
   parseOcrRecipe: (rawText: string, catalogJson: string) => string;
   buildWrittenRecipe: (fieldsJson: string, existingJson: string, catalogJson: string) => string;
+  sealShareLink: (payloadJson: string) => string;
   destroyWebSession: () => void;
   decodeBase64Url: (input: string) => Uint8Array;
   fetchImpl: typeof fetch;
@@ -306,6 +307,7 @@ function defaultBackendDeps(): WasmPwaBackendDeps {
     buildRecipeCardJson: wasm_build_recipe_card_json,
     parseOcrRecipe: wasm_parse_ocr_recipe,
     buildWrittenRecipe: wasm_build_written_recipe,
+    sealShareLink: wasm_seal_share_link,
     destroyWebSession: wasm_destroy_web_session,
     decodeBase64Url: wasm_decode_base64url,
     fetchImpl: (...args) => fetch(...args),
@@ -1189,19 +1191,25 @@ export class WasmPwaBackend implements RecetarioBackend {
     public_hint_title: string | null;
   } | null> {
     const params = new URLSearchParams({ delete_hash: sealed.delete_hash_b64 });
-    if (sealed.public_hint_title) {
-      params.set('public_hint_title', sealed.public_hint_title);
-    }
-    const rawOpaque = wasm_decode_base64url(sealed.opaque_blob_b64);
+    const rawOpaque = this.deps.decodeBase64Url(sealed.opaque_blob_b64);
     const copy = new Uint8Array(rawOpaque.byteLength);
     copy.set(rawOpaque);
 
+    const formData = new FormData();
+    formData.append(
+      'blob',
+      new Blob([copy.buffer], { type: 'application/octet-stream' }),
+      'share.bin',
+    );
+    if (sealed.public_hint_title) {
+      formData.append('public_hint_title', sealed.public_hint_title);
+    }
+
     let resp: Response;
     try {
-      resp = await fetch(`/v1/share?${params.toString()}`, {
+      resp = await this.deps.fetchImpl(`/v1/share?${params.toString()}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
-        body: copy.buffer,
+        body: formData,
       });
     } catch {
       throw new Error(
@@ -1245,7 +1253,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     let sealed: SealedShareLink;
     try {
       sealed = JSON.parse(
-        wasm_seal_share_link(JSON.stringify({ pack, public_preview: request.public_preview })),
+        this.deps.sealShareLink(JSON.stringify({ pack, public_preview: request.public_preview })),
       ) as SealedShareLink;
     } catch (err) {
       throw wasmFailure(err, 'No se ha podido preparar el envío.');
@@ -1255,7 +1263,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     const nowUnix = Math.floor(Date.now() / 1000);
     const shareId = uploaded?.id ?? `local-${crypto.randomUUID().replace(/-/g, '')}`;
     if (!uploaded) {
-      this.localShares.set(shareId, wasm_decode_base64url(sealed.opaque_blob_b64));
+      this.localShares.set(shareId, this.deps.decodeBase64Url(sealed.opaque_blob_b64));
     }
 
     const view: ShareLinkView = {

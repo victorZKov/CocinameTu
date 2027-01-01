@@ -733,15 +733,21 @@ impl TauriCoreState {
         let upload = self.prepare_share_upload(&request)?;
         let byte_length = upload.opaque_blob.len();
 
-        let mut query: Vec<(&str, &str)> = vec![("delete_hash", upload.delete_hash_b64.as_str())];
-        if let Some(hint) = upload.public_hint_title.as_deref() {
-            query.push(("public_hint_title", hint));
-        }
+        let query: [(&str, &str); 1] = [("delete_hash", upload.delete_hash_b64.as_str())];
+        let boundary = format!("----cocinametu-{}", new_uuid_v7());
+        let multipart_body = build_share_multipart_body(
+            &boundary,
+            &upload.opaque_blob,
+            upload.public_hint_title.as_deref(),
+        );
         let response = http_client()?
             .post(format!("{}/v1/share", upload.relay_base_url))
             .query(&query)
-            .header("content-type", "application/octet-stream")
-            .body(upload.opaque_blob)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(multipart_body)
             .send()
             .await
             .map_err(|_| offline_error())?;
@@ -1331,6 +1337,35 @@ impl TauriCoreState {
         }
         Ok((box_id, envelope_len))
     }
+}
+
+fn build_share_multipart_body(
+    boundary: &str,
+    opaque_blob: &[u8],
+    public_hint_title: Option<&str>,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(
+        opaque_blob.len() + public_hint_title.map_or(0, str::len) + boundary.len() * 3 + 160,
+    );
+    if let Some(hint) = public_hint_title {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(
+            b"\r\nContent-Disposition: form-data; name=\"public_hint_title\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        );
+        body.extend_from_slice(hint.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"blob\"; filename=\"share.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+    );
+    body.extend_from_slice(opaque_blob);
+    body.extend_from_slice(b"\r\n--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+    body
 }
 
 #[cfg(test)]
@@ -2043,5 +2078,71 @@ mod tests {
             state.list_recipes().expect("list unchanged").len(),
             initial_count + 3
         );
+    }
+
+    #[tokio::test]
+    async fn create_share_link_sends_public_hint_title_in_body_not_url_query() {
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured_uris: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_uris);
+        let spy_app = recetario_relay_server::build_relay_router(
+            recetario_relay_server::RelayAppState::new_in_memory(),
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    if let Ok(mut guard) = captured.lock() {
+                        guard.push(req.uri().to_string());
+                    }
+                    next.run(req).await
+                }
+            },
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind spy server");
+        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, spy_app).await;
+        });
+
+        let state = TauriCoreState::new_in_memory_seeded().expect("seeded");
+        state.set_relay_base_url(&base_url).expect("relay url");
+        let recipes = state.list_recipes().expect("recipes");
+        let first = &recipes[0];
+
+        let link = state
+            .create_share_link(ShareRequestDto {
+                recipe_ids: vec![first.doc.id.clone()],
+                bundle_title: None,
+                shared_by: Some("Abuela Carmen".to_string()),
+                covers: HashMap::new(),
+                public_preview: true,
+            })
+            .await
+            .expect("create_share_link");
+
+        assert!(
+            link.public_hint_title.is_some(),
+            "la respuesta debe conservar public_hint_title"
+        );
+        let uris = captured_uris.lock().expect("lock").clone();
+        assert_eq!(uris.len(), 1);
+        assert!(
+            !uris[0].contains("public_hint_title"),
+            "la URL de POST /v1/share no debe incluir public_hint_title: {}",
+            uris[0]
+        );
+        assert!(
+            uris[0].starts_with("/v1/share?delete_hash="),
+            "URL inesperada: {}",
+            uris[0]
+        );
+
+        server_handle.abort();
     }
 }

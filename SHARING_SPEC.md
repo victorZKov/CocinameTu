@@ -55,7 +55,7 @@ pub struct SharedRecipeEntry {
 
   | Petición | Respuesta |
   |---|---|
-  | `POST /v1/share?delete_hash=&public_hint_title=&ttl_seconds=` (cuerpo: paquete cifrado) | `201 { id, size_bytes, expires_at_unix, revocable, public_hint_title }`. Errores: `400`, `413` (más de 5 MB), `429` (más de 30 subidas por minuto desde una IP) y `507` (cuota de disco agotada) |
+  | `POST /v1/share?delete_hash=&ttl_seconds=` con cuerpo `multipart/form-data` (`blob` cifrado y campo de texto opcional `public_hint_title`). También acepta el formato previo `application/octet-stream` con `?public_hint_title=` en la consulta; si llegan ambos títulos, prevalece el del cuerpo | `201 { id, size_bytes, expires_at_unix, revocable, public_hint_title }`. Errores: `400`, `413` (más de 5 MB), `429` (más de 30 subidas por minuto desde una IP) y `507` (cuota de disco agotada) |
   | `GET /v1/share/{id}` | `200` con el paquete y `Cache-Control: no-store`; `404` si no existe, caducó o se anuló |
   | `DELETE /v1/share/{id}` con `X-Delete-Secret` | `204`; `403` si el secreto no coincide o el enlace se creó sin `delete_hash`; `404` |
   | `GET /s/{id}` | HTML de la web con las etiquetas OpenGraph. Nunca responde `404`, para no revelar si un identificador existe |

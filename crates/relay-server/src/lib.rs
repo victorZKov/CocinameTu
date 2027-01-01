@@ -783,20 +783,244 @@ async fn handle_healthz() -> impl IntoResponse {
     }))
 }
 
+struct MultipartShareFields<'a> {
+    blob: &'a [u8],
+    public_hint_title: Option<String>,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next()?.trim();
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    for param in parts {
+        let Some((key, raw_val)) = param.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let trimmed = raw_val.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(trimmed);
+        if unquoted.is_empty() || unquoted.len() > 200 || !unquoted.is_ascii() {
+            return None;
+        }
+        return Some(unquoted.to_string());
+    }
+    None
+}
+
+fn parse_content_disposition_name(
+    headers_bytes: &[u8],
+) -> Result<Option<String>, (&'static str, &'static str)> {
+    let headers_str = std::str::from_utf8(headers_bytes).map_err(|_| {
+        (
+            "invalid_multipart",
+            "las cabeceras multipart deben ser UTF-8 válido",
+        )
+    })?;
+    for line in headers_str.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in value.split(';') {
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if !k.trim().eq_ignore_ascii_case("name") {
+                continue;
+            }
+            let trimmed = v.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            return Ok(Some(unquoted.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn find_next_multipart_boundary(slice: &[u8], delimiter: &[u8]) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = find_subslice(&slice[offset..], delimiter) {
+        let delim_pos = offset + rel;
+        let after = &slice[delim_pos + delimiter.len()..];
+        let valid_suffix =
+            after.starts_with(b"\r\n") || after.starts_with(b"\n") || after.starts_with(b"--");
+        if valid_suffix {
+            if delim_pos >= 2 && &slice[delim_pos - 2..delim_pos] == b"\r\n" {
+                return Some((delim_pos - 2, delim_pos));
+            }
+            if delim_pos >= 1 && slice[delim_pos - 1] == b'\n' {
+                return Some((delim_pos - 1, delim_pos));
+            }
+        }
+        offset = delim_pos + 1;
+    }
+    None
+}
+
+fn parse_multipart_share<'a>(
+    body: &'a [u8],
+    boundary: &str,
+) -> Result<MultipartShareFields<'a>, (&'static str, &'static str)> {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let Some(first_pos) = find_subslice(body, &delimiter) else {
+        return Err((
+            "invalid_multipart",
+            "cuerpo multipart sin delimitador inicial",
+        ));
+    };
+    let after_first = &body[first_pos + delimiter.len()..];
+    let mut cursor = if after_first.starts_with(b"\r\n") {
+        first_pos + delimiter.len() + 2
+    } else if after_first.starts_with(b"\n") {
+        first_pos + delimiter.len() + 1
+    } else if after_first.starts_with(b"--") {
+        return Err((
+            "missing_blob",
+            "falta la parte 'blob' en el envío multipart",
+        ));
+    } else {
+        return Err((
+            "invalid_multipart",
+            "delimitador inicial multipart mal formado",
+        ));
+    };
+
+    let mut blob: Option<&'a [u8]> = None;
+    let mut public_hint_title: Option<String> = None;
+
+    loop {
+        let Some((part_end, delim_pos_rel)) =
+            find_next_multipart_boundary(&body[cursor..], &delimiter)
+        else {
+            return Err((
+                "invalid_multipart",
+                "falta el delimitador de cierre multipart",
+            ));
+        };
+        let part = &body[cursor..cursor + part_end];
+        let (sep_idx, sep_len) = match (
+            find_subslice(part, b"\r\n\r\n"),
+            find_subslice(part, b"\n\n"),
+        ) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, 4)
+                } else {
+                    (b, 2)
+                }
+            }
+            (Some(a), None) => (a, 4),
+            (None, Some(b)) => (b, 2),
+            (None, None) => {
+                return Err((
+                    "invalid_multipart",
+                    "parte multipart sin separador de cabeceras",
+                ));
+            }
+        };
+
+        let field_name = parse_content_disposition_name(&part[..sep_idx])?;
+        let part_body = &part[sep_idx + sep_len..];
+        match field_name.as_deref() {
+            Some("blob") => {
+                if blob.is_some() {
+                    return Err(("invalid_multipart", "parte 'blob' duplicada en el envío"));
+                }
+                blob = Some(part_body);
+            }
+            Some("public_hint_title") => {
+                let text = std::str::from_utf8(part_body).map_err(|_| {
+                    (
+                        "invalid_public_hint_title",
+                        "public_hint_title debe ser UTF-8 válido",
+                    )
+                })?;
+                public_hint_title = Some(text.to_string());
+            }
+            _ => {}
+        }
+
+        let after_delim = cursor + delim_pos_rel + delimiter.len();
+        let rest = &body[after_delim..];
+        if rest.starts_with(b"--") {
+            break;
+        } else if rest.starts_with(b"\r\n") {
+            cursor = after_delim + 2;
+        } else if rest.starts_with(b"\n") {
+            cursor = after_delim + 1;
+        } else {
+            return Err(("invalid_multipart", "delimitador multipart mal formado"));
+        }
+    }
+
+    let Some(blob) = blob else {
+        return Err((
+            "missing_blob",
+            "falta la parte 'blob' en el envío multipart",
+        ));
+    };
+    Ok(MultipartShareFields {
+        blob,
+        public_hint_title,
+    })
+}
+
 async fn handle_post_share(
     State(state): State<RelayAppState>,
     Query(query): Query<ShareUploadQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    let (blob_bytes, body_hint): (&[u8], Option<String>) = match content_type {
+        Some(ct) if ct.to_ascii_lowercase().starts_with("multipart/form-data") => {
+            let Some(boundary) = extract_multipart_boundary(ct) else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_multipart",
+                    "cabecera Content-Type multipart/form-data sin boundary válido",
+                );
+            };
+            match parse_multipart_share(&body, &boundary) {
+                Ok(parsed) => (parsed.blob, parsed.public_hint_title),
+                Err((code, detail)) => return json_error(StatusCode::BAD_REQUEST, code, detail),
+            }
+        }
+        _ => (body.as_ref(), None),
+    };
+
     // Un blob válido XChaCha20-Poly1305 contiene como mínimo nonce (24B) + tag (16B) + payload
-    if body.len() < XCHACHA20_NONCE_BYTES + 16 + 16 {
+    if blob_bytes.len() < XCHACHA20_NONCE_BYTES + 16 + 16 {
         return json_error(
             StatusCode::BAD_REQUEST,
             "blob_too_small",
             "el blob cifrado es inferior al tamaño mínimo de un sobre XChaCha20-Poly1305",
         );
     }
-    if body.len() > state.max_blob_bytes {
+    if blob_bytes.len() > state.max_blob_bytes {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "blob_too_large",
@@ -825,7 +1049,8 @@ async fn handle_post_share(
             }
         },
     };
-    let public_hint_title = match normalize_public_hint_title(query.public_hint_title.as_deref()) {
+    let raw_hint = body_hint.as_deref().or(query.public_hint_title.as_deref());
+    let public_hint_title = match normalize_public_hint_title(raw_hint) {
         Ok(title) => title,
         Err(detail) => {
             return json_error(StatusCode::BAD_REQUEST, "invalid_public_hint_title", detail);
@@ -843,11 +1068,11 @@ async fn handle_post_share(
         Ok(id) => id,
         Err(err) => return storage_error_response(&err),
     };
-    let size_bytes = body.len();
+    let size_bytes = blob_bytes.len();
     let revocable = delete_hash.is_some();
 
     let stored = StoredShareBlob {
-        ciphertext: body.to_vec(),
+        ciphertext: blob_bytes.to_vec(),
         expires_at_unix,
         delete_hash,
         public_hint_title: public_hint_title.clone(),
