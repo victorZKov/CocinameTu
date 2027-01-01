@@ -174,7 +174,7 @@ describe('UI-05: web PWA does not expose unpersisted mailbox creation', () => {
     const landingHtml = render(landingMod.default, {
       props: { backend: webBackend, onGo: () => {} },
     }).body;
-    expect(landingHtml).toContain('Las recetas de tu familia, siempre a mano');
+    expect(landingHtml).toContain('Cuenta tu receta en voz alta y queda escrita');
     expect(landingHtml).not.toMatch(/crear\s+buz[oó]n|buz[oó]n\s+familiar|mailbox/i);
   });
 

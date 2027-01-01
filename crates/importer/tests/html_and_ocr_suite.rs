@@ -372,7 +372,7 @@ fn total_time_is_respected() {
 
     let sin_tiempos = HTML_TOTAL.replace(r#""totalTime":"PT30M","#, "");
     let doc = import_recipe_from_html(&sin_tiempos, &catalog).expect("importar");
-    assert_eq!((doc.prep_minutes, doc.cook_minutes), (24, 0));
+    assert_eq!(doc.total_minutes(), 0, "la página no dice cuánto se tarda");
 }
 
 #[test]

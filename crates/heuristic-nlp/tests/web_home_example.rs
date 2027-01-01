@@ -9,7 +9,8 @@ use seed_builder::default_food_catalog;
 const PAGE: &str = include_str!("../../../apps/web-pwa/src/components/SpokenRecipe.svelte");
 const INGREDIENTS: &str =
     "Pues lleva lentejas, un chorizo, dos zanahorias, una cebolla y una hoja de laurel, para cuatro.";
-const STEPS: &str = "Picas la cebolla y la zanahoria, lo pones todo en la olla con agua y lo cueces a fuego lento.";
+const STEPS: &str =
+    "Picas la cebolla y la zanahoria, lo pones todo en la olla con agua y lo cueces a fuego lento.";
 
 #[test]
 fn the_home_page_shows_what_the_app_writes() {
