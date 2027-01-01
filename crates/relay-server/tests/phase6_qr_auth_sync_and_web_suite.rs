@@ -611,12 +611,15 @@ async fn phase6_static_spa_routes_and_strict_security_headers() {
         Some("application/wasm")
     );
 
-    // Verificar `POST /v1/web/logout` con cabecera `Clear-Site-Data`
+    // Verificar `POST /v1/web/logout` con cabecera `Clear-Site-Data` (petición de la propia web)
     let logout_resp = app
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/web/logout")
+                .header("host", "cocinametu.es")
+                .header("origin", "https://cocinametu.es")
+                .header("sec-fetch-site", "same-origin")
                 .body(Body::empty())
                 .expect("POST logout"),
         )
