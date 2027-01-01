@@ -59,7 +59,9 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] `apps/ui-shared`, `apps/tauri-app` y `apps/web-pwa`: Sistema Bento "Mercado Fresco Pop" 100 % offline (fuentes `.woff2` locales), 4 vistas completas (`HomeBentoView`, `RecipeDetailView` con 3 anillos SVG, `ActiveCookingView` con `GiantTimerRing` y `WakeLock`, `BookStudioView` + `BackupPanel`), comandos IPC en `src-tauri` e integración WebAssembly con `crates/wasm-web`.
 
 ### Fase 6 — Plataforma Web `cocinametu.es` (Web Pública + Área Privada con Login QR Post-Cuántico)
-- [x] Protocolo de autenticación QR post-cuántico (`X-Wing` efímero en `wasm-web`, QR compacto `cocinametu://pair?s={id}&h={blake3}&c={secreto}`, confirmación biométrica móvil, aprobación cifrada con una clave derivada del secreto `c` del QR, que el relay no recibe, firma híbrida `Ed25519 + ML-DSA-65` y sincronización diferencial E2EE `/v1/sync/{channel_id}`).
+- [x] Protocolo de autenticación QR post-cuántico (`X-Wing` efímero en `wasm-web`, QR compacto `cocinametu://pair?s={id}&h={blake3}&c={secreto}`, aprobación cifrada con una clave derivada del secreto `c` del QR, que el relay no recibe, firma híbrida `Ed25519 + ML-DSA-65` y sincronización diferencial E2EE `/v1/sync/{channel_id}`).
+- [x] Confirmación antes de vincular un navegador: el móvil pide cara, huella o código; el escritorio pregunta en pantalla.
+- [ ] Probar esa confirmación en un iPhone y en un Android reales: sale la petición y, al cancelarla, no se vincula nada.
 - [x] Web pública `cocinametu.es` (`apps/web-pwa`): landing "Mercado Fresco Pop" con Acceso Familiar QR, visor E2EE `/s/{id}#key` y buzón colaborativo `/m/{box_id}#pk_hash`.
 - [x] Área privada `cocinametu.es/app`: workspace Desktop Bento de 3 columnas (recetario local, Modo Manos Sucias y Estudio del Libro) con sesión efímera en RAM (`zeroize`) o persistencia cifrada local (OPFS/IndexedDB).
 - [x] Despliegue unificado en `crates/relay-server` (estáticos + cabeceras `CSP`/`COOP`/`COEP`/`HSTS`), `Dockerfile` / `docker-compose.yml` y tests E2E de emparejamiento QR, anti-MITM y revocación.

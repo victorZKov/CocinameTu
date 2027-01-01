@@ -118,10 +118,6 @@ async fn requests_to_the_server_do_not_follow_redirects() {
         .await
         .expect("POST /v1/qr/session");
     assert!(registered.status().is_success());
-    sender
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
-
     for status in [302_u16, 307] {
         switch.status.store(status, Ordering::SeqCst);
 
@@ -145,6 +141,9 @@ async fn requests_to_the_server_do_not_follow_redirects() {
             sender.revoke_share_link(&link.share_id).await.is_err(),
             "{status}: anular un enlace en un servidor que redirige debe fallar"
         );
+        sender
+            .confirm_web_pairing_with_device(&started.qr_uri, |_| Ok(()))
+            .expect("confirmar vinculación");
         assert!(
             sender
                 .pair_web_qr_via_relay(&a_url, &started.qr_uri, "Navegador redirigido")

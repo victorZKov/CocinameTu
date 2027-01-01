@@ -6,7 +6,7 @@ use base64::Engine as _;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_local_ai::{LocalAiExt, OnDeviceAssistant};
 use tauri_plugin_local_ocr::LocalOcrExt;
-use tauri_plugin_mobile_security::{BiometricPromptRequest, MobileSecurityExt};
+use tauri_plugin_mobile_security::MobileSecurityExt;
 
 use crate::setup::{self, SetupStore};
 use crate::{
@@ -241,7 +241,23 @@ fn cmd_read_qr_photo(
         .ok_or_else(not_found)
 }
 
-/// Vincula un navegador. En móvil exige antes la confirmación biométrica del sistema.
+/// Se llama antes de vincular. En el ordenador devuelve el ticket del aviso de pantalla; en el móvil
+/// no devuelve nada, porque la confirmación la pide el sistema dentro de `cmd_pair_web_qr`.
+#[tauri::command(async)]
+fn cmd_request_web_pairing(
+    state: State<'_, TauriCoreState>,
+    qr_uri: String,
+) -> Result<Option<String>, TauriBoundaryError> {
+    if cfg!(mobile) {
+        return Ok(None);
+    }
+    state
+        .request_web_pairing_screen_confirmation(&qr_uri)
+        .map(Some)
+}
+
+/// Vincula un navegador. En móvil pide la cara, la huella o el código; en el ordenador exige el
+/// ticket del aviso que la persona ha aceptado.
 #[tauri::command]
 async fn cmd_pair_web_qr(
     app: AppHandle,
@@ -249,21 +265,19 @@ async fn cmd_pair_web_qr(
     relay_base_url: String,
     qr_uri: String,
     device_label: String,
+    screen_ticket: Option<String>,
 ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
     if cfg!(mobile) {
-        let handle = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            handle
-                .mobile_security()
-                .confirm_biometric(&BiometricPromptRequest::new(
-                    "Ver tus recetas en el ordenador",
-                    "Confirma que eres tú",
-                ))
-        })
-        .await
-        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?
-        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        return state
+            .pair_web_qr_with_device_confirmation(
+                &relay_base_url,
+                &qr_uri,
+                &device_label,
+                move |prompt| app.mobile_security().confirm_biometric(prompt),
+            )
+            .await;
     }
+    state.confirm_web_pairing_on_screen(&qr_uri, screen_ticket.as_deref().unwrap_or_default())?;
     state
         .pair_web_qr_via_relay(&relay_base_url, &qr_uri, &device_label)
         .await
@@ -455,6 +469,7 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_pickup_mailbox,
             commands::cmd_discard_mailbox_items,
             commands::cmd_submit_to_mailbox,
+            cmd_request_web_pairing,
             cmd_pair_web_qr,
             commands::cmd_list_linked_browsers,
             commands::cmd_revoke_linked_browser,

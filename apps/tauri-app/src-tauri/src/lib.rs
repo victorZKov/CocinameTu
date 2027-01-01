@@ -62,7 +62,9 @@ use tauri_plugin_local_ai::{
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_local_ocr::DesktopOcrEngine;
 use tauri_plugin_local_ocr::{LocalOcr, LocalOcrError, OcrImageRequest, OcrRecognitionResponse};
-use tauri_plugin_mobile_security::{BiometricKind, SecurityStatus};
+use tauri_plugin_mobile_security::{
+    BiometricKind, BiometricPromptRequest, MobileSecurityError, SecurityStatus,
+};
 use thiserror::Error;
 
 pub use sharing::{
@@ -279,6 +281,23 @@ pub struct PrintQuoteDto {
     pub shipping_included: bool,
     #[serde(default)]
     pub shipping_note: Option<String>,
+}
+
+fn pairing_not_confirmed() -> TauriBoundaryError {
+    sharing::sharing_error(
+        "pairing_not_confirmed",
+        "No se ha conectado el ordenador porque falta tu confirmación. Vuelve a hacer la foto.",
+    )
+}
+
+/// Borra la confirmación de vinculación al salir del intento.
+struct SpendPairingConfirmation<'a>(&'a TauriCoreState);
+
+impl Drop for SpendPairingConfirmation<'_> {
+    fn drop(&mut self) {
+        // Si el estado está envenenado no se puede vincular nada de todos modos.
+        let _ = self.0.forget_web_pairing_confirmation();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,7 +540,10 @@ pub(crate) struct CoreInner {
     pub(crate) cover_images: HashMap<String, String>,
     pub(crate) media_dir: Option<PathBuf>,
     wake_lock_active: bool,
-    biometric_approved: bool,
+    /// Aviso de pantalla pendiente de respuesta: `(ticket, qr_uri)`.
+    pending_screen_pairing: Option<(String, String)>,
+    /// Código QR cuya vinculación se acaba de confirmar. Sirve para una sola vinculación.
+    confirmed_pairing: Option<String>,
     device_signing_kp: HybridSigningKeypair,
     pub(crate) linked_browsers: Vec<LinkedBrowserRecord>,
     last_backup_iso: Option<String>,
@@ -652,7 +674,8 @@ impl TauriCoreState {
                 cover_images,
                 media_dir,
                 wake_lock_active: false,
-                biometric_approved: true,
+                pending_screen_pairing: None,
+                confirmed_pairing: None,
                 device_signing_kp,
                 linked_browsers,
                 last_backup_iso,
@@ -1728,18 +1751,104 @@ impl TauriCoreState {
         Ok((box_id.to_string(), envelope.len()))
     }
 
-    /// Configura el estado de confirmación biométrica (FaceID / BiometricPrompt) antes de vincular un navegador QR.
-    pub fn set_biometric_approval(&self, approved: bool) -> Result<(), TauriBoundaryError> {
+    /// Pide al móvil la cara, la huella o el código antes de vincular el navegador de `qr_uri`.
+    /// `confirm` es `confirm_biometric` del plugin; bloquea hasta que la persona responde.
+    pub fn confirm_web_pairing_with_device(
+        &self,
+        qr_uri: &str,
+        confirm: impl FnOnce(&BiometricPromptRequest) -> Result<(), MobileSecurityError>,
+    ) -> Result<(), TauriBoundaryError> {
+        self.forget_web_pairing_confirmation()?;
+        parse_qr_pairing_uri(qr_uri)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        // El candado del estado no se retiene mientras la persona responde.
+        confirm(&BiometricPromptRequest::new(
+            "Conectar un ordenador",
+            "Vas a conectar un ordenador. Podrá ver y cambiar tus recetas.",
+        ))
+        .map_err(|_| {
+            sharing::sharing_error(
+                "pairing_not_confirmed",
+                "No se ha conectado el ordenador porque no te hemos reconocido. Tu móvil necesita tener huella, cara o código.",
+            )
+        })?;
+        self.inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+            .confirmed_pairing = Some(qr_uri.to_string());
+        Ok(())
+    }
+
+    /// Prepara el aviso de pantalla del ordenador, donde no hay biometría. Devuelve el ticket que
+    /// hay que entregar a [`Self::confirm_web_pairing_on_screen`] cuando la persona pulse «Sí».
+    pub fn request_web_pairing_screen_confirmation(
+        &self,
+        qr_uri: &str,
+    ) -> Result<String, TauriBoundaryError> {
+        parse_qr_pairing_uri(qr_uri)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let ticket = new_uuid_v7();
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        guard.biometric_approved = approved;
+        guard.confirmed_pairing = None;
+        guard.pending_screen_pairing = Some((ticket.clone(), qr_uri.to_string()));
+        Ok(ticket)
+    }
+
+    /// Anota el «Sí» del aviso de pantalla. El ticket sirve una vez y solo para su código QR.
+    pub fn confirm_web_pairing_on_screen(
+        &self,
+        qr_uri: &str,
+        ticket: &str,
+    ) -> Result<(), TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        guard.confirmed_pairing = None;
+        match guard.pending_screen_pairing.take() {
+            Some((expected, uri)) if expected == ticket && uri == qr_uri => {
+                guard.confirmed_pairing = Some(uri);
+                Ok(())
+            }
+            _ => Err(pairing_not_confirmed()),
+        }
+    }
+
+    fn forget_web_pairing_confirmation(&self) -> Result<(), TauriBoundaryError> {
+        self.inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+            .confirmed_pairing = None;
         Ok(())
     }
 
+    /// Orden de vinculación del móvil: primero la confirmación del sistema y después el relay.
+    pub async fn pair_web_qr_with_device_confirmation<F>(
+        &self,
+        relay_base_url: &str,
+        qr_uri: &str,
+        device_label: &str,
+        confirm: F,
+    ) -> Result<LinkedBrowserDto, TauriBoundaryError>
+    where
+        F: FnOnce(&BiometricPromptRequest) -> Result<(), MobileSecurityError> + Send + 'static,
+    {
+        let core = self.clone();
+        let uri = qr_uri.to_string();
+        tauri::async_runtime::spawn_blocking(move || {
+            core.confirm_web_pairing_with_device(&uri, confirm)
+        })
+        .await
+        .map_err(|_| TauriBoundaryError::StatePoisoned)??;
+        self.pair_web_qr_via_relay(relay_base_url, qr_uri, device_label)
+            .await
+    }
+
     /// Construye la aprobación criptográfica móvil para "Vincular Web (`cocinametu.es`)":
-    /// 1. Exige confirmación biométrica activa.
+    /// 1. Exige la confirmación dada para este mismo `qr_uri`, y la gasta.
     /// 2. Verifica en tiempo constante `BLAKE3(pk_web) == h` (protección anti-MITM).
     /// 3. Encapsula `K_sync` (256 bits) con `X-Wing`, firma con `Ed25519 + ML-DSA-65` y cifra el snapshot inicial con `XChaCha20-Poly1305`.
     pub fn prepare_web_qr_approval(
@@ -1756,10 +1865,8 @@ impl TauriCoreState {
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
-        if !guard.biometric_approved {
-            return Err(TauriBoundaryError::CryptoOrBackup(
-                "confirmación biométrica rechazada por FaceID / BiometricPrompt".to_string(),
-            ));
+        if guard.confirmed_pairing.take().as_deref() != Some(qr_uri) {
+            return Err(pairing_not_confirmed());
         }
 
         let channel_id = format!("ch-{}", new_uuid_v7());
@@ -1973,6 +2080,8 @@ impl TauriCoreState {
         device_label: &str,
         timeout: std::time::Duration,
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
+        // La confirmación no sobrevive a este intento, termine como termine.
+        let _spend = SpendPairingConfirmation(self);
         let parsed = parse_qr_pairing_uri(qr_uri)
             .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
         let base = relay_base_url.trim_end_matches('/');
@@ -1981,6 +2090,17 @@ impl TauriCoreState {
                 "invalid_server",
                 "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
             ));
+        }
+        // Sin confirmación para este código no se hace ninguna petición.
+        if self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+            .confirmed_pairing
+            .as_deref()
+            != Some(qr_uri)
+        {
+            return Err(pairing_not_confirmed());
         }
         let client = sharing::http_client_with_timeout(timeout)?;
 
@@ -3172,18 +3292,6 @@ pub mod commands {
     ) -> Result<(String, usize), TauriBoundaryError> {
         state
             .submit_to_mailbox_via_relay(&invite_url, &recipe)
-            .await
-    }
-
-    #[tauri::command]
-    pub async fn cmd_pair_web_qr(
-        state: State<'_, TauriCoreState>,
-        relay_base_url: String,
-        qr_uri: String,
-        device_label: String,
-    ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
-        state
-            .pair_web_qr_via_relay(&relay_base_url, &qr_uri, &device_label)
             .await
     }
 

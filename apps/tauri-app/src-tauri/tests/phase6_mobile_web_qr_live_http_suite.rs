@@ -24,6 +24,7 @@ use recetario_tauri_app_lib::{
     ImportChoiceDto, ImportDecisionDto, LinkedBrowserDto, TauriBoundaryError, TauriCoreState,
     MAX_SYNC_PULL_BYTES,
 };
+use tauri_plugin_mobile_security::{DesktopSecurityEngine, MobileSecurityError};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use wasm_web::{
@@ -121,8 +122,8 @@ async fn pair_mobile_and_web_live(
     tokio::task::yield_now().await;
 
     mobile
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
+        .confirm_web_pairing_with_device(&started.qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
     let linked = mobile
         .pair_web_qr_via_relay(base_url, &started.qr_uri, "Firefox Sobremesa")
         .await
@@ -237,8 +238,10 @@ async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
     // 2. Móvil Tauri verifica que sin confirmación biométrica se rechaza el emparejamiento
     let mobile = TauriCoreState::new_in_memory_seeded().expect("inicializar estado móvil Tauri");
     mobile
-        .set_biometric_approval(false)
-        .expect("desactivar biometría");
+        .confirm_web_pairing_with_device(&started.qr_uri, |_| {
+            Err(MobileSecurityError::BiometricRejected)
+        })
+        .expect_err("biometría rechazada");
     let denied = mobile
         .pair_web_qr_via_relay(&base_url, &started.qr_uri, "Firefox Sobremesa")
         .await;
@@ -249,8 +252,8 @@ async fn phase6_live_http_mobile_biometric_qr_pairing_and_revocation() {
 
     // 3. Móvil aprueba biometría y completa `pair_web_qr_via_relay`
     mobile
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
+        .confirm_web_pairing_with_device(&started.qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
     let linked = mobile
         .pair_web_qr_via_relay(&base_url, &started.qr_uri, "Firefox Sobremesa")
         .await
@@ -615,6 +618,9 @@ async fn sync_pull_respects_timeout_and_size_limit() {
 
         let mobile_slow = TauriCoreState::new_in_memory_seeded().expect("mobile");
         mobile_slow
+            .confirm_web_pairing_with_device(&started.qr_uri, |_| Ok(()))
+            .expect("confirmar vinculación");
+        mobile_slow
             .prepare_web_qr_approval(&started.qr_uri, &pk, &slow_url, "Navegador lento")
             .expect("prepare");
 
@@ -641,6 +647,9 @@ async fn sync_pull_respects_timeout_and_size_limit() {
         let pk = decode_base64url(&started.xwing_pubkey_b64).expect("pk");
 
         let mobile_big = TauriCoreState::new_in_memory_seeded().expect("mobile");
+        mobile_big
+            .confirm_web_pairing_with_device(&started.qr_uri, |_| Ok(()))
+            .expect("confirmar vinculación");
         mobile_big
             .prepare_web_qr_approval(&started.qr_uri, &pk, &big_url, "Navegador gigante")
             .expect("prepare");
@@ -907,8 +916,8 @@ async fn pairing_and_revocation_send_nothing_to_a_disallowed_origin() {
     let (qr_uri, pk) = fresh_web_qr_session("qrs-app02-origin-01");
     let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
     mobile
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
+        .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
 
     let err = mobile
         .pair_web_qr_via_relay(&blocked_url, &qr_uri, "Navegador")
@@ -925,6 +934,9 @@ async fn pairing_and_revocation_send_nothing_to_a_disallowed_origin() {
 
     // Revocación de un navegador cuyo servidor guardado no es un origen admitido: se anula en el
     // dispositivo y el secreto de revocación no sale hacia ese servidor.
+    mobile
+        .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
     let (_, _, linked) = mobile
         .prepare_web_qr_approval(&qr_uri, &pk, &blocked_url, "Navegador")
         .expect("preparar aprobación");
@@ -965,8 +977,8 @@ async fn pairing_rejects_an_oversized_public_key_response() {
     let (qr_uri, _) = fresh_web_qr_session("qrs-app02-oversize-01");
     let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
     mobile
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
+        .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
 
     let err = mobile
         .pair_web_qr_via_relay(&base_url, &qr_uri, "Navegador")
@@ -1006,8 +1018,8 @@ async fn pairing_fails_when_the_relay_does_not_answer_in_time() {
     let (qr_uri, _) = fresh_web_qr_session("qrs-app02-timeout-01");
     let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
     mobile
-        .set_biometric_approval(true)
-        .expect("aprobar biometría");
+        .confirm_web_pairing_with_device(&qr_uri, |_| Ok(()))
+        .expect("confirmar vinculación");
 
     let started_at = std::time::Instant::now();
     let result = mobile
@@ -1156,4 +1168,139 @@ async fn mobile_ignores_its_own_deltas_and_keeps_its_counter_after_restart() {
     destroy_web_session_core();
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Relay que solo cuenta las peticiones que le llegan.
+async fn counting_relay() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let router = Router::new().fallback(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async { StatusCode::OK }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (base_url, hits, server)
+}
+
+#[tokio::test]
+async fn qr_pairing_fails_when_biometric_is_rejected() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let (base_url, hits, server) = counting_relay().await;
+    let (qr_uri, _) = fresh_web_qr_session("qrs-cry06-rejected-01");
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    let engine = DesktopSecurityEngine::new();
+    engine.set_biometric_approval(false).expect("rechazar");
+
+    let err = mobile
+        .pair_web_qr_with_device_confirmation(&base_url, &qr_uri, "Navegador", move |prompt| {
+            engine.confirm_biometric(prompt)
+        })
+        .await
+        .expect_err("sin confirmación no se vincula");
+    assert!(
+        matches!(err, TauriBoundaryError::Sharing { ref code, .. } if code == "pairing_not_confirmed")
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "el relay no recibe nada, tampoco `approve`"
+    );
+    assert!(mobile.list_linked_browsers().expect("listar").is_empty());
+
+    destroy_web_session_core();
+    server.abort();
+}
+
+#[tokio::test]
+async fn qr_pairing_requires_explicit_confirmation() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let (base_url, hits, server) = counting_relay().await;
+    let (qr_uri, _) = fresh_web_qr_session("qrs-cry06-screen-01");
+    let (other_uri, _) = fresh_web_qr_session("qrs-cry06-screen-02");
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+
+    assert!(mobile
+        .pair_web_qr_via_relay(&base_url, &qr_uri, "Navegador")
+        .await
+        .is_err());
+
+    // El ticket de un código no vale para otro, y se gasta al primer uso.
+    let ticket = mobile
+        .request_web_pairing_screen_confirmation(&qr_uri)
+        .expect("aviso");
+    assert!(mobile
+        .confirm_web_pairing_on_screen(&other_uri, &ticket)
+        .is_err());
+    assert!(mobile
+        .confirm_web_pairing_on_screen(&qr_uri, &ticket)
+        .is_err());
+
+    // La confirmación de un código no vincula otro.
+    let ticket = mobile
+        .request_web_pairing_screen_confirmation(&qr_uri)
+        .expect("aviso");
+    mobile
+        .confirm_web_pairing_on_screen(&qr_uri, &ticket)
+        .expect("sí");
+    assert!(mobile
+        .pair_web_qr_via_relay(&base_url, &other_uri, "Navegador")
+        .await
+        .is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    destroy_web_session_core();
+    server.abort();
+}
+
+#[tokio::test]
+async fn qr_pairing_succeeds_after_biometric_confirmation() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    destroy_web_session_core();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let started: WasmQrSessionStarted = serde_json::from_str(
+        &begin_qr_web_session_core("qrs-cry06-approved-01").expect("sesión QR"),
+    )
+    .expect("parsear sesión QR");
+    let registered = reqwest::Client::new()
+        .post(format!("{base_url}/v1/qr/session"))
+        .json(&CreateQrSessionRequest {
+            session_id: Some(started.session_id.clone()),
+            xwing_pubkey_b64: started.xwing_pubkey_b64.clone(),
+        })
+        .send()
+        .await
+        .expect("POST /v1/qr/session");
+    assert!(registered.status().is_success());
+
+    let mobile = TauriCoreState::new_in_memory_seeded().expect("mobile");
+    let engine = DesktopSecurityEngine::new();
+    let linked = mobile
+        .pair_web_qr_with_device_confirmation(
+            &base_url,
+            &started.qr_uri,
+            "Navegador",
+            move |prompt| engine.confirm_biometric(prompt),
+        )
+        .await
+        .expect("vincular tras confirmar");
+    assert!(!linked.revoked);
+    assert_eq!(mobile.list_linked_browsers().expect("listar").len(), 1);
+
+    // No queda nada aprobado para la siguiente vez.
+    assert!(mobile
+        .pair_web_qr_via_relay(&base_url, &started.qr_uri, "Navegador")
+        .await
+        .is_err());
+
+    destroy_web_session_core();
+    server.abort();
 }

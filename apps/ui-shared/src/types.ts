@@ -581,10 +581,13 @@ export interface RecetarioBackend {
     inviteUrl: string,
     recipe: RecipeDocV1,
   ): Promise<{ box_id: string; sealed_bytes: number }>;
+  /** Devuelve un ticket si antes de vincular hay que preguntar en pantalla; `null` si no. */
+  requestWebPairing?(qrUri: string): Promise<string | null>;
   pairWebQrSession?(
     relayBaseUrl: string,
     qrUri: string,
     deviceLabel: string,
+    screenTicket: string | null,
   ): Promise<LinkedBrowserView>;
   listLinkedBrowsers?(): Promise<LinkedBrowserView[]>;
   revokeLinkedBrowser?(channelId: string): Promise<LinkedBrowserView>;

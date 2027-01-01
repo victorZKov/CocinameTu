@@ -341,15 +341,21 @@ export class TauriIpcBackend implements RecetarioBackend {
     return { box_id, sealed_bytes };
   }
 
+  async requestWebPairing(qrUri: string): Promise<string | null> {
+    return invoke<string | null>('cmd_request_web_pairing', { qrUri });
+  }
+
   async pairWebQrSession(
     relayBaseUrl: string,
     qrUri: string,
     deviceLabel: string,
+    screenTicket: string | null,
   ): Promise<LinkedBrowserView> {
     return invoke<LinkedBrowserView>('cmd_pair_web_qr', {
       relayBaseUrl,
       qrUri,
       deviceLabel,
+      screenTicket,
     });
   }
 

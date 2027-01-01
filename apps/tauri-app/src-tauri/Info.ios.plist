@@ -11,7 +11,7 @@
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Para escribir lo que dices. Se hace en tu teléfono, sin enviar tu voz a nadie.</string>
   <key>NSFaceIDUsageDescription</key>
-  <string>Para que solo tú puedas abrir tus recetas.</string>
+  <string>Para confirmar que eres tú al abrir tus recetas o al conectar un ordenador.</string>
   <key>CFBundleDevelopmentRegion</key>
   <string>es</string>
 </dict>

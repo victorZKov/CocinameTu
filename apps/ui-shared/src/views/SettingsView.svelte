@@ -68,13 +68,17 @@
   let computers = $state<LinkedBrowserView[]>([]);
   let syncing = $state(false);
   let syncStatus = $state('');
-  let canConnect = $derived(Boolean(backend.pairWebQrSession && backend.readQrPhoto));
+  let pairingQuestion = $state<{ code: string; ticket: string } | null>(null);
+  let canConnect = $derived(
+    Boolean(backend.requestWebPairing && backend.pairWebQrSession && backend.readQrPhoto),
+  );
   let canRestore = $derived(Boolean(backend.restoreBackup));
   let canManageMailboxes = $derived(Boolean(backend.listMailboxes && backend.pickupMailbox));
 
   $effect(() => {
     void panel;
     error = '';
+    pairingQuestion = null;
     saved = false;
     password = '';
     restoreFileName = '';
@@ -265,23 +269,47 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file || !backend.readQrPhoto || !backend.pairWebQrSession) return;
+    if (!file || !backend.readQrPhoto || !backend.requestWebPairing) return;
     busy = true;
     error = '';
     try {
       const { width, height, lumaB64 } = await photoToLuma(file);
       const code = await backend.readQrPhoto(width, height, lumaB64);
-      await backend.pairWebQrSession('https://cocinametu.es', code, 'Ordenador');
-      await loadComputers();
-      onNotify('Listo. Mira la pantalla del ordenador.');
+      const ticket = await backend.requestWebPairing(code);
+      if (ticket === null) await pair(code, null);
+      else pairingQuestion = { code, ticket };
     } catch (err) {
-      error = userMessage(
-        err,
-        'No se ha podido conectar. El código cambia cada dos minutos: haz otra foto.',
-      );
+      connectFailed(err);
     } finally {
       busy = false;
     }
+  }
+
+  async function confirmPairing(): Promise<void> {
+    const question = pairingQuestion;
+    pairingQuestion = null;
+    if (!question) return;
+    busy = true;
+    try {
+      await pair(question.code, question.ticket);
+    } catch (err) {
+      connectFailed(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function pair(code: string, ticket: string | null): Promise<void> {
+    await backend.pairWebQrSession?.('https://cocinametu.es', code, 'Ordenador', ticket);
+    await loadComputers();
+    onNotify('Listo. Mira la pantalla del ordenador.');
+  }
+
+  function connectFailed(err: unknown): void {
+    error = userMessage(
+      err,
+      'No se ha podido conectar. El código cambia cada dos minutos: haz otra foto.',
+    );
   }
 
   async function disconnect(channelId: string): Promise<void> {
@@ -543,6 +571,18 @@
 
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 </div>
+
+{#if pairingQuestion}
+  <ConfirmDialog
+    open
+    question="¿Conectar ese ordenador?"
+    detail="El ordenador de la foto podrá ver y cambiar tus recetas. Di que sí solo si es tuyo o de alguien de confianza."
+    yes="Sí, conectar"
+    no="No conectar"
+    onYes={() => void confirmPairing()}
+    onNo={() => (pairingQuestion = null)}
+  />
+{/if}
 
 <ConfirmDialog
   open={askRestoreConfirm}
