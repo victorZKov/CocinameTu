@@ -264,14 +264,20 @@
       ),
     );
     if (!file) return;
-    exportedFile = file;
     filePassword = '';
     if (file.bytes_b64) {
       const { filename, bytes_b64: bytes } = file;
-      await run('No se ha podido guardar el archivo.', () =>
+      const delivery = await run('No se ha podido guardar el archivo.', () =>
         deliverFile(backend, filename, bytes, COCINA_MIME_TYPE),
       );
+      if (!delivery || !delivery.saved) return;
+      exportedFile = {
+        ...file,
+        saved_path: delivery.savedPath ?? file.saved_path,
+      };
+      return;
     }
+    exportedFile = file;
   }
 
 </script>

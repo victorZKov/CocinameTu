@@ -30,18 +30,31 @@ export function triggerBrowserDownload(filename: string, bytes: Uint8Array, mime
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-/** Entrega un archivo: en el móvil abre el menú para guardarlo o enviarlo; si no, lo descarga. */
+export interface DeliverFileResult {
+  saved: boolean;
+  savedPath: string | null;
+}
+
+/**
+ * Entrega un archivo generado: en escritorio nativo lo escribe en disco y devuelve la ruta;
+ * en móvil abre el menú nativo para guardarlo o enviarlo; en navegador lo descarga como `blob:`.
+ */
 export async function deliverFile(
-  backend: Pick<RecetarioBackend, 'shareFile'>,
+  backend: Pick<RecetarioBackend, 'shareFile' | 'saveExportedFile'>,
   filename: string,
   bytesB64: string,
   mimeType: string,
-): Promise<void> {
+): Promise<DeliverFileResult> {
+  if (backend.saveExportedFile) {
+    const savedPath = await backend.saveExportedFile(filename, mimeType, bytesB64);
+    return { saved: savedPath !== null, savedPath };
+  }
   if (backend.shareFile) {
     await backend.shareFile(filename, mimeType, bytesB64);
-    return;
+    return { saved: true, savedPath: null };
   }
   triggerBrowserDownload(filename, decodeBase64ToBytes(bytesB64), mimeType);
+  return { saved: true, savedPath: null };
 }
 
 /** Lee un archivo elegido por el usuario y devuelve su contenido en base64 estándar. */
