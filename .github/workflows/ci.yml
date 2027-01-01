@@ -44,13 +44,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Check Wasm PQC web bindings (wasm32-unknown-unknown)
-        run: cargo check -p wasm-web --target wasm32-unknown-unknown
+        run: cargo check --locked -p wasm-web --target wasm32-unknown-unknown
 
       - name: Lint workspace (clippy -D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Setup Node.js 22 and enable Corepack pnpm
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

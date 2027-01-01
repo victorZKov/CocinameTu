@@ -32,7 +32,7 @@ RUN pnpm install --frozen-lockfile \
     && pnpm --filter @recetario/web-pwa build
 
 # 2. Compilar el micro-servidor ciego en modo release
-RUN cargo build -p recetario-relay-server --release
+RUN cargo build --locked -p recetario-relay-server --release
 
 # ==============================================================================
 # Etapa Runtime Mínima (sin compiladores, usuario sin privilegios)
