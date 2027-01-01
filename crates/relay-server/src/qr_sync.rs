@@ -77,6 +77,8 @@ pub enum SyncStoreError {
     StorageFull,
     #[error("número máximo de canales de sincronización alcanzado")]
     ChannelLimitReached,
+    #[error("ya existe un canal de sincronización con ese identificador")]
+    ChannelAlreadyExists,
     #[error("secreto de revocación inválido")]
     InvalidRevokeSecret,
     #[error("almacén de canales bloqueado por un fallo anterior")]
@@ -148,8 +150,9 @@ impl SyncChannelStore {
         before.saturating_sub(self.channels.len())
     }
 
-    /// Registra un canal con su snapshot inicial opcional. Si el identificador ya existía, el canal
-    /// anterior se sustituye y sus bytes se descuentan.
+    /// Registra un canal nuevo con su snapshot inicial opcional. Un identificador que ya existe,
+    /// esté el canal activo o revocado, se rechaza sin modificar la entrada: así nadie puede
+    /// sustituir el hash de revocación, vaciar la cola ni reactivar un canal revocado.
     fn register(
         &mut self,
         limits: &SyncLimits,
@@ -162,22 +165,16 @@ impl SyncChannelStore {
         if incoming > limits.max_channel_bytes {
             return Err(SyncStoreError::BlobTooLargeForChannel);
         }
-        let replaced_bytes = match self.channels.get(&channel_id) {
-            Some(existing) => existing.stored_bytes,
-            None => {
-                if self.channels.len() >= limits.max_channels {
-                    self.purge(limits, now);
-                }
-                if self.channels.len() >= limits.max_channels {
-                    return Err(SyncStoreError::ChannelLimitReached);
-                }
-                0
-            }
-        };
-        let total_after = self
-            .total_bytes
-            .saturating_sub(replaced_bytes)
-            .saturating_add(incoming);
+        if self.channels.contains_key(&channel_id) {
+            return Err(SyncStoreError::ChannelAlreadyExists);
+        }
+        if self.channels.len() >= limits.max_channels {
+            self.purge(limits, now);
+        }
+        if self.channels.len() >= limits.max_channels {
+            return Err(SyncStoreError::ChannelLimitReached);
+        }
+        let total_after = self.total_bytes.saturating_add(incoming);
         if total_after > limits.max_total_bytes {
             return Err(SyncStoreError::StorageFull);
         }
@@ -532,6 +529,11 @@ fn sync_store_error_response(err: SyncStoreError) -> Response {
             "sync_storage_full",
             "el servidor no tiene memoria libre para más datos de sincronización; inténtalo más tarde",
         ),
+        SyncStoreError::ChannelAlreadyExists => json_error(
+            StatusCode::CONFLICT,
+            "channel_already_exists",
+            "ya existe un canal de sincronización con ese identificador",
+        ),
         SyncStoreError::ChannelLimitReached => json_error(
             StatusCode::INSUFFICIENT_STORAGE,
             "sync_channel_limit_reached",
@@ -724,18 +726,10 @@ pub async fn handle_approve_qr_session(
         initial_blob_opt = Some(Bytes::from(raw_blob));
     }
 
-    // 1. Registrar canal de sincronización y snapshot inicial opaco
-    let initial_seq = match state.qr_hub.register_channel(
-        req.channel_id.clone(),
-        req.revoke_token_hash_b64,
-        initial_blob_opt,
-        Instant::now(),
-    ) {
-        Ok(seq) => seq,
-        Err(err) => return sync_store_error_response(err),
-    };
-
-    // 2. Notificar en tiempo real al navegador suscrito en /stream y limpiar pk_web de un solo uso
+    // La sesión se comprueba antes de tocar los canales, y el canal se registra con el cerrojo de
+    // sesiones tomado (orden fijo: sesiones y después canales). Una aprobación para una sesión que
+    // no existe, ha caducado o ya está aprobada no deja ningún canal creado.
+    let initial_seq;
     {
         let Ok(mut s_guard) = state.qr_hub.sessions.lock() else {
             return json_error(
@@ -759,6 +753,19 @@ pub async fn handle_approve_qr_session(
                 "sesión QR ya aprobada previamente",
             );
         }
+
+        // 1. Registrar el canal de sincronización y el snapshot inicial opaco
+        initial_seq = match state.qr_hub.register_channel(
+            req.channel_id.clone(),
+            req.revoke_token_hash_b64,
+            initial_blob_opt,
+            Instant::now(),
+        ) {
+            Ok(seq) => seq,
+            Err(err) => return sync_store_error_response(err),
+        };
+
+        // 2. Notificar en tiempo real al navegador suscrito en /stream y limpiar pk_web de un solo uso
         entry.xwing_pubkey = None;
         let _ = entry
             .tx
