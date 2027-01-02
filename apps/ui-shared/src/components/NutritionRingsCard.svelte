@@ -92,7 +92,7 @@
             cx="42"
             cy="42"
             r={RING_RADIUS}
-            stroke="var(--color-mint)"
+            stroke="var(--color-mint-ink)"
             stroke-width="8"
             stroke-linecap="round"
             fill="none"
@@ -120,7 +120,7 @@
             cx="42"
             cy="42"
             r={RING_RADIUS}
-            stroke="var(--color-tangerine)"
+            stroke="var(--color-action)"
             stroke-width="8"
             stroke-linecap="round"
             fill="none"
