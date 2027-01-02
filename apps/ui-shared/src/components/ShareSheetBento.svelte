@@ -442,21 +442,23 @@
             <p class="hint">Para que sepan quién la envía.</p>
           </div>
           {#if otherRecipes.length > 0}
-            <p><strong>Enviar también:</strong></p>
-            <ul class="recipe-checks">
-              {#each otherRecipes as other (other.doc.id)}
-                <li>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={extraIds.includes(other.doc.id)}
-                      onchange={() => toggleExtra(other.doc.id)}
-                    />
-                    <span>{other.doc.title}</span>
-                  </label>
-                </li>
-              {/each}
-            </ul>
+            <fieldset class="also-send">
+              <legend>Enviar también:</legend>
+              <ul class="recipe-checks">
+                {#each otherRecipes as other (other.doc.id)}
+                  <li>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={extraIds.includes(other.doc.id)}
+                        onchange={() => toggleExtra(other.doc.id)}
+                      />
+                      <span>{other.doc.title}</span>
+                    </label>
+                  </li>
+                {/each}
+              </ul>
+            </fieldset>
           {/if}
         </details>
 
@@ -786,6 +788,17 @@
 
   .more-recipes[open] {
     padding-block-end: 0.85rem;
+  }
+
+  .also-send {
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+
+  .also-send legend {
+    padding: 0;
+    font-weight: 700;
   }
 
   .recipe-checks {
