@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type {
     CollaborativeMailboxView,
     ImportPreview,
@@ -22,6 +22,7 @@
   let creating = $state(false);
   let pickingBoxId = $state<string | null>(null);
   let error = $state('');
+  let checkingPending = $state(false);
   let mailboxes = $state<CollaborativeMailboxView[]>([]);
   let unreadableByBox = $state<Record<string, MailboxUnreadableItem[]>>({});
   let emptyBoxNotice = $state('');
@@ -30,15 +31,22 @@
   async function loadMailboxes(): Promise<void> {
     if (!backend.listMailboxes) return;
     try {
-      mailboxes = await backend.listMailboxes();
+      // Los buzones guardados se ven al momento; los envíos se preguntan después al servidor.
+      if (mailboxes.length === 0) {
+        checkingPending = true;
+        mailboxes = await backend.listMailboxes(false);
+      }
+      mailboxes = await backend.listMailboxes(true);
     } catch (err) {
       error = userMessage(err, 'No se han podido consultar los buzones familiares.');
+    } finally {
+      checkingPending = false;
     }
   }
 
   $effect(() => {
     void refreshTick;
-    void loadMailboxes();
+    untrack(() => void loadMailboxes());
   });
 
   async function createMailbox(event: SubmitEvent): Promise<void> {
@@ -134,6 +142,7 @@
   }
 
   function pendingLabel(count: number | null): string {
+    if (checkingPending) return 'Comprobando si hay envíos…';
     if (count === null) return 'Sin conexión para comprobar envíos';
     if (count === 0) return 'Sin envíos pendientes';
     return count === 1 ? '1 envío pendiente' : `${count} envíos pendientes`;

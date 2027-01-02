@@ -735,7 +735,7 @@ async fn mailbox_network_failure_on_first_creation_leaves_no_trace() {
         .expect_err("fallo de red en primera creación");
     assert_eq!(sharing_code(&err), "mailbox_not_registered");
     assert!(app
-        .list_collaborative_mailboxes()
+        .list_collaborative_mailboxes(true)
         .await
         .expect("list")
         .is_empty());
@@ -774,11 +774,17 @@ async fn mailbox_e2e_organizer_pickup_and_confirmation() {
         .expect("B envía receta");
 
     let mailboxes = organizer
-        .list_collaborative_mailboxes()
+        .list_collaborative_mailboxes(true)
         .await
         .expect("listar buzones");
     assert_eq!(mailboxes.len(), 1);
     assert_eq!(mailboxes[0].pending_count, Some(1));
+    let saved = organizer
+        .list_collaborative_mailboxes(false)
+        .await
+        .expect("listar sin red");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].pending_count, None);
 
     let pickup = organizer
         .pickup_collaborative_mailbox("navidad-familia")
@@ -809,7 +815,7 @@ async fn mailbox_e2e_organizer_pickup_and_confirmation() {
 
     // Tras confirmar, el listado del servidor queda vacío.
     let mailboxes = organizer
-        .list_collaborative_mailboxes()
+        .list_collaborative_mailboxes(true)
         .await
         .expect("listar buzones tras confirmar");
     assert_eq!(mailboxes[0].pending_count, Some(0));

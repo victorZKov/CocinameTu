@@ -323,8 +323,8 @@ export class TauriIpcBackend implements RecetarioBackend {
     return invoke<string>('cmd_create_mailbox', { boxId });
   }
 
-  async listMailboxes(): Promise<CollaborativeMailboxView[]> {
-    return invoke<CollaborativeMailboxView[]>('cmd_list_mailboxes');
+  async listMailboxes(checkPending: boolean): Promise<CollaborativeMailboxView[]> {
+    return invoke<CollaborativeMailboxView[]>('cmd_list_mailboxes', { checkPending });
   }
 
   async pickupMailbox(boxId: string): Promise<MailboxPickupPreview> {

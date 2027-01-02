@@ -3501,8 +3501,9 @@ pub mod commands {
     #[tauri::command]
     pub async fn cmd_list_mailboxes(
         state: State<'_, TauriCoreState>,
+        check_pending: bool,
     ) -> Result<Vec<CollaborativeMailboxDto>, TauriBoundaryError> {
-        state.list_collaborative_mailboxes().await
+        state.list_collaborative_mailboxes(check_pending).await
     }
 
     #[tauri::command]
