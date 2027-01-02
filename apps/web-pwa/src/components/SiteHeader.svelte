@@ -64,6 +64,7 @@
 <style>
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 1rem;
@@ -76,6 +77,11 @@
     font-weight: 800;
     color: var(--color-action);
     text-decoration: none;
+  }
+
+  header > button {
+    flex: none;
+    margin-inline-start: auto;
   }
 
   nav {
