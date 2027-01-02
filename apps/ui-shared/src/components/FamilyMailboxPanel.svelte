@@ -232,6 +232,8 @@
 
   .mailbox-card {
     display: grid;
+    /* El enlace no tiene espacios: sin esto la tarjeta mide lo que mide el enlace. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.6rem;
     padding: 1rem;
     border-radius: var(--radius-md);
@@ -250,6 +252,10 @@
   .mailbox-head h3 {
     margin: 0;
     font-size: 1.1rem;
+    overflow-wrap: anywhere;
+  }
+
+  .mailbox-card .path-text {
     overflow-wrap: anywhere;
   }
 
