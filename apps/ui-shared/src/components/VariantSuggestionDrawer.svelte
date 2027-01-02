@@ -52,8 +52,8 @@
         type="button"
         class="goal-chip"
         aria-pressed={selectedGoal === g.id}
-        disabled={savingVariant}
-        onclick={() => onSelectGoal(g.id)}
+        aria-disabled={savingVariant}
+        onclick={() => !savingVariant && onSelectGoal(g.id)}
       >
         <span aria-hidden="true">{g.emoji}</span>
         {g.label}
@@ -83,8 +83,8 @@
         <button
           type="button"
           class="btn-pill btn-soft-mint"
-          disabled={savingVariant}
-          onclick={onSaveVariant}
+          aria-disabled={savingVariant}
+          onclick={() => !savingVariant && onSaveVariant()}
         >
           {savingVariant ? 'Guardando…' : 'Guardar como receta nueva'}
         </button>
@@ -133,7 +133,7 @@
     color: #FFFFFF;
   }
 
-  .goal-chip:disabled {
+  .goal-chip[aria-disabled='true'] {
     opacity: 0.45;
     cursor: not-allowed;
   }
