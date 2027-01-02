@@ -28,6 +28,14 @@
     menu?.hidePopover();
   }
 
+  // Con la letra grande la cabecera ocupa dos líneas y el menú taparía su botón: se baja hasta
+  // debajo de él, sin pasar de media pantalla para que queden opciones a la vista.
+  function placeBelowOpener(): void {
+    if (!menu || !opener) return;
+    const below = Math.min(opener.getBoundingClientRect().bottom + 8, window.innerHeight / 2);
+    menu.style.setProperty('--menu-top', `max(4.6rem, ${below}px)`);
+  }
+
   function follow(event: MouseEvent, path: string): void {
     event.preventDefault();
     pick(() => onGo(path));
@@ -45,7 +53,14 @@
   >
     Menú
   </button>
-  <nav id="site-menu" popover bind:this={menu} aria-label="Menú" onfocusout={closeOnLeave}>
+  <nav
+    id="site-menu"
+    popover
+    bind:this={menu}
+    aria-label="Menú"
+    onbeforetoggle={placeBelowOpener}
+    onfocusout={closeOnLeave}
+  >
     <a href="/" onclick={(event) => follow(event, '/')}>Instalar la aplicación</a>
     <a href="/app" onclick={(event) => follow(event, '/app')}>
       Versión web, con menos opciones
@@ -88,9 +103,9 @@
 
   nav {
     position: fixed;
-    inset: 4.6rem max(1rem, calc((100vw - 1080px) / 2)) auto auto;
+    inset: var(--menu-top, 4.6rem) max(1rem, calc((100vw - 1080px) / 2)) auto auto;
     inline-size: min(20rem, calc(100vw - 2rem));
-    max-block-size: calc(100dvh - 5.6rem);
+    max-block-size: calc(100dvh - var(--menu-top, 4.6rem) - 1rem);
     overflow-y: auto;
     margin: 0;
     padding: 0.4rem;
