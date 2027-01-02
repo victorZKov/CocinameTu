@@ -33,6 +33,7 @@
       field: 'title',
       ask: '¿Cómo se llama el plato?',
       example: 'Por ejemplo: «Lentejas de mamá»',
+      need: 'Di el nombre para seguir.',
       rows: 2,
     },
     {
@@ -40,6 +41,7 @@
       field: 'ingredients',
       ask: '¿Qué lleva y para cuántos es?',
       example: 'Por ejemplo: «Para cuatro personas, medio kilo de lentejas y dos zanahorias»',
+      need: 'Di qué lleva para seguir.',
       rows: 6,
     },
     {
@@ -47,6 +49,7 @@
       field: 'steps',
       ask: '¿Cómo se hace?',
       example: 'Por ejemplo: «Primero picas la cebolla. Luego lo cueces todo cuarenta minutos»',
+      need: 'Di cómo se hace para seguir.',
       rows: 6,
     },
   ] as const;
@@ -217,6 +220,7 @@
             <p id="d-fix" class="lead">Si algo está mal, tócalo y corrígelo.</p>
             <textarea
               id="d-answer"
+              required
               aria-describedby="d-example d-fix"
               rows={question.rows}
               bind:value={fields[question.field]}
@@ -248,7 +252,15 @@
         bind:busy={listening}
       />
       {#if told && !listening}
-        <div class="field"><textarea id="d-told" aria-describedby="d-told-help" rows="8" bind:value={told}></textarea></div>
+        <div class="field">
+          <textarea
+            id="d-told"
+            required
+            aria-describedby="d-told-help"
+            rows="8"
+            bind:value={told}
+          ></textarea>
+        </div>
       {/if}
     {:else}
       <h1>¿Está bien?</h1>
@@ -278,6 +290,10 @@
     {/if}
 
     {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+
+    {#if !listening && !canContinue && step !== REVIEW}
+      <p class="lead">{question ? question.need : 'Cuenta la receta para seguir.'}</p>
+    {/if}
 
     {#if !listening && (canContinue || step === REVIEW)}
       <button

@@ -40,6 +40,7 @@
 {#if !dictating}
   <RecipeHelp {backend} {fields} {fresh} onChange={(next) => (fields = next)} />
 {/if}
+<p class="lead">Para guardarla hacen falta el nombre, los ingredientes y los pasos.</p>
 <div class="field">
   <label for="e-title">Nombre del plato</label>
   <input id="e-title" type="text" required maxlength="140" bind:value={fields.title} />

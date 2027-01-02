@@ -268,10 +268,14 @@
               id="w-title"
               type="text"
               maxlength="140"
-              aria-describedby="w-title-help"
+              required
+              aria-describedby="w-title-help w-title-need"
               bind:value={written.title}
             />
             <small id="w-title-help" class="lead">Por ejemplo: Lentejas de mamá</small>
+            {#if !written.title.trim()}
+              <p id="w-title-need" class="lead">Escribe el nombre para seguir.</p>
+            {/if}
             {#if voice}
               <VoiceButton
               {voice}
@@ -291,11 +295,15 @@
             <p id="w-ing-help" class="lead">Escribe uno en cada línea.</p>
             <textarea
               id="w-ing"
-              aria-describedby="w-ing-help"
+              required
+              aria-describedby="w-ing-help w-ing-need"
               rows="8"
               placeholder={'300 g de lentejas\n2 zanahorias\n1 cebolla'}
               bind:value={written.ingredients}
             ></textarea>
+            {#if !written.ingredients.trim()}
+              <p id="w-ing-need" class="lead">Escribe los ingredientes para seguir.</p>
+            {/if}
             {#if voice}
               <VoiceButton
               {voice}
@@ -313,11 +321,15 @@
             <p id="w-steps-help" class="lead">Escribe un paso en cada línea.</p>
             <textarea
               id="w-steps"
-              aria-describedby="w-steps-help"
+              required
+              aria-describedby="w-steps-help w-steps-need"
               rows="8"
               placeholder={'Picar la cebolla\nCocer todo 40 minutos'}
               bind:value={written.steps}
             ></textarea>
+            {#if !written.steps.trim()}
+              <p id="w-steps-need" class="lead">Escribe los pasos para seguir.</p>
+            {/if}
             {#if voice}
               <VoiceButton
               {voice}
@@ -353,13 +365,17 @@
           <p id="w-web-help" class="lead">Es lo que sale arriba del todo en el navegador.</p>
           <input
             id="w-web"
-            aria-describedby="w-web-help"
+            required
+            aria-describedby="w-web-help w-web-need"
             type="text"
             inputmode="url"
             autocapitalize="off"
             autocomplete="off"
             bind:value={address}
           />
+          {#if !address.trim()}
+            <p id="w-web-need" class="lead">Pega la dirección para seguir.</p>
+          {/if}
         </div>
       {:else}
         <div class="field">
@@ -373,7 +389,18 @@
               ? 'Si hay algo mal, tócalo y corrígelo.'
               : 'Con sus ingredientes y sus pasos.'}
           </p>
-          <textarea id="w-text" aria-describedby="w-text-help" rows="12" bind:value={text}></textarea>
+          <textarea
+            id="w-text"
+            required
+            aria-describedby="w-text-help w-text-need"
+            rows="12"
+            bind:value={text}
+          ></textarea>
+          {#if !text.trim()}
+            <p id="w-text-need" class="lead">
+              {way === 'photo' ? 'Escribe la receta para seguir.' : 'Pega la receta para seguir.'}
+            </p>
+          {/if}
         </div>
       {/if}
 

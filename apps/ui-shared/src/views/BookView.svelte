@@ -127,7 +127,17 @@
     <h1>Título y dedicatoria</h1>
     <div class="field">
       <label for="b-title">Título del libro</label>
-      <input id="b-title" type="text" maxlength="80" bind:value={book.title} />
+      <input
+        id="b-title"
+        type="text"
+        maxlength="80"
+        required
+        aria-describedby="b-title-need"
+        bind:value={book.title}
+      />
+      {#if !book.title.trim()}
+        <p id="b-title-need" class="lead">Escribe el título para seguir.</p>
+      {/if}
     </div>
     <div class="field">
       <label for="b-sub">Debajo del título</label>
