@@ -102,10 +102,10 @@ impl SpeechErrorCode {
                 "Este teléfono no puede pasar la voz a texto sin internet, así que puedes escribir la receta o hacerle una foto."
             }
             Self::Interrupted => {
-                "El dictado se ha parado por una llamada o un aviso; lo que has dicho está guardado y puedes pulsar Dictar para seguir."
+                "El dictado se ha parado por una llamada o un aviso; lo que has dicho está guardado y puedes pulsar Seguir hablando para continuar."
             }
             Self::EngineFailure => {
-                "No he podido escucharte; pulsa Dictar para intentarlo otra vez."
+                "No he podido escucharte; pulsa el botón del micrófono para intentarlo otra vez."
             }
         }
     }
