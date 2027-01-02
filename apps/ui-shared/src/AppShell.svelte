@@ -6,7 +6,7 @@
   import Notices from './components/Notices.svelte';
   import ShareSheetBento from './components/ShareSheetBento.svelte';
   import { photoToJpeg } from './photo.js';
-  import { createScreenFocus } from './screenFocus.js';
+  import { createScreenFocus, focusContent } from './screenFocus.js';
   import { screenTitle } from './screenTitle.js';
   import { applyLargeText, readLargeText } from './textSize.js';
   import type {
@@ -215,6 +215,14 @@
     openFailed = false;
     ready = false;
     start().catch(cannotOpen);
+  }
+
+  /** Una ventana que se ha abierto sola no tiene a qué devolver el foco al cerrarse. */
+  async function focusTitleIfLost(): Promise<void> {
+    await tick();
+    if (setup?.locked || (document.activeElement && document.activeElement !== document.body)) return;
+    const title = screenEl.querySelector<HTMLElement>('main h1');
+    if (title) focusContent(title);
   }
 
   function enqueueSyncConflicts(previews: ImportPreview[]): void {
@@ -669,6 +677,7 @@
       receiving = false;
     } else {
       pendingSyncPreviews = pendingSyncPreviews.slice(1);
+      if (pendingSyncPreviews.length === 0) void focusTitleIfLost();
     }
   }}
   onImported={received}
