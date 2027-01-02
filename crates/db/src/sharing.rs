@@ -1646,7 +1646,8 @@ mod tests {
             })
             .expect("version");
         // Se aplican todas las migraciones pendientes: la V3 de compartición y las posteriores.
-        assert_eq!(version, 5);
+        let latest = crate::MIGRATIONS.last().map(|(version, _)| *version);
+        assert_eq!(Some(version), latest);
         assert_eq!(db.load_dictation_draft().expect("draft table"), None);
 
         let migrated = db
