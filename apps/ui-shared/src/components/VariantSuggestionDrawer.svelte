@@ -61,7 +61,7 @@
     {/each}
   </div>
 
-  <p class="visually-hidden" role="status">{summary}</p>
+  <p class="visually-hidden" role="status">{savingVariant ? 'Guardando…' : summary}</p>
 
   {#if answered}
     {#if suggestions.length === 0}
