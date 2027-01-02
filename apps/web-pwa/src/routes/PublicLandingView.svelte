@@ -57,16 +57,15 @@
 
   <main>
     <section class="hero">
-      <div class="hero-text">
-        <h1>Cuenta tu receta en voz alta y queda escrita</h1>
-        <p class="big about">
-          CocinameTu guarda en el móvil las recetas de tu familia. Tú las cuentas y la aplicación
-          las ordena.
-        </p>
-        <div class="get"><InstallApp onTry={() => onGo('/app')} /></div>
-        <p class="promise">Gratis, sin publicidad y sin registrarse.</p>
-      </div>
+      <!-- El orden del HTML es el del móvil; en pantallas anchas lo recoloca la rejilla. -->
+      <h1>Cuenta tu receta en voz alta y queda escrita</h1>
       <div class="cloth"><SpokenRecipe /></div>
+      <div class="get"><InstallApp onTry={() => onGo('/app')} /></div>
+      <p class="promise">Gratis, sin publicidad y sin registrarse.</p>
+      <p class="big about">
+        CocinameTu guarda en el móvil las recetas de tu familia. Tú las cuentas y la aplicación las
+        ordena.
+      </p>
     </section>
 
     <section class="wrap pair">
@@ -99,6 +98,13 @@
     </section>
 
     <section class="wrap pair cook">
+      <div class="text">
+        <h2>Cocina sin perderte</h2>
+        <p class="big">
+          Un solo paso en cada pantalla, con letra grande. Si hay que esperar, pones el reloj y te
+          avisa.
+        </p>
+      </div>
       <img
         class="phone"
         src={shotCook}
@@ -107,13 +113,6 @@
         height="780"
         loading="lazy"
       />
-      <div class="text">
-        <h2>Cocina sin perderte</h2>
-        <p class="big">
-          Un solo paso en cada pantalla, con letra grande. Si hay que esperar, pones el reloj y te
-          avisa.
-        </p>
-      </div>
     </section>
 
     <section class="send">
@@ -229,7 +228,6 @@
     gap: 2rem;
   }
 
-  .hero-text,
   .text {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -237,16 +235,12 @@
     gap: 1.1rem;
   }
 
-  .hero-text {
-    padding: 0.8rem var(--side) 0;
-  }
-
   .text {
     max-inline-size: 34rem;
   }
 
   /* En el móvil, primero lo que se explica y después la imagen. */
-  .pair > :is(.sheet, .phone, .book) {
+  .pair > :is(.sheet, .book) {
     order: 1;
   }
 
@@ -432,43 +426,60 @@
       gap: 0.6rem;
     }
 
-    .hero-text {
-      display: contents;
-    }
-
-    .hero-text > * {
-      order: 2;
+    .hero > :not(.cloth) {
       margin-inline: var(--side);
     }
 
     .hero h1 {
-      order: 0;
       font-size: clamp(1.6rem, 7.6vw, 3.4rem);
       line-height: 1.04;
       text-wrap: balance;
     }
 
     .cloth {
-      order: 1;
       padding: 0.4rem 0.7rem;
-    }
-
-    .about {
-      order: 3;
     }
   }
 
   @media (min-width: 860px) {
+    /* La primera y la última fila centran el texto junto a la demostración. */
     .hero {
       grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      align-items: stretch;
+      grid-template-rows: 1fr repeat(4, auto) 1fr;
+      grid-template-areas:
+        '. cloth'
+        'title cloth'
+        'about cloth'
+        'get cloth'
+        'promise cloth'
+        '. cloth';
+      gap: 1.1rem 2rem;
     }
 
-    .hero-text {
-      padding: 2rem 0 3rem var(--side);
+    .hero > :not(.cloth) {
+      margin-inline-start: var(--side);
+    }
+
+    .hero h1 {
+      grid-area: title;
+      padding-block-start: 0.9rem;
+    }
+
+    .about {
+      grid-area: about;
+    }
+
+    .get {
+      grid-area: get;
+    }
+
+    .promise {
+      grid-area: promise;
+      padding-block-end: 1.9rem;
     }
 
     .cloth {
+      grid-area: cloth;
       padding: 3rem 2.5rem;
       border-start-start-radius: 2rem;
       border-end-start-radius: 2rem;
@@ -480,8 +491,12 @@
       gap: 4rem;
     }
 
-    .pair > :is(.sheet, .phone, .book) {
+    .pair > :is(.sheet, .book) {
       order: 0;
+    }
+
+    .pair > .phone {
+      order: -1;
     }
 
     .questions {
