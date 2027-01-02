@@ -133,8 +133,10 @@
 <form class="mailbox-form" onsubmit={(e) => void createMailbox(e)}>
   <div class="field">
     <label for="family-mailbox-name">Nombre del buzón (ej. libro-abuela)</label>
+    <small id="family-mailbox-hint" class="lead">Escribe al menos 3 letras</small>
     <input
       id="family-mailbox-name"
+      aria-describedby="family-mailbox-hint"
       type="text"
       autocomplete="off"
       autocapitalize="off"
