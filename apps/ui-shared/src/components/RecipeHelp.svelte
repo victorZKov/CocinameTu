@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type {
     RecetarioBackend,
     RecipeReview,
@@ -24,6 +24,34 @@
   // svelte-ignore state_referenced_locally
   let tidyPending = fresh;
 
+  let section = $state<HTMLElement>();
+  /** Lo que se acaba de cambiar, para el lector de pantalla. */
+  let said = $state('');
+  /** Tras usar un botón, la sección no se quita: el foco tiene que quedarse dentro. */
+  let acted = $state(false);
+  /** Posición del «Poner» que recibirá el foco cuando llegue el repaso nuevo. */
+  let refocus: number | null = null;
+
+  async function placeFocus(at: number): Promise<void> {
+    await tick();
+    const active = document.activeElement;
+    // Si la persona ya está en otra parte, el foco no se mueve.
+    if (!section || (active !== document.body && !section.contains(active))) return;
+    const pending = section.querySelectorAll<HTMLElement>('[data-add]');
+    const target =
+      pending[Math.min(at, pending.length - 1)] ??
+      section.querySelector<HTMLElement>('[data-undo]') ??
+      section.querySelector<HTMLElement>('h2');
+    target?.focus();
+  }
+
+  function changed(next: WrittenRecipe, message: string, at: number): void {
+    acted = true;
+    refocus = at;
+    said = message;
+    onChange(next);
+  }
+
   let amounts = $derived(review?.suggestions.filter((s) => s.place === 'ingredients') ?? []);
   let steps = $derived(review?.suggestions.filter((s) => s.place === 'steps') ?? []);
 
@@ -40,6 +68,8 @@
             onCounts(next.suggestions.length, next.advice.length);
             if (tidyPending && next.untidy) onChange(next.tidy);
             tidyPending = false;
+            if (refocus !== null) void placeFocus(refocus);
+            refocus = null;
           })
           // Sin repaso la receta se puede guardar igual.
           .catch(() => undefined);
@@ -52,16 +82,19 @@
     };
   });
 
-  async function accept(chosen: RecipeSuggestion[]): Promise<void> {
+  async function accept(chosen: RecipeSuggestion[], button: EventTarget | null): Promise<void> {
+    const buttons = [...(section?.querySelectorAll('[data-add]') ?? [])];
+    const at = Math.max(buttons.indexOf(button as Element), 0);
     const now = $state.snapshot(fields);
+    said = '';
     const next = await backend.applySuggestions(now, chosen).catch(() => null);
     if (!next) return;
     before = now;
-    onChange(next);
+    changed(next, `Añadido: ${chosen.map((item) => item.after).join(', ')}`, at);
   }
 
   function undo(): void {
-    if (before) onChange(before);
+    if (before) changed(before, 'Se ha deshecho lo último.', 0);
     before = null;
   }
 </script>
@@ -78,7 +111,8 @@
           type="button"
           class="btn-pill btn-neutral"
           aria-label={`Poner: ${item.after}`}
-          onclick={() => void accept([item])}
+          data-add
+          onclick={(event) => void accept([item], event.currentTarget)}
         >
           Poner
         </button>
@@ -86,15 +120,17 @@
     {/each}
   </ul>
   {#if items.length > 1}
-    <button type="button" class="btn-pill btn-neutral wide" onclick={() => void accept(items)}>
+    <button type="button" class="btn-pill btn-neutral wide" onclick={() => void accept(items, null)}>
       Ponerlo todo
     </button>
   {/if}
 {/snippet}
 
-{#if review && (amounts.length > 0 || steps.length > 0 || review.advice.length > 0 || before || (review.untidy && !fresh))}
-  <section class="help" aria-labelledby="help-title">
-    <h2 id="help-title">Te ayudamos a completarla</h2>
+<p class="visually-hidden" role="status">{said}</p>
+
+{#if review && (amounts.length > 0 || steps.length > 0 || review.advice.length > 0 || before || acted || (review.untidy && !fresh))}
+  <section class="help" aria-labelledby="help-title" bind:this={section}>
+    <h2 id="help-title" tabindex="-1">Te ayudamos a completarla</h2>
 
     {#if amounts.length > 0}
       <h3>Ingredientes</h3>
@@ -118,7 +154,7 @@
         class="btn-pill btn-neutral wide"
         onclick={() => {
           before = $state.snapshot(fields);
-          if (review) onChange(review.tidy);
+          if (review) changed(review.tidy, 'Texto arreglado.', 0);
         }}
       >
         Arreglar las mayúsculas y los puntos
@@ -126,7 +162,7 @@
     {/if}
 
     {#if before}
-      <button type="button" class="btn-pill btn-plain wide" onclick={undo}>
+      <button type="button" class="btn-pill btn-plain wide" data-undo onclick={undo}>
         Deshacer lo último
       </button>
     {/if}
