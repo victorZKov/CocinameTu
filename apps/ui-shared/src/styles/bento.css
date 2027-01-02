@@ -350,9 +350,15 @@ html[data-letra='grande'] {
 }
 
 .rounds {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 0.4rem;
+}
+
+/* Cada botón ocupa al menos lo que mide su palabra más larga; si no caben, bajan de fila. */
+.rounds .round {
+  flex: 1 1 4rem;
+  min-inline-size: min-content;
 }
 
 .round {
@@ -374,8 +380,9 @@ html[data-letra='grande'] {
 .round > span:first-child {
   display: grid;
   place-items: center;
-  inline-size: 3.6rem;
-  block-size: 3.6rem;
+  /* El círculo no crece más que con la letra grande: lo que debe crecer es el nombre. */
+  inline-size: min(3.6rem, 80px);
+  block-size: min(3.6rem, 80px);
   border-radius: 50%;
   background: var(--color-tangerine-soft);
   color: var(--color-action);
