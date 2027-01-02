@@ -20,7 +20,7 @@
   const END = said.length + 5;
 
   let box: HTMLElement | undefined = $state();
-  // Sin movimiento (o sin JavaScript) se ve la receta ya terminada.
+  // Hasta que empieza a escribirse (y siempre sin movimiento) se ve la receta ya terminada.
   let heard = $state(END);
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -36,14 +36,15 @@
   // Empieza cuando la persona la tiene delante, no al abrir la página.
   $effect(() => {
     if (!box || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    heard = 0;
     const seen = new IntersectionObserver(
       (entries) => {
         if (!entries.some((entry) => entry.isIntersecting)) return;
         seen.disconnect();
         play();
       },
-      { threshold: 0.55 },
+      // Con mucho zoom la demostración es más alta que la ventana: basta con que su principio
+      // haya subido del tercio de abajo.
+      { threshold: 0, rootMargin: '0px 0px -30% 0px' },
     );
     seen.observe(box);
     return () => {
@@ -90,7 +91,7 @@
       >.
     </p>
   </figure>
-  <button type="button" class={['again-button', { off: heard < END }]} onclick={play}>
+  <button type="button" class={['again-button', { hidden: heard < END }]} onclick={play}>
     Verlo otra vez
   </button>
 </div>
@@ -207,13 +208,16 @@
 
   /* El hueco de cada línea está reservado: nada se mueve mientras se escribe. */
   .off {
-    visibility: hidden;
     opacity: 0;
     translate: 0 0.35rem;
   }
 
   .said .off {
     translate: none;
+  }
+
+  .hidden {
+    visibility: hidden;
   }
 
   .mark {
