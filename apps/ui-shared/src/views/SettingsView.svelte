@@ -372,6 +372,8 @@
     pairingQuestion = null;
     if (!question) return;
     busy = true;
+    // La pregunta desaparece ya; conectar puede tardar.
+    await focusIfLost(() => photoInput);
     try {
       await pair(question.code, question.ticket);
     } catch (err) {
