@@ -26,6 +26,17 @@
     onServings,
   }: Props = $props();
 
+  let proposals = $state(0);
+  let advice = $state(0);
+  // Solo cambia cuando cambian los números, así el lector no lo repite en cada pulsación.
+  let summary = $derived.by(() => {
+    const parts = [
+      proposals > 0 && `${proposals} ${proposals === 1 ? 'propuesta' : 'propuestas'}`,
+      advice > 0 && `${advice} ${advice === 1 ? 'aviso' : 'avisos'}`,
+    ].filter(Boolean);
+    return parts.length > 0 ? `Hay ${parts.join(' y ')} encima del nombre del plato.` : '';
+  });
+
   let listening = $state({ title: false, ingredients: false, steps: false, note: false });
 
   $effect(() => {
@@ -62,8 +73,18 @@
   }
 </script>
 
+<p class="visually-hidden" role="status">{summary}</p>
 {#if !dictating}
-  <RecipeHelp {backend} {fields} {fresh} onChange={(next) => (fields = next)} />
+  <RecipeHelp
+    {backend}
+    {fields}
+    {fresh}
+    onChange={(next) => (fields = next)}
+    onCounts={(nextProposals, nextAdvice) => {
+      proposals = nextProposals;
+      advice = nextAdvice;
+    }}
+  />
 {/if}
 <p class="lead">Para guardarla hacen falta el nombre, los ingredientes y los pasos.</p>
 <div class="field">

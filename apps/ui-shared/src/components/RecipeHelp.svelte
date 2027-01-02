@@ -13,9 +13,11 @@
     /** Receta nueva: el texto se ordena solo la primera vez. En una guardada hay que pedirlo. */
     fresh: boolean;
     onChange: (fields: WrittenRecipe) => void;
+    /** Cuántas propuestas y avisos hay en el último repaso. */
+    onCounts: (proposals: number, advice: number) => void;
   }
 
-  let { backend, fields, fresh, onChange }: Props = $props();
+  let { backend, fields, fresh, onChange, onCounts }: Props = $props();
 
   let review = $state.raw<RecipeReview | null>(null);
   let before = $state.raw<WrittenRecipe | null>(null);
@@ -35,6 +37,7 @@
           .then((next) => {
             if (!current) return;
             review = next;
+            onCounts(next.suggestions.length, next.advice.length);
             if (tidyPending && next.untidy) onChange(next.tidy);
             tidyPending = false;
           })
