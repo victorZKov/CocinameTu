@@ -26,8 +26,12 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
-# 0BSD no impone condiciones; llega por typst -> hayagriva -> biblatex.
-exceptions = [{ allow = ["0BSD"], crate = "roman-numerals-rs" }]
+exceptions = [
+    # 0BSD no impone condiciones; llega por typst -> hayagriva -> biblatex.
+    { allow = ["0BSD"], crate = "roman-numerals-rs" },
+    # CC0 es dominio público; llega por tauri-plugin-deep-link -> rust-ini y solo se ejecuta al compilar.
+    { allow = ["CC0-1.0"], crate = "tiny-keccak" },
+]
 
 [bans]
 multiple-versions = "warn"
