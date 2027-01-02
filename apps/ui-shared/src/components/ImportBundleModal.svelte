@@ -787,15 +787,6 @@
     color: var(--text-secondary);
   }
 
-  .field input {
-    border: 1.5px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    background: var(--bg-card);
-    padding: 0.65rem 0.85rem;
-    color: var(--text-primary);
-    min-block-size: var(--target-min);
-  }
-
   .other-sources,
   .modal-actions {
     display: flex;
