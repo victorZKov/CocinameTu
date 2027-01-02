@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type {
     CollaborativeMailboxView,
     ImportPreview,
@@ -120,6 +121,11 @@
       unreadableByBox = next;
       await loadMailboxes();
       onNotify('Envíos ilegibles descartados');
+      // El botón pulsado desaparece con el aviso.
+      await tick();
+      if (!document.activeElement || document.activeElement === document.body) {
+        document.querySelector<HTMLElement>(`[data-pickup="${CSS.escape(boxId)}"]`)?.focus();
+      }
     } catch (err) {
       error = userMessage(err, 'No se pudieron limpiar los envíos ilegibles.');
     } finally {
@@ -176,6 +182,7 @@
             type="button"
             class="btn-pill btn-primary-tangerine"
             aria-disabled={pickingBoxId === box.box_id}
+            data-pickup={box.box_id}
             aria-describedby="mailbox-name-{i}"
             onclick={() => void pickup(box.box_id)}
           >
