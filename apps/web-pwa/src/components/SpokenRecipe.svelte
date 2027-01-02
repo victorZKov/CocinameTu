@@ -68,6 +68,9 @@
       <span class={['mic', { on: heard < said.length }]}><Icon name="mic" size={22} /></span>
       Tú lo cuentas
     </figcaption>
+    <button type="button" class="again-button" onclick={heard < END ? stop : play}>
+      {heard < END ? 'Parar' : 'Verlo otra vez'}
+    </button>
     <blockquote>
       <p>
         {#each said as word, i (i)}<span class={{ off: i >= heard }}>{word}{' '}</span>{/each}
@@ -99,9 +102,6 @@
       >.
     </p>
   </figure>
-  <button type="button" class="again-button" onclick={heard < END ? stop : play}>
-    {heard < END ? 'Parar' : 'Verlo otra vez'}
-  </button>
 </div>
 
 <style>
@@ -123,6 +123,11 @@
   }
 
   .said {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    column-gap: 0.6rem;
     position: relative;
     z-index: 1;
     inline-size: 92%;
@@ -137,6 +142,7 @@
   }
 
   blockquote {
+    flex-basis: 100%;
     margin: 0.5rem 0 0;
     font-size: 1.12rem;
     line-height: 1.5;
@@ -201,16 +207,18 @@
     color: var(--text-primary);
   }
 
+  /* El margen negativo deja el área de pulsación en 48px sin agrandar la caja. */
   .again-button {
-    justify-self: end;
-    min-block-size: 3rem;
-    margin-block-start: 0.7rem;
-    padding-inline: 1.2rem;
+    min-block-size: 48px;
+    margin-block: -0.6rem;
+    margin-inline-start: auto;
+    padding-inline: 0.4rem;
     border: 0;
     border-radius: var(--radius-pill);
-    background: var(--bg-card);
-    color: var(--text-primary);
+    background: none;
+    color: #fff;
     font-weight: 700;
+    text-decoration: underline;
     cursor: pointer;
   }
 
@@ -320,17 +328,6 @@
 
     .more {
       display: none;
-    }
-
-    /* Dentro de la caja negra, para no alargar la demostración. */
-    .again-button {
-      position: absolute;
-      inset: 0 3% auto auto;
-      z-index: 2;
-      margin: 0;
-      background: none;
-      color: #fff;
-      text-decoration: underline;
     }
   }
 
