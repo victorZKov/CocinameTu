@@ -5,13 +5,13 @@ use std::sync::OnceLock;
 use recetario_domain::{normalize_search_text, Difficulty, DishCategory};
 use serde::{Deserialize, Serialize};
 use typst::diag::{FileError, FileResult};
-use typst::foundations::{Bytes, Datetime};
-use typst::layout::PagedDocument;
-use typst::syntax::{FileId, Source, VirtualPath};
+use typst::foundations::{Bytes, Datetime, Duration};
+use typst::syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot};
 use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
-use typst::{Library, World};
-use typst_pdf::PdfOptions;
+use typst::{Library, LibraryExt, World};
+use typst_layout::PagedDocument;
+use typst_pdf::{PdfOptions, PdfStandard, PdfStandards};
 
 use crate::curation::{curate_book_chapters, BookCurationOptions, CuratableRecipe};
 use crate::dpi::{
@@ -65,22 +65,32 @@ struct InMemoryTypstWorld {
 }
 
 impl InMemoryTypstWorld {
-    fn new(main_template: &str, virtual_files: Vec<(&str, Vec<u8>)>) -> Self {
+    fn new(
+        main_template: &str,
+        virtual_files: Vec<(&str, Vec<u8>)>,
+    ) -> Result<Self, BookEngineError> {
         let ctx = shared_typst_context();
-        let main_id = FileId::new(None, VirtualPath::new("/main.typ"));
+        let main_id = virtual_file_id("/main.typ")?;
         let main_source = Source::new(main_id, main_template.to_string());
         let mut files = HashMap::with_capacity(virtual_files.len());
         for (vpath, content) in virtual_files {
-            let id = FileId::new(None, VirtualPath::new(vpath));
+            let id = virtual_file_id(vpath)?;
             files.insert(id, Bytes::new(content));
         }
-        Self {
+        Ok(Self {
             ctx,
             main_id,
             main_source,
             files,
-        }
+        })
     }
+}
+
+fn virtual_file_id(path: &str) -> Result<FileId, BookEngineError> {
+    let vpath = VirtualPath::new(path).map_err(|e| {
+        BookEngineError::TypstCompilation(format!("ruta interna no válida «{path}»: {e:?}"))
+    })?;
+    Ok(RootedPath::new(VirtualRoot::Project, vpath).intern())
 }
 
 impl World for InMemoryTypstWorld {
@@ -100,7 +110,7 @@ impl World for InMemoryTypstWorld {
         if id == self.main_id {
             Ok(self.main_source.clone())
         } else {
-            Err(FileError::NotFound(id.vpath().as_rootless_path().into()))
+            Err(FileError::NotFound(id.vpath().get_without_slash().into()))
         }
     }
 
@@ -108,14 +118,14 @@ impl World for InMemoryTypstWorld {
         self.files
             .get(&id)
             .cloned()
-            .ok_or_else(|| FileError::NotFound(id.vpath().as_rootless_path().into()))
+            .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()))
     }
 
     fn font(&self, index: usize) -> Option<Font> {
         self.ctx.fonts.get(index).cloned()
     }
 
-    fn today(&self, _offset: Option<i64>) -> Option<Datetime> {
+    fn today(&self, _offset: Option<Duration>) -> Option<Datetime> {
         Datetime::from_ymd(2026, 12, 31)
     }
 }
@@ -429,11 +439,10 @@ pub fn compile_book_pdfs_with_food_names(
     };
 
     // 1. Compilar interior.pdf
-    let interior_world = InMemoryTypstWorld::new(selected_template, interior_files);
+    let interior_world = InMemoryTypstWorld::new(selected_template, interior_files)?;
     let interior_doc = compile_typst_document(&interior_world)?;
-    let interior_page_count = u32::try_from(interior_doc.pages.len()).unwrap_or(1);
-    let interior_pdf = typst_pdf::pdf(&interior_doc, &PdfOptions::default())
-        .map_err(|diags| BookEngineError::TypstCompilation(format_typst_diagnostics(&diags)))?;
+    let interior_page_count = u32::try_from(interior_doc.pages().len()).unwrap_or(1);
+    let interior_pdf = export_accessible_pdf(&interior_doc)?;
 
     // 2. Calcular lomo exacto según page_count real de interior.pdf y paper_ppi, y compilar cover.pdf
     let cover_dims = compute_cover_dimensions(
@@ -467,10 +476,9 @@ pub fn compile_book_pdfs_with_food_names(
     let cover_world = InMemoryTypstWorld::new(
         TEMPLATE_COVER_SPREAD,
         vec![("/cover_data.json", cover_bytes)],
-    );
+    )?;
     let cover_doc = compile_typst_document(&cover_world)?;
-    let cover_pdf = typst_pdf::pdf(&cover_doc, &PdfOptions::default())
-        .map_err(|diags| BookEngineError::TypstCompilation(format_typst_diagnostics(&diags)))?;
+    let cover_pdf = export_accessible_pdf(&cover_doc)?;
 
     let dpi_report = DpiAuditReport {
         audited_photos: photo_collector.audited_photos,
@@ -608,6 +616,27 @@ fn compile_typst_document(world: &InMemoryTypstWorld) -> Result<PagedDocument, B
     let warned = typst::compile::<PagedDocument>(world);
     warned
         .output
+        .map_err(|diags| BookEngineError::TypstCompilation(format_typst_diagnostics(&diags)))
+}
+
+/// PDF/UA-1 rechaza el documento entero por datos que escribe la persona (un emoji sin
+/// glifo en las fuentes, por ejemplo). En ese caso se exporta el PDF etiquetado normal,
+/// para que nunca se quede sin libro.
+fn export_accessible_pdf(document: &PagedDocument) -> Result<Vec<u8>, BookEngineError> {
+    if let Ok(standards) = PdfStandards::new(&[PdfStandard::Ua_1]) {
+        let options = PdfOptions {
+            standards,
+            ..PdfOptions::default()
+        };
+        if let Ok(bytes) = typst_pdf::pdf(document, &options) {
+            return Ok(bytes);
+        }
+    }
+    let options = PdfOptions {
+        tagged: true,
+        ..PdfOptions::default()
+    };
+    typst_pdf::pdf(document, &options)
         .map_err(|diags| BookEngineError::TypstCompilation(format_typst_diagnostics(&diags)))
 }
 

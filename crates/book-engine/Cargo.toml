@@ -3,11 +3,12 @@ name = "recetario-book-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+# Typst 0.15 exige Rust 1.92; el resto del workspace se queda en la versión común.
+rust-version = "1.92"
 
 [features]
 default = ["pdf"]
-pdf = ["dep:image", "dep:typst", "dep:typst-assets", "dep:typst-pdf"]
+pdf = ["dep:image", "dep:typst", "dep:typst-assets", "dep:typst-layout", "dep:typst-pdf"]
 
 [dependencies]
 image = { workspace = true, optional = true }
@@ -17,4 +18,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 typst = { workspace = true, optional = true }
 typst-assets = { workspace = true, optional = true }
+typst-layout = { workspace = true, optional = true }
 typst-pdf = { workspace = true, optional = true }

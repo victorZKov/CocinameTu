@@ -3,14 +3,14 @@
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.36 llega transitivamente por typst -> hayagriva -> citationberg; CocinameTu no analiza bibliografía XML de terceros." },
-    { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.36 llega transitivamente por typst -> hayagriva -> citationberg; CocinameTu no utiliza NsReader sobre XML externo." },
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml llega transitivamente por typst -> hayagriva -> citationberg; CocinameTu no analiza bibliografía XML de terceros." },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml llega transitivamente por typst -> hayagriva -> citationberg; CocinameTu no utiliza NsReader sobre XML externo." },
     { id = "RUSTSEC-2024-0320", reason = "yaml-rust 0.4 llega sin mantenimiento por typst -> syntect; sin reemplazo hasta que typst actualice syntect." },
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0 llega sin mantenimiento como macro proc transitiva de typst, candle y tokenizers; no afecta a tiempo de ejecución." },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2 llega sin mantenimiento por typst -> hayagriva -> serde_yaml; no se parsea YAML externo." },
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.3 llega sin mantenimiento por typst -> syntect para gramáticas precompiladas internas." },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser 0.24 llega sin mantenimiento por typst 0.13; pendiente de actualización upstream en typst." },
-    { id = "RUSTSEC-2026-0206", reason = "rustybuzz 0.18 llega sin mantenimiento por typst 0.13; pendiente de migración upstream de typst a harfrust." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser llega sin mantenimiento por typst; pendiente de actualización upstream en typst." },
+    { id = "RUSTSEC-2026-0206", reason = "rustybuzz llega sin mantenimiento por typst; pendiente de migración upstream de typst a harfrust." },
 ]
 
 [licenses]
@@ -26,6 +26,8 @@ allow = [
     "MPL-2.0",
     "CDLA-Permissive-2.0",
 ]
+# 0BSD no impone condiciones; llega por typst -> hayagriva -> biblatex.
+exceptions = [{ allow = ["0BSD"], crate = "roman-numerals-rs" }]
 
 [bans]
 multiple-versions = "warn"
