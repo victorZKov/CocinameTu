@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { focusContent } from '../screenFocus.js';
 
   interface Props {
@@ -7,9 +8,11 @@
     /** Error: se queda hasta que la persona lo cierra. */
     error: string | null;
     onCloseError: () => void;
+    /** Pantalla actual: al cambiar, se recupera el sitio reservado para la confirmación. */
+    screen: unknown;
   }
 
-  let { message, error, onCloseError }: Props = $props();
+  let { message, error, onCloseError, screen }: Props = $props();
 
   /** Dónde estaba el foco antes de entrar en el aviso, para devolverlo al cerrarlo. */
   let previous: Element | null = null;
@@ -28,6 +31,38 @@
     const heading = (dialog ?? document).querySelector<HTMLElement>(dialog ? 'h1, h2' : 'main h1');
     if (heading) focusContent(heading);
   }
+
+  /** Alto reservado encima de la pantalla, en px. */
+  let space = $state(0);
+
+  /**
+   * La confirmación está fija arriba. Si taparía el título de la pantalla, la página le deja ese
+   * sitio y lo conserva hasta la pantalla siguiente: quitarlo antes movería los botones mientras
+   * alguien va a pulsarlos.
+   */
+  function reserveSpace(notice: HTMLElement) {
+    const observer = new ResizeObserver(() => {
+      const title = document.querySelector('main h1')?.getBoundingClientRect();
+      const own = notice.getBoundingClientRect();
+      if (title && title.top < own.bottom && title.bottom > own.top) space = own.height;
+    });
+    observer.observe(notice);
+    return () => observer.disconnect();
+  }
+
+  $effect(() => {
+    void screen;
+    untrack(() => {
+      if (!message) space = 0;
+    });
+  });
+
+  $effect(() => {
+    if (space === 0) return;
+    const root = document.documentElement.style;
+    root.setProperty('--notice-space', `calc(${space}px + 1rem)`);
+    return () => root.removeProperty('--notice-space');
+  });
 
   /**
    * Una ventana modal deja inerte y tapado todo lo que queda fuera de ella, así que mientras hay una
@@ -72,7 +107,7 @@
   <div class="toast-area" {@attach followDialog}>
     <!-- Las dos regiones están siempre, para que los lectores anuncien el texto cuando llega. -->
     <div role="status">
-      {#if message}<p class="notice">{message}</p>{/if}
+      {#if message}<p class="notice" {@attach reserveSpace}>{message}</p>{/if}
     </div>
     <div class={{ notice: error }} onfocusin={remember}>
       <div role="alert">
@@ -86,6 +121,14 @@
 </div>
 
 <style>
+  :global(html) {
+    scroll-padding-block-start: var(--notice-space, 0px);
+  }
+
+  :global(body) {
+    padding-block-start: var(--notice-space, 0px);
+  }
+
   .toast-area {
     position: fixed;
     z-index: 30;

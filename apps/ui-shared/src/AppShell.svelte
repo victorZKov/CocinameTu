@@ -646,7 +646,7 @@
   {/if}
 </div>
 
-<Notices message={toast} error={errorNotice} onCloseError={() => (errorNotice = null)} />
+<Notices message={toast} error={errorNotice} screen={view} onCloseError={() => (errorNotice = null)} />
 
 <ShareSheetBento
   {backend}
