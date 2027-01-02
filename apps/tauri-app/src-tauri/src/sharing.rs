@@ -1223,10 +1223,11 @@ impl TauriCoreState {
                 ExtractionEngine::RustHeuristic,
             )
             .map_err(|err| {
+                eprintln!("importar receta compartida: {err}");
                 sharing_error(
                     "import_recipe_invalid",
                     &format!(
-                        "No se ha guardado ningún cambio del paquete porque la receta «{}» no se pudo preparar: {err}",
+                        "No se ha guardado ninguna receta porque «{}» no se puede leer bien. Pide que te la envíen de nuevo.",
                         entry.doc.title
                     ),
                 )
