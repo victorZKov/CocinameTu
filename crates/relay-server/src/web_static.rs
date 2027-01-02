@@ -1,5 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -177,10 +178,17 @@ pub async fn handle_web_logout(request: Request) -> Response {
 /// en `<head>`. `og:title` solo muestra el nombre del plato si el emisor envió `public_hint_title` al subir
 /// el enlace; en cualquier otro caso (sin hint, id inexistente, enlace caducado o error del almacén) se usa
 /// [`GENERIC_SHARE_OG_TITLE`], de modo que la respuesta no revela si un id existe.
+///
+/// Si el id no se puede decodificar se responde `400` con la misma página, que explica en castellano
+/// que el enlace no es válido, en vez del texto en inglés del extractor.
 pub async fn handle_share_landing(
     State(state): State<RelayAppState>,
-    AxumPath(share_id): AxumPath<String>,
+    share_path: Result<AxumPath<String>, PathRejection>,
 ) -> Response {
+    let (status, share_id) = match share_path {
+        Ok(AxumPath(share_id)) => (StatusCode::OK, share_id),
+        Err(_) => (StatusCode::BAD_REQUEST, String::new()),
+    };
     let hint_title = if is_safe_identifier(&share_id) {
         let now_unix = current_unix_seconds();
         run_storage(&state, move |storage| {
@@ -207,7 +215,7 @@ pub async fn handle_share_landing(
     };
 
     (
-        StatusCode::OK,
+        status,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-cache"),

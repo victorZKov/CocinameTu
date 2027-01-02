@@ -488,6 +488,38 @@ async fn phase7_share_landing_without_static_dir_serves_minimal_html() {
     assert!(html.contains("<meta property=\"og:title\" content=\"Paella de domingo\">"));
 }
 
+#[tokio::test]
+async fn badly_encoded_link_paths_serve_the_web_page() {
+    let static_dir = temp_dir("bad_path");
+    fs::create_dir_all(&static_dir).expect("crear dist temporal");
+    fs::write(
+        static_dir.join("index.html"),
+        "<!doctype html><html lang=\"es\"><head><title>CocinameTu Web</title></head></html>",
+    )
+    .expect("escribir index.html");
+    let static_dir_for_state = static_dir.clone();
+    let relay = disk_relay_with("bad_path_data", GIB, move |state| {
+        state.with_static_dir(Some(static_dir_for_state))
+    });
+
+    for (path, expected) in [
+        ("/s/%E0%A4%A", StatusCode::BAD_REQUEST),
+        ("/m/%E0%A4%A", StatusCode::OK),
+    ] {
+        let (status, headers, body) = send(&relay.app, request("GET", path, Body::empty())).await;
+        assert_eq!(status, expected, "{path}");
+        assert!(headers.contains_key("content-security-policy"), "{path}");
+        assert!(headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html")));
+        let html = String::from_utf8(body.to_vec()).expect("HTML UTF-8");
+        assert!(html.contains("<html lang=\"es\">"), "{path}");
+    }
+
+    let _ = fs::remove_dir_all(&static_dir);
+}
+
 fn cache_control(headers: &HeaderMap) -> Option<&str> {
     headers.get("cache-control").and_then(|v| v.to_str().ok())
 }
