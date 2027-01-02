@@ -87,7 +87,7 @@ No account or login is needed.
 
 Main flow: tap "Empezar", go through the three short setup screens, then "Dictarla" (dictate), "Con una foto" (photo) or "Escribirla" (type) to add a recipe.
 
-Dictation uses SFSpeechRecognizer with requiresOnDeviceRecognition. If on-device Spanish recognition is unavailable on the device, the dictation button is hidden.
+Dictation runs on the device. On iOS 26 or later it uses SpeechAnalyzer, and iOS may download the Spanish speech model the first time. Otherwise it uses SFSpeechRecognizer with requiresOnDeviceRecognition. Audio is never stored or sent. If on-device Spanish recognition is unavailable on the device, the dictation button is hidden.
 
 "Ver las recetas en el ordenador" in Settings scans a code shown at https://cocinametu.es to view the recipes in a desktop browser. It is optional.
 
