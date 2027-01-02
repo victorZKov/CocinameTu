@@ -500,7 +500,8 @@
         <p class="lead">Abriendo…</p>
       {:else}
         <p class="lead">
-          Mantén el dedo sobre el enlace del mensaje, elige «Copiar» y pégalo aquí.
+          Copia el enlace del mensaje y pégalo aquí. En el móvil, mantén el dedo sobre el enlace; en
+          el ordenador, pulsa sobre él con el botón derecho. Después elige «Copiar».
         </p>
 
         <form class="paste-form" onsubmit={submitPastedText}>
