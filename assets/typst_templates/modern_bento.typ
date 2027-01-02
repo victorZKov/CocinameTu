@@ -7,11 +7,11 @@
 #let canvas = rgb("#FAF8F5")
 #let white-card = rgb("#FFFFFF")
 #let border-subtle = rgb("#EFEAE2")
-#let tangerine = rgb("#FF6B35")
+#let tangerine-ink = rgb("#A8400F")
 #let tangerine-soft = rgb("#FFF2EB")
 #let mint = rgb("#26C485")
 #let mint-soft = rgb("#EBF9F3")
-#let berry = rgb("#E83F6F")
+#let berry-ink = rgb("#B8214F")
 #let saffron-soft = rgb("#FFF9E6")
 
 #set page(
@@ -52,7 +52,7 @@
       stroke: 1pt + border-subtle,
     )[
       #box(inset: (x: 8pt, y: 3pt), radius: 99pt, fill: tangerine-soft)[
-        #text(size: 8.5pt, weight: "bold", fill: tangerine)[EDICIÓN MERCADO FRESCO POP]
+        #text(size: 8.5pt, weight: "bold", fill: tangerine-ink)[EDICIÓN MERCADO FRESCO POP]
       ]
       #v(10pt)
       #text(size: 23pt, weight: "bold")[#data.title]
@@ -104,7 +104,7 @@
         == #recipe.title #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[
-          #text(size: 8pt, weight: "bold", fill: tangerine)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
+          #text(size: 8pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
         ]
         #h(4pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: mint-soft)[
@@ -118,7 +118,7 @@
         ]
       ]
       #v(6pt)
-      #text(weight: "bold", fill: berry)[Ingredientes:]
+      #text(weight: "bold", fill: berry-ink)[Ingredientes:]
       #for ing in recipe.ingredients [ · #ing ]
       #v(6pt)
       #for step in recipe.steps [
