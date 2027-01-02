@@ -557,8 +557,7 @@
           bind:this={fileInputEl}
           type="file"
           accept=".cocina,application/vnd.cocinametu.bundle"
-          class="visually-hidden"
-          aria-label="Elegir un archivo de recetas"
+          hidden
           onchange={(e) => void handleFilePick(e)}
         />
       {/if}
