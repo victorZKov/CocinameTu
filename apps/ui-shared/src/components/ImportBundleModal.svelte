@@ -133,6 +133,34 @@
     }
   });
 
+  let focusedView = '';
+  let focusedError: string | null = null;
+
+  // Al cambiar de paso desaparece el control que tenía el foco.
+  $effect(() => {
+    const view = `${step}|${preview?.import_token}|${scanning}|${busy && step === 'source'}`;
+    const error = step === 'source' || step === 'passphrase' ? errorText : null;
+    if (!open) {
+      focusedView = '';
+      focusedError = null;
+      return;
+    }
+    const newError = error !== null && error !== focusedError;
+    const changed = view !== focusedView || newError;
+    focusedView = view;
+    focusedError = error;
+    if (changed) void tick().then(() => placeFocus(newError));
+  });
+
+  /** Tras un error se vuelve a la casilla que hay que corregir; si no, al título del paso. */
+  function placeFocus(afterError: boolean): void {
+    if (!open || !dialogEl?.open) return;
+    const field = afterError
+      ? dialogEl.querySelector<HTMLInputElement>('input[type="text"], input[type="password"]')
+      : null;
+    (field ?? titleEl)?.focus();
+  }
+
   $effect(() => {
     // La ventana sigue abierta; al identificarse se puede volver a pulsar «Leer un código».
     if (locked) stopScanning();
@@ -235,7 +263,7 @@
 
   function submitPassphrase(event: SubmitEvent): void {
     event.preventDefault();
-    if (!pendingFileB64 || passphrase.length === 0) return;
+    if (busy || !pendingFileB64 || passphrase.length === 0) return;
     void analyse({ kind: 'cocina_file', bytes_b64: pendingFileB64, passphrase });
   }
 
@@ -326,7 +354,7 @@
   }
 
   async function applyChoices(): Promise<void> {
-    if (!preview) return;
+    if (busy || !preview) return;
     const current = session;
     busy = true;
     errorText = null;
@@ -498,7 +526,8 @@
           <button
             type="submit"
             class="btn-pill btn-primary-tangerine"
-            disabled={busy || passphrase.length === 0}
+            disabled={!busy && passphrase.length === 0}
+            aria-disabled={busy}
           >
             {busy ? 'Abriendo…' : 'Abrir archivo'}
           </button>
@@ -607,7 +636,8 @@
         <button
           type="button"
           class="btn-pill btn-primary-tangerine"
-          disabled={busy || recipesToWrite === 0}
+          disabled={!busy && recipesToWrite === 0}
+          aria-disabled={busy}
           onclick={() => void applyChoices()}
         >
           {#if busy}
@@ -719,6 +749,12 @@
 
   .modal-actions {
     justify-content: flex-end;
+  }
+
+  /* `aria-disabled` y no `disabled` mientras se espera: un botón desactivado pierde el foco. */
+  button[aria-disabled='true'] {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .other-sources .btn-pill {
