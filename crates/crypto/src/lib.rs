@@ -5,6 +5,8 @@
 
 pub mod qr_pairing;
 pub mod sharing;
+pub mod space_wire;
+pub mod spaces;
 pub mod typed_code;
 pub mod zstd_codec;
 

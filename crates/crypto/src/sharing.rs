@@ -703,7 +703,7 @@ impl SharedPackView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{compress_zstd_pure_rust, seal_recipe_bundle};
 
@@ -734,7 +734,7 @@ mod tests {
         ));
     }
 
-    fn realistic_recipe(n_ing: usize, n_steps: usize) -> RecipeDocV1 {
+    pub(crate) fn realistic_recipe(n_ing: usize, n_steps: usize) -> RecipeDocV1 {
         let ings = [
             (
                 "500 g de carne picada mixta de ternera y cerdo",
