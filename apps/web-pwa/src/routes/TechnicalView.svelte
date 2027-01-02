@@ -92,10 +92,14 @@
     font-size: 1.3rem;
   }
 
+  /* La columna no puede ser más ancha que la pantalla, y con la letra muy grande la sangría
+     encoge. */
   ul {
     margin: 0;
-    padding-inline-start: 1.3rem;
+    padding-inline-start: clamp(1rem, 100vw - 15rem, 1.3rem);
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
     gap: 0.5rem;
   }
 
