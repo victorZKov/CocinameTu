@@ -407,6 +407,7 @@ pub fn try_run() -> tauri::Result<()> {
         .plugin(tauri_plugin_local_ai::init())
         .plugin(tauri_plugin_local_speech::init())
         .plugin(tauri_plugin_mobile_security::init())
+        .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
             let root = data_root(app)?;
             let state = TauriCoreState::open_at_path(

@@ -92,6 +92,7 @@ seed-builder = { path = "crates/seed-builder", default-features = false }
 tauri-plugin-local-ai = { path = "apps/tauri-app/plugins/tauri-plugin-local-ai" }
 tauri-plugin-local-ocr = { path = "apps/tauri-app/plugins/tauri-plugin-local-ocr" }
 tauri-plugin-local-speech = { path = "apps/tauri-app/plugins/tauri-plugin-local-speech" }
+tauri-plugin-deep-link = "2"
 tauri-plugin-mobile-security = { path = "apps/tauri-app/plugins/tauri-plugin-mobile-security" }
 wasm-web = { path = "crates/wasm-web" }
 
