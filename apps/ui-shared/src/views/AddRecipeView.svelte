@@ -264,8 +264,14 @@
         {#if step === 0}
           <div class="field">
             <h1><label for="w-title">¿Cómo se llama el plato?</label></h1>
-            <input id="w-title" type="text" maxlength="140" bind:value={written.title} />
-            <small class="lead">Por ejemplo: Lentejas de mamá</small>
+            <input
+              id="w-title"
+              type="text"
+              maxlength="140"
+              aria-describedby="w-title-help"
+              bind:value={written.title}
+            />
+            <small id="w-title-help" class="lead">Por ejemplo: Lentejas de mamá</small>
             {#if voice}
               <VoiceButton
               {voice}
@@ -282,9 +288,10 @@
         {:else if step === 2}
           <div class="field">
             <h1><label for="w-ing">¿Qué ingredientes lleva?</label></h1>
-            <p class="lead">Escribe uno en cada línea.</p>
+            <p id="w-ing-help" class="lead">Escribe uno en cada línea.</p>
             <textarea
               id="w-ing"
+              aria-describedby="w-ing-help"
               rows="8"
               placeholder={'300 g de lentejas\n2 zanahorias\n1 cebolla'}
               bind:value={written.ingredients}
@@ -303,9 +310,10 @@
         {:else if step === 3}
           <div class="field">
             <h1><label for="w-steps">¿Cómo se hace?</label></h1>
-            <p class="lead">Escribe un paso en cada línea.</p>
+            <p id="w-steps-help" class="lead">Escribe un paso en cada línea.</p>
             <textarea
               id="w-steps"
+              aria-describedby="w-steps-help"
               rows="8"
               placeholder={'Picar la cebolla\nCocer todo 40 minutos'}
               bind:value={written.steps}
@@ -323,8 +331,8 @@
         {:else if step === 4}
           <div class="field">
             <h1><label for="w-note">¿Tiene algún truco?</label></h1>
-            <p class="lead">Si no tiene, sigue sin más.</p>
-            <textarea id="w-note" rows="3" bind:value={written.note}></textarea>
+            <p id="w-note-help" class="lead">Si no tiene, sigue sin más.</p>
+            <textarea id="w-note" aria-describedby="w-note-help" rows="3" bind:value={written.note}></textarea>
             {#if voice}
               <VoiceButton
               {voice}
@@ -342,9 +350,10 @@
       {:else if way === 'web'}
         <div class="field">
           <h1><label for="w-web">Pega aquí la dirección de la página</label></h1>
-          <p class="lead">Es lo que sale arriba del todo en el navegador.</p>
+          <p id="w-web-help" class="lead">Es lo que sale arriba del todo en el navegador.</p>
           <input
             id="w-web"
+            aria-describedby="w-web-help"
             type="text"
             inputmode="url"
             autocapitalize="off"
@@ -359,12 +368,12 @@
               {way === 'photo' ? '¿Está bien copiada?' : 'Pega aquí la receta'}
             </label>
           </h1>
-          <p class="lead">
+          <p id="w-text-help" class="lead">
             {way === 'photo'
               ? 'Si hay algo mal, tócalo y corrígelo.'
               : 'Con sus ingredientes y sus pasos.'}
           </p>
-          <textarea id="w-text" rows="12" bind:value={text}></textarea>
+          <textarea id="w-text" aria-describedby="w-text-help" rows="12" bind:value={text}></textarea>
         </div>
       {/if}
 

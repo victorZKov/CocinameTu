@@ -380,8 +380,14 @@
         <summary>Ponerle una contraseña</summary>
         <div class="field">
           <label for="copy-pass">Contraseña</label>
-          <input id="copy-pass" type="text" autocomplete="off" bind:value={password} />
-          <small class="lead">Apúntala en un papel. Sin ella no se puede abrir la copia.</small>
+          <input
+            id="copy-pass"
+            type="text"
+            autocomplete="off"
+            aria-describedby="copy-pass-help"
+            bind:value={password}
+          />
+          <small id="copy-pass-help" class="lead">Apúntala en un papel. Sin ella no se puede abrir la copia.</small>
         </div>
       </details>
       {#if backend.exportEncryptedBackup}

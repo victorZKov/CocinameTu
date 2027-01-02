@@ -89,8 +89,15 @@
     >
       <h1><label for="w-name">¿Cómo te llamas?</label></h1>
       <div class="field">
-        <input id="w-name" type="text" maxlength="60" autocomplete="given-name" bind:value={name} />
-        <small class="lead">Lo verá la persona a la que envíes una receta.</small>
+        <input
+          id="w-name"
+          type="text"
+          maxlength="60"
+          autocomplete="given-name"
+          aria-describedby="w-name-help"
+          bind:value={name}
+        />
+        <small id="w-name-help" class="lead">Lo verá la persona a la que envíes una receta.</small>
       </div>
       <button
         type="submit"

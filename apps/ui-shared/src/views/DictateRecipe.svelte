@@ -199,7 +199,7 @@
         <p class="lead">Pregunta {step + 1} de {questions.length}</p>
         <div class="field">
           <h1><label for="d-answer">{question.ask}</label></h1>
-          <p class="lead">{question.example}</p>
+          <p id="d-example" class="lead">{question.example}</p>
         </div>
         <VoiceButton
           {voice}
@@ -214,9 +214,10 @@
         />
         {#if fields[question.field] && !listening}
           <div class="field">
-            <p class="lead">Si algo está mal, tócalo y corrígelo.</p>
+            <p id="d-fix" class="lead">Si algo está mal, tócalo y corrígelo.</p>
             <textarea
               id="d-answer"
+              aria-describedby="d-example d-fix"
               rows={question.rows}
               bind:value={fields[question.field]}
             ></textarea>
@@ -235,7 +236,7 @@
       {/key}
     {:else if step === FREE}
       <h1><label for="d-told">Cuéntala como quieras</label></h1>
-      <p class="lead">Di cómo se llama, qué lleva y cómo se hace. Nosotros la ordenamos.</p>
+      <p id="d-told-help" class="lead">Di cómo se llama, qué lleva y cómo se hace. Nosotros la ordenamos.</p>
       <VoiceButton
         {voice}
         big
@@ -247,7 +248,7 @@
         bind:busy={listening}
       />
       {#if told && !listening}
-        <div class="field"><textarea id="d-told" rows="8" bind:value={told}></textarea></div>
+        <div class="field"><textarea id="d-told" aria-describedby="d-told-help" rows="8" bind:value={told}></textarea></div>
       {/if}
     {:else}
       <h1>¿Está bien?</h1>
