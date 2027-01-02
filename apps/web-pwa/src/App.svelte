@@ -77,8 +77,14 @@
 
   /** La dirección sin `#`, para distinguir otra página de un salto dentro de la misma. */
   let pathname = window.location.pathname;
+  let address = pathname + window.location.hash;
 
   async function showRoute(): Promise<void> {
+    // Cocinar añade una entrada al historial con la misma dirección: al volver de ella no hay que
+    // leer la ruta otra vez, porque la receta se descargaría de nuevo y se perdería lo elegido.
+    const next = window.location.pathname + window.location.hash;
+    if (next === address) return;
+    address = next;
     route = readRoute();
     if (window.location.pathname === pathname) return;
     done = '';
