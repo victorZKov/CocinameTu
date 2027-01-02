@@ -344,6 +344,13 @@
     } finally {
       busy = false;
     }
+    // El control de la foto pierde el foco mientras está desactivado.
+    if (!pairingQuestion) await focusIfLost(() => photoInput);
+  }
+
+  function rejectPairing(): void {
+    pairingQuestion = null;
+    void focusIfLost(() => photoInput);
   }
 
   async function confirmPairing(): Promise<void> {
@@ -358,6 +365,7 @@
     } finally {
       busy = false;
     }
+    await focusIfLost(() => photoInput);
   }
 
   async function pair(code: string, ticket: string | null): Promise<void> {
@@ -698,7 +706,7 @@
     yes="Sí, conectar"
     no="No conectar"
     onYes={() => void confirmPairing()}
-    onNo={() => (pairingQuestion = null)}
+    onNo={rejectPairing}
   />
 {/if}
 
