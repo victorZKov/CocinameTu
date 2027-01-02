@@ -86,6 +86,7 @@
       {#each ingredients as item (item.text)}
         <li class={{ off: heard < item.after }}>
           <span class={{ mark: item.proposed }}>{item.text}</span>
+          {#if item.proposed}<span class="visually-hidden">(no lo dijiste)</span>{/if}
         </li>
       {/each}
     </ul>
@@ -94,6 +95,7 @@
       <li class={{ off: heard < said.length }}>
         Lo pones todo en la olla con agua y lo cueces a fuego lento
         <span class="mark">durante unos 45 minutos</span>.
+        <span class="visually-hidden">(no lo dijiste)</span>
       </li>
     </ol>
     <p class={['key', { off: heard < END }]}>
@@ -236,8 +238,11 @@
     background-color: transparent;
   }
 
+  /* El subrayado distingue lo propuesto sin depender del color. */
   .done .mark {
     background-color: #ffe08a;
+    text-decoration: underline dashed;
+    text-underline-offset: 0.2em;
   }
 
   .mic {
