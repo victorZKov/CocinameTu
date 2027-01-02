@@ -819,12 +819,6 @@
     justify-content: flex-end;
   }
 
-  /* `aria-disabled` y no `disabled` mientras se espera: un botón desactivado pierde el foco. */
-  button[aria-disabled='true'] {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
   .other-sources .btn-pill {
     min-block-size: var(--target-min);
   }

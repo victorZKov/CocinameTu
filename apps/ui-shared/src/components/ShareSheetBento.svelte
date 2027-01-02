@@ -828,12 +828,6 @@
     margin: 0;
   }
 
-  /* `aria-disabled` y no `disabled` mientras se espera: un botón desactivado pierde el foco. */
-  button[aria-disabled='true'] {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
   .active-links {
     display: flex;
     flex-direction: column;
