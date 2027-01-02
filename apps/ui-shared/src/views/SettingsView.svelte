@@ -92,6 +92,12 @@
     if (busy) return 'Conectando…';
     return syncing && askedSync ? 'Comprobando cambios…' : '';
   });
+  /** El archivo guardado, que aparece a la vez que la pantalla de copia hecha. */
+  let savedNotice = $derived(
+    panel === 'copy' && saved
+      ? `Copia hecha.${savedPath ? ` Guardada en: ${savedPath}` : ''}`
+      : '',
+  );
 
   $effect(() => {
     void panel;
@@ -144,6 +150,8 @@
     if (!backend.pullLinkedBrowsersSync || syncing) return;
     syncing = true;
     askedSync = !silentOnEmpty;
+    // Vacía el mensaje anterior para que se vuelva a leer aunque diga lo mismo.
+    if (askedSync) syncStatus = '';
     error = '';
     try {
       const res = await backend.pullLinkedBrowsersSync();
@@ -369,7 +377,7 @@
     {#if saved}
       <h1>Copia hecha</h1>
       {#if savedPath}
-        <p role="status">Guardada en: <span class="path-text">{savedPath}</span></p>
+        <p>Guardada en: <span class="path-text">{savedPath}</span></p>
       {/if}
       <p>
         Guárdala en un sitio seguro. Para recuperar tus recetas, entra en «Añadir una receta», elige
@@ -489,6 +497,7 @@
         onchange={connect}
       />
     </label>
+    <p role="status" class={{ 'visually-hidden': !syncStatus }}>{syncStatus}</p>
     {#if computers.length > 0}
       <h2>Ordenadores conectados</h2>
       {#if backend.pullLinkedBrowsersSync}
@@ -502,7 +511,6 @@
         >
           {syncing ? 'Comprobando cambios…' : 'Traer cambios del ordenador'}
         </button>
-        <p class={{ 'visually-hidden': !syncStatus }} role="status">{syncStatus}</p>
       {/if}
       <ul class="rows">
         {#each computers as computer (computer.channel_id)}
@@ -635,7 +643,7 @@
     </ul>
   {/if}
 
-  <p class="visually-hidden" role="status">{waiting}</p>
+  <p class="visually-hidden" role="status">{waiting || savedNotice}</p>
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 </div>
 

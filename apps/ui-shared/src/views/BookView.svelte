@@ -231,9 +231,9 @@
     >
       Guardar la tapa
     </button>
-    {#if savedPath}
-      <p class="notice" role="status">Guardado en: <span class="path-text">{savedPath}</span></p>
-    {/if}
+    <p class={savedPath ? 'notice' : 'visually-hidden'} role="status">
+      {#if savedPath}Guardado en: <span class="path-text">{savedPath}</span>{/if}
+    </p>
   {:else}
     <h1>El libro de tu familia</h1>
     <div class="book" aria-hidden="true">

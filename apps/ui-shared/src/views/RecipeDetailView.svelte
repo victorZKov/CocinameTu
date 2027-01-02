@@ -150,9 +150,14 @@
         <li>{ingredient.display_text}</li>
       {/each}
     </ul>
-    {#each scaled?.notices ?? [] as notice (notice)}
-      <p class="lead">{notice}</p>
-    {/each}
+    <div
+      role="status"
+      class={['notices', { 'visually-hidden': !scaled?.notices.length }]}
+    >
+      {#each scaled?.notices ?? [] as notice (notice)}
+        <p class="lead">{notice}</p>
+      {/each}
+    </div>
   </section>
 
   <section class="block" aria-labelledby="steps-title">
@@ -259,7 +264,8 @@
     fill: currentColor;
   }
 
-  .block {
+  .block,
+  .notices {
     display: flex;
     flex-direction: column;
     gap: 0.8rem;

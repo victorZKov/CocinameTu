@@ -159,7 +159,7 @@
 
 <!-- Siempre presente: una región que nace con su texto no se lee. Las esperas no se ven aquí
      porque ya las dice el botón. -->
-<p class={{ 'visually-hidden': waiting || !emptyBoxNotice }} role="status">{waiting || emptyBoxNotice}</p>
+<p role="status" class={{ 'visually-hidden': waiting || !emptyBoxNotice }}>{waiting || emptyBoxNotice}</p>
 
 {#if mailboxes.length > 0}
   <h2>Tus buzones familiares</h2>
