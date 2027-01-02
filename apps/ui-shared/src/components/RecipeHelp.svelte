@@ -180,6 +180,8 @@
 <style>
   .help {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
     gap: 0.7rem;
     padding: 1rem 1.2rem;
     border-radius: var(--radius-md);
@@ -201,10 +203,16 @@
 
   li {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.8rem;
     font-size: 1.1rem;
+  }
+
+  li span {
+    flex: 1 1 9rem;
+    min-inline-size: 0;
   }
 
   li small {
@@ -213,6 +221,7 @@
 
   li button {
     flex: none;
+    max-inline-size: 100%;
   }
 
   .advice {

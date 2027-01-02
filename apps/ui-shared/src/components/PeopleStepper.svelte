@@ -31,23 +31,35 @@
 
 <style>
   .stepper {
+    container-type: inline-size;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.6rem;
     border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-pill);
+    border-radius: 2.2rem;
     background: var(--bg-card);
   }
 
   output {
+    text-align: center;
     font-size: 1.15rem;
     font-weight: 800;
   }
 
+  /* Con la letra muy grande, el número ocupa su propia línea para no partir la palabra. */
+  @container (max-width: 11em) {
+    output {
+      order: -1;
+      flex-basis: 100%;
+    }
+  }
+
   button {
     display: grid;
+    flex: none;
     place-items: center;
     inline-size: 3.2rem;
     block-size: 3.2rem;
