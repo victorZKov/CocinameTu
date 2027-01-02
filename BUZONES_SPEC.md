@@ -44,7 +44,7 @@ Un buzón es un lugar común de recetas para varias personas.
 
 ### 2.4. Invitación
 - El enlace abre la app: «¿Quieres entrar en el buzón Familia Zaragoza?». Se pide el nombre y queda «Esperando a que te acepten».
-- No hay avisos con la app cerrada: la petición y la respuesta se ven al abrirla.
+- No hay avisos con la app cerrada: la petición y la respuesta se ven al abrirla. Con la app abierta en Inicio, Avisos o Buzones se mira cada 20 segundos.
 
 ### 2.5. Avisos
 - Botón con una campana y la palabra «Avisos» en Inicio, con el número de avisos sin ver.

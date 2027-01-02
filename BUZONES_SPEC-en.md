@@ -46,7 +46,7 @@ A shared mailbox is a common place for recipes for several people.
 
 ### 2.4. Invitation
 - The link opens the app: «¿Quieres entrar en el buzón Familia Zaragoza?» (Do you want to join the shared mailbox Familia Zaragoza?). The app asks for the name and then shows «Esperando a que te acepten» (Waiting to be accepted).
-- There are no notifications with the app closed: the request and the reply are seen when it is opened.
+- There are no notifications with the app closed: the request and the reply are seen when it is opened. With the app open on Home, Notices or Mailboxes, it checks every 20 seconds.
 
 ### 2.5. Notices
 - A button with a bell and the word «Avisos» (Notices) on «Inicio» (Home), with the number of unseen notices.

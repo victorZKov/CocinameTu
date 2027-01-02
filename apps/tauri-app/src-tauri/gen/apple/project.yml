@@ -55,8 +55,13 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 1.0.3
         CFBundleVersion: "1.0.3"
+        CFBundleURLTypes:
+          - CFBundleURLName: es.cocinametu.app
+            CFBundleURLSchemes: [cocinametu]
     entitlements:
       path: recetario-tauri-app_iOS/recetario-tauri-app_iOS.entitlements
+      properties:
+        com.apple.developer.associated-domains: [applinks:cocinametu.es]
     scheme:
       environmentVariables:
         RUST_BACKTRACE: full

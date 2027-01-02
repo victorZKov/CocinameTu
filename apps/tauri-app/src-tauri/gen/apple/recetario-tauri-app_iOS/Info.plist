@@ -45,5 +45,16 @@
 	<string>Para escucharte cuando dictas una receta. Tu voz no se guarda ni sale de tu teléfono.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Para escribir lo que dices. Se hace en tu teléfono, sin enviar tu voz a nadie.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cocinametu</string>
+			</array>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).cocinametu</string>
+		</dict>
+	</array>
 </dict>
 </plist>

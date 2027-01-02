@@ -1291,3 +1291,23 @@ async fn the_keys_are_not_available_while_the_app_is_locked() {
     assert!(ana.spaces.sync().await.is_err());
     assert!(ana.spaces.invite_link(&id).await.is_err());
 }
+
+#[test]
+fn the_invitation_says_which_server_has_the_space() {
+    let rest = format!("/b/{}#{}", "A".repeat(22), "A".repeat(43));
+    for (text, server) in [
+        (
+            format!("Entra aquí: https://recetas.example.org{rest}"),
+            "https://recetas.example.org",
+        ),
+        // El botón «Abrir CocinameTu» de la web no lleva el servidor.
+        (
+            format!("cocinametu:/{rest}"),
+            crate::sharing::DEFAULT_RELAY_BASE_URL,
+        ),
+    ] {
+        let invite = super::read_invite(&text).expect("invitación");
+        assert_eq!(invite.base_url, server);
+    }
+    assert!(super::read_invite(&format!("http://otro.example{rest}")).is_err());
+}

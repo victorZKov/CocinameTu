@@ -323,6 +323,23 @@
     );
   }
 
+  // Quien espera a que le acepten, o a que alguien pida entrar, no tiene que salir de la pantalla.
+  const SYNC_EVERY_MS = 20_000;
+  let showsNews = $derived(
+    spaces.length > 0 &&
+      (view.name === 'home' ||
+        view.name === 'notices' ||
+        view.name === 'spaces' ||
+        view.name === 'space'),
+  );
+  $effect(() => {
+    if (!showsNews) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) requestSync();
+    }, SYNC_EVERY_MS);
+    return () => clearInterval(timer);
+  });
+
   /** Lee lo guardado en el móvil y después pide lo nuevo. */
   async function startSpaces(): Promise<void> {
     await refreshSpaces().catch(() => undefined);

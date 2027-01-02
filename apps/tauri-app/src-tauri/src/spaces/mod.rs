@@ -34,7 +34,9 @@ pub(crate) use self::failure::db_failure;
 pub use self::failure::SpaceFailure;
 use self::failure::{invalid_invite, not_a_member};
 use self::transport::{HttpSpaceTransport, SpaceMethod, SpaceTransport, TransportError};
-use crate::sharing::{invalid_server_error, is_allowed_server_origin, sharing_error};
+use crate::sharing::{
+    invalid_server_error, is_allowed_server_origin, sharing_error, DEFAULT_RELAY_BASE_URL,
+};
 use crate::{
     cover_path, enqueue_sync_for_active_browsers, index_recipe_embedding, map_stored_to_card,
     store_cover, CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState,
@@ -116,6 +118,10 @@ fn read_invite(text: &str) -> Result<Invite, TauriBoundaryError> {
         .split_whitespace()
         .find_map(|word| {
             let before = word.split_once(&marker)?.0;
+            // `cocinametu://b/…`, el botón «Abrir CocinameTu» de la web: no dice el servidor.
+            if before.ends_with("cocinametu:/") {
+                return Some(DEFAULT_RELAY_BASE_URL.to_string());
+            }
             before.find("http").map(|start| before[start..].to_string())
         })
         .filter(|origin| is_allowed_server_origin(origin))
