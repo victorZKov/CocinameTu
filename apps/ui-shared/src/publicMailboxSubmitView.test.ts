@@ -52,9 +52,11 @@ describe('UI-20: PublicMailboxSubmitView has no fake photo input', () => {
       new URL('../../web-pwa/src/routes/PublicMailboxSubmitView.svelte', import.meta.url).pathname,
     )) as { default: AnySvelteComponent };
 
-    const { body } = render(mod.default, { props: { onGo: () => {} } });
+    const { body } = render(mod.default, {
+      props: { backend: {} as never, boxId: 'libro', fragmentHash: '#k', onGo: () => {} },
+    });
 
-    expect(body).toContain('Esta invitación no se puede usar');
+    expect(body).toContain('Abriendo la invitación…');
     expect(body).not.toMatch(/<input\b/i);
     expect(body).not.toMatch(/type\s*=\s*["']?file["']?/i);
     expect(body).not.toMatch(/photo-preview|adjuntar|fotograf|foto/i);
