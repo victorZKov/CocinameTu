@@ -5,6 +5,7 @@ export { default as CategoryIllustration } from './components/CategoryIllustrati
 export { default as ShareSheetBento } from './components/ShareSheetBento.svelte';
 export { default as ImportBundleModal } from './components/ImportBundleModal.svelte';
 export { default as Icon } from './components/Icon.svelte';
+export { default as RecipeFields } from './components/RecipeFields.svelte';
 export { default as PeopleStepper } from './components/PeopleStepper.svelte';
 export { default as ConfirmDialog } from './components/ConfirmDialog.svelte';
 export { default as PrivacyText } from './components/PrivacyText.svelte';

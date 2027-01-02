@@ -15,6 +15,8 @@
     /** Se está dictando en alguna casilla. */
     dictating: boolean;
     onServings?: () => void;
+    /** Qué casillas no pueden quedar en blanco. */
+    need?: string;
   }
 
   let {
@@ -24,6 +26,7 @@
     fresh,
     dictating = $bindable(),
     onServings,
+    need = 'Para guardarla hacen falta el nombre, los ingredientes y los pasos.',
   }: Props = $props();
 
   let proposals = $state(0);
@@ -86,7 +89,7 @@
     }}
   />
 {/if}
-<p class="lead">Para guardarla hacen falta el nombre, los ingredientes y los pasos.</p>
+<p class="lead">{need}</p>
 <div class="field">
   <label for="e-title">Nombre del plato</label>
   <input

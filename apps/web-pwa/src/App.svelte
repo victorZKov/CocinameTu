@@ -17,15 +17,16 @@
   import { WasmPwaBackend, type WebVaultState } from './wasmBackend.js';
 
   type Route =
-    | { kind: 'landing' | 'app' | 'technical' | 'mailbox' | 'privacy' | 'legal' | 'invalid' }
-    | { kind: 'share'; shareId: string; fragmentHash: string };
+    | { kind: 'landing' | 'app' | 'technical' | 'privacy' | 'legal' | 'invalid' }
+    | { kind: 'share'; shareId: string; fragmentHash: string }
+    | { kind: 'mailbox'; boxId: string; fragmentHash: string };
 
   const backend = new WasmPwaBackend();
 
   const titles: Record<Exclude<Route['kind'], 'app'>, string> = {
     landing: 'CocinameTu · Las recetas de tu familia, siempre a mano',
     technical: 'Información técnica · CocinameTu',
-    mailbox: 'Esta invitación no se puede usar · CocinameTu',
+    mailbox: 'Envía tu receta al libro familiar · CocinameTu',
     privacy: 'Privacidad · CocinameTu',
     legal: 'Aviso legal · CocinameTu',
     share: 'Te han enviado una receta · CocinameTu',
@@ -58,7 +59,7 @@
     if (mailbox?.[1]) {
       const boxId = safeDecodeSegment(mailbox[1]);
       if (!boxId) return { kind: 'invalid' };
-      return { kind: 'mailbox' };
+      return { kind: 'mailbox', boxId, fragmentHash: hash };
     }
     return { kind: 'landing' };
   }
@@ -347,7 +348,12 @@
     onGo={go}
   />
 {:else if route.kind === 'mailbox'}
-  <PublicMailboxSubmitView onGo={go} />
+  <PublicMailboxSubmitView
+    {backend}
+    boxId={route.boxId}
+    fragmentHash={route.fragmentHash}
+    onGo={go}
+  />
 {:else if route.kind === 'technical'}
   <TechnicalView onGo={go} />
 {:else if route.kind === 'privacy' || route.kind === 'legal'}

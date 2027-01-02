@@ -303,6 +303,10 @@ export interface WebVaultState {
   lastPersistError: string | null;
 }
 
+const MAILBOX_OFFLINE =
+  'No hay conexión con el servidor. Comprueba tu conexión a internet e inténtalo de nuevo.';
+const MAILBOX_TOO_MANY = 'Demasiados intentos seguidos. Espera unos minutos y vuelve a intentarlo.';
+
 export interface WasmPwaBackendDeps {
   ensureWasmReady: () => Promise<void>;
   readEncryptedVaultBytes: () => Promise<Uint8Array | null>;
@@ -318,6 +322,12 @@ export interface WasmPwaBackendDeps {
   parseOcrRecipe: (rawText: string, catalogJson: string) => string;
   buildWrittenRecipe: (fieldsJson: string, existingJson: string, catalogJson: string) => string;
   sealShareLink: (payloadJson: string) => string;
+  sealRecipeForMailbox: (
+    pubkey: Uint8Array,
+    pkHash: string,
+    boxId: string,
+    recipeJson: string,
+  ) => Uint8Array;
   destroyWebSession: () => void;
   decodeBase64Url: (input: string) => Uint8Array;
   fetchImpl: typeof fetch;
@@ -339,6 +349,7 @@ function defaultBackendDeps(): WasmPwaBackendDeps {
     parseOcrRecipe: wasm_parse_ocr_recipe,
     buildWrittenRecipe: wasm_build_written_recipe,
     sealShareLink: wasm_seal_share_link,
+    sealRecipeForMailbox: wasm_seal_recipe_for_mailbox,
     destroyWebSession: wasm_destroy_web_session,
     decodeBase64Url: wasm_decode_base64url,
     fetchImpl: (...args) => fetch(...args),
@@ -1775,73 +1786,97 @@ export class WasmPwaBackend implements RecetarioBackend {
     };
   }
 
-  async submitToCollaborativeMailbox(
-    inviteUrl: string,
-    recipe: RecipeDocV1,
-  ): Promise<{ box_id: string; sealed_bytes: number }> {
-    await this.ensureOpened();
-    const [beforeHash, fragHash] = inviteUrl.split('#');
-    if (!beforeHash || !fragHash) {
-      throw new Error('A la invitación le falta una parte. Pide que te la envíen otra vez completa.');
-    }
-    const parts = beforeHash.split('/').filter(Boolean);
-    const boxId = parts[parts.length - 1];
-    if (!boxId) {
-      throw new Error('Esa invitación no es correcta. Pide que te la envíen otra vez.');
-    }
-
-    let pubkeyResp: Response;
-    try {
-      pubkeyResp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
-    } catch {
+  /** Clave pública del buzón. Falla si la invitación está incompleta o el buzón ya no existe. */
+  private async mailboxPubkey(boxId: string, pkHash: string): Promise<Uint8Array> {
+    if (!pkHash) {
       throw new Error(
-        'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
+        'A la invitación le falta una parte. Pide que te la envíen otra vez completa.',
       );
     }
-    if (!pubkeyResp.ok) {
-      throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
-    }
-    const pubkeyBytes = new Uint8Array(await pubkeyResp.arrayBuffer());
-
-    const sealed = wasm_seal_recipe_for_mailbox(
-      pubkeyBytes,
-      fragHash,
-      boxId,
-      JSON.stringify(recipe),
-    );
-
-    const copy = new Uint8Array(sealed.byteLength);
-    copy.set(sealed);
     let resp: Response;
     try {
-      resp = await fetch(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/octet-stream' },
-        body: copy.buffer,
-      });
+      resp = await this.deps.fetchImpl(`/v1/mailbox/${encodeURIComponent(boxId)}/pubkey`);
     } catch {
-      throw new Error(
-        'No hay conexión con el servidor para enviar la receta. Comprueba tu conexión a internet e inténtalo de nuevo.',
+      throw new Error(MAILBOX_OFFLINE);
+    }
+    if (resp.status === 400 || resp.status === 404 || resp.status === 410) {
+      throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
+    }
+    if (resp.status === 429) throw new Error(MAILBOX_TOO_MANY);
+    if (!resp.ok) {
+      throw new Error('El servidor no responde bien ahora. Inténtalo de nuevo en unos minutos.');
+    }
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
+  /** Comprueba que la invitación sirve antes de que nadie escriba la receta. */
+  async checkMailboxInvite(boxId: string, pkHash: string): Promise<void> {
+    await this.deps.ensureWasmReady();
+    await this.mailboxPubkey(boxId, pkHash);
+  }
+
+  /** Cifra una receta escrita para quien creó el buzón y la deja en él. No la guarda aquí. */
+  async sendToMailbox(
+    boxId: string,
+    pkHash: string,
+    fields: WrittenRecipe,
+    sender: string,
+  ): Promise<{ title: string }> {
+    await this.deps.ensureWasmReady();
+    const name = sender.trim();
+    const signed = name
+      ? {
+          ...fields,
+          note: [`Receta de ${name}.`, fields.note.trim()].filter(Boolean).join('\n'),
+        }
+      : fields;
+    let docJson: string;
+    try {
+      docJson = this.deps.buildWrittenRecipe(JSON.stringify(signed), '', CATALOG_JSON);
+    } catch (err) {
+      throw wasmFailure(
+        err,
+        'No se ha podido enviar. Revisa el nombre, los ingredientes y los pasos.',
       );
     }
+    const pubkey = await this.mailboxPubkey(boxId, pkHash);
+    let sealed: Uint8Array;
+    try {
+      sealed = this.deps.sealRecipeForMailbox(pubkey, pkHash, boxId, docJson);
+    } catch {
+      // La clave del servidor no es la de la invitación: no se envía nada.
+      throw new Error(
+        'La invitación no coincide con el buzón. No se ha enviado nada: pide una invitación nueva.',
+      );
+    }
+
+    let resp: Response;
+    try {
+      resp = await this.deps.fetchImpl(`/v1/mailbox/${encodeURIComponent(boxId)}/items`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: new Uint8Array(sealed).buffer,
+      });
+    } catch {
+      throw new Error(MAILBOX_OFFLINE);
+    }
     if (resp.status === 404 || resp.status === 410) {
-      throw new Error('Ese buzón familiar no existe o ha caducado. Pide una nueva invitación.');
+      throw new Error('Esa invitación ya no funciona. Pide otra a quien prepara el libro.');
     }
     if (resp.status === 413) {
-      throw new Error('La receta enviada es demasiado grande para guardarla en el buzón.');
+      throw new Error('La receta es demasiado larga para enviarla. Acórtala un poco.');
     }
-    if (resp.status === 429) {
-      throw new Error('Demasiados intentos seguidos. Espera unos minutos y vuelve a intentarlo.');
+    if (resp.status === 429) throw new Error(MAILBOX_TOO_MANY);
+    if (resp.status === 507) {
+      throw new Error(
+        'El buzón está lleno. Avisa a quien te ha invitado para que recoja las recetas y prueba otra vez.',
+      );
     }
     if (!resp.ok) {
       throw new Error(
         'El servidor no ha podido guardar la receta en el buzón. Inténtalo de nuevo en unos minutos.',
       );
     }
-
-    return {
-      box_id: boxId,
-      sealed_bytes: sealed.byteLength,
-    };
+    return { title: (JSON.parse(docJson) as RecipeDocV1).title };
   }
 }

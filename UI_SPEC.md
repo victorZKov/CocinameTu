@@ -138,7 +138,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 2. **Lo técnico va solo en `/tecnico`**, al final del menú. La portada no habla de cifrado, código abierto ni arquitectura.
    Todas las páginas públicas llevan al pie `/privacidad` y `/aviso-legal`. El texto de privacidad está también en «Ajustes» de la aplicación (`PrivacyText.svelte`) y tiene que coincidir con lo que guarda el servidor.
 3. **Receta recibida `/s/{id}#clave`**: quién la envía, la receta, «Cocinar paso a paso» y «Guardar la receta». Al final, invitación a conocer la aplicación.
-4. **`/m/{box_id}`**: avisa de que esa función no está disponible, hasta que alguien pueda recibir esas recetas.
+4. **`/m/{box_id}`**: comprueba la invitación al abrirse y muestra un formulario para escribir una receta y enviarla al buzón: nombre de quien envía (opcional), plato, personas, ingredientes, pasos y nota. Al terminar dice que la receta está enviada y deja enviar otra. Si la invitación no sirve, explica el motivo y deja probar otra vez. Lo escrito no se pierde si falla el envío.
 5. **`/app`**: la misma `AppShell` de la aplicación, sin foto ni libro. Las recetas se guardan en el navegador salvo que se elija «Borrarlas de aquí» en Ajustes. Lo guardado no está protegido: Ajustes avisa de no guardarlas en un ordenador que usen otras personas. La conexión con el móvil no se guarda: tras recargar hay que conectar otra vez.
 
 ---

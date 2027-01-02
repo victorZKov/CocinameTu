@@ -64,7 +64,7 @@ cargo test -p recetario-importer --test hybrid_rrf_search_suite hybrid_search_la
 - [x] Post-quantum QR authentication protocol (ephemeral `X-Wing` in `wasm-web`, compact QR `cocinametu://pair?s={id}&h={blake3}&c={secreto}`, approval encrypted with a key derived from the QR secret `c`, which the relay does not receive, hybrid `Ed25519 + ML-DSA-65` signature and differential E2EE sync `/v1/sync/{channel_id}`).
 - [x] Confirmation before linking a browser: the phone asks for face, fingerprint or passcode; the desktop asks on screen.
 - [ ] Test that confirmation on a real iPhone and a real Android: the request appears and, on cancelling it, nothing is linked.
-- [x] Public website `cocinametu.es` (`apps/web-pwa`): "Mercado Fresco Pop" landing page with Family QR Access, E2EE viewer `/s/{id}#key` and collaborative mailbox `/m/{box_id}#pk_hash`.
+- [x] Public website `cocinametu.es` (`apps/web-pwa`): "Mercado Fresco Pop" landing page with Family QR Access, E2EE viewer `/s/{id}#key` and collaborative mailbox `/m/{box_id}#pk_hash` with a form for writing and sending a recipe (tested with app 1.0.2 on the Android emulator: creating the mailbox, sending from the page and collecting).
 - [x] Private area `cocinametu.es/app`: 3-column Desktop Bento workspace (local recipe collection, Messy Hands Mode and Book Studio) with an ephemeral session in RAM (`zeroize`) or local storage in OPFS/IndexedDB (with no protection against whoever uses the same browser; the link with the phone is not saved).
 - [x] Unified deployment in `crates/relay-server` (static files + `CSP`/`COOP`/`COEP`/`HSTS` headers), `Dockerfile` / `docker-compose.yml` and E2E tests of QR pairing, anti-MITM and revocation.
 

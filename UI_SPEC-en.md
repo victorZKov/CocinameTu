@@ -140,7 +140,7 @@ Modern native CSS with Custom Properties is used (compatible with lightweight ut
 2. **Technical material goes only in `/tecnico`**, at the end of the menu. The front page does not talk about encryption, open source or architecture.
    All public pages carry `/privacidad` and `/aviso-legal` in the footer. The privacy text is also in «Ajustes» (Settings) in the app (`PrivacyText.svelte`) and has to match what the server stores.
 3. **Received recipe `/s/{id}#clave`**: who sends it, the recipe, «Cocinar paso a paso» (Cook step by step) and «Guardar la receta» (Save the recipe). At the end, an invitation to get to know the app.
-4. **`/m/{box_id}`**: says that this feature is not available, until someone can receive those recipes.
+4. **`/m/{box_id}`**: checks the invitation on opening and shows a form for writing a recipe and sending it to the mailbox: name of the sender (optional), dish, people, ingredients, steps and note. At the end it says that the recipe has been sent and lets the person send another one. If the invitation does not work, it explains why and lets the person try again. What was written is not lost if sending fails.
 5. **`/app`**: the same `AppShell` as the app, without photo or book. Recipes are saved in the browser unless «Borrarlas de aquí» (Delete them from here) is chosen in Settings. What is saved is not protected: Settings warns against saving them on a computer that other people use. The connection to the phone is not saved: after reloading you have to connect again.
 
 ---

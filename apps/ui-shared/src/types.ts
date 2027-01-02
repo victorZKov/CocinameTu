@@ -591,7 +591,7 @@ export interface RecetarioBackend {
   listMailboxes?(): Promise<CollaborativeMailboxView[]>;
   pickupMailbox?(boxId: string): Promise<MailboxPickupPreview>;
   discardMailboxItems?(boxId: string, itemIds: string[]): Promise<number>;
-  submitToCollaborativeMailbox(
+  submitToCollaborativeMailbox?(
     inviteUrl: string,
     recipe: RecipeDocV1,
   ): Promise<{ box_id: string; sealed_bytes: number }>;
