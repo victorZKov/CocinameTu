@@ -24,7 +24,7 @@
   const titles: Record<Exclude<Route['kind'], 'app'>, string> = {
     landing: 'CocinameTu · Las recetas de tu familia, siempre a mano',
     technical: 'Información técnica · CocinameTu',
-    mailbox: 'CocinameTu',
+    mailbox: 'Esta invitación no se puede usar · CocinameTu',
     privacy: 'Privacidad · CocinameTu',
     legal: 'Aviso legal · CocinameTu',
     share: 'Te han enviado una receta · CocinameTu',
