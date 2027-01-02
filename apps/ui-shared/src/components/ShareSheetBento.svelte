@@ -587,8 +587,11 @@
             <ol class="steps">
               <li>La otra persona abre CocinameTu en su móvil.</li>
               <li>Toca «Me la han enviado» y después «Leer un código».</li>
-              <li>Apunta la cámara a esta pantalla.</li>
+              <li>Apunta la cámara a esta pantalla. Puede que tenga que hacer una foto.</li>
             </ol>
+            <p class="hint">
+              Si no ve «Leer un código», vuelve atrás y envíasela por WhatsApp o correo.
+            </p>
             <p class="hint">
               La receta pasa de una pantalla a otra sin internet. La foto no se incluye.
             </p>

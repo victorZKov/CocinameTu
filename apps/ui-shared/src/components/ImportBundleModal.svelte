@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import { readFileAsBase64 } from '../browserFiles.js';
+  import { photoToLuma } from '../photo.js';
   import { userMessage } from '../userMessage.js';
   import CategoryIllustration from './CategoryIllustration.svelte';
   import type {
@@ -52,6 +53,7 @@
   let dialogEl: HTMLDialogElement | undefined = $state();
   let titleEl: HTMLHeadingElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
+  let codePhotoEl: HTMLInputElement | undefined = $state();
   let videoEl: HTMLVideoElement | undefined = $state();
   let pressedOutside = false;
   let wasOpen = false;
@@ -279,6 +281,30 @@
     event.preventDefault();
     if (busy || !pendingFileB64 || passphrase.length === 0) return;
     void analyse({ kind: 'cocina_file', bytes_b64: pendingFileB64, passphrase });
+  }
+
+  /** Donde no se puede leer con la cámara en directo (iPhone), el código se lee de una foto. */
+  async function handleCodePhoto(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !backend.readQrPhoto) return;
+    const current = session;
+    busy = true;
+    errorText = null;
+    let text: string;
+    try {
+      const { width, height, lumaB64 } = await photoToLuma(file);
+      text = await backend.readQrPhoto(width, height, lumaB64);
+    } catch (err) {
+      if (current !== session) return;
+      busy = false;
+      errorText = userMessage(err, 'No vemos el código en la foto. Prueba otra vez.');
+      return;
+    }
+    if (current !== session) return;
+    pendingFileB64 = null;
+    await analyse({ kind: 'text', text });
   }
 
   async function startScanning(): Promise<void> {
@@ -510,8 +536,22 @@
             <button type="button" class="btn-pill btn-neutral" onclick={() => void startScanning()}>
               Leer un código
             </button>
+          {:else if backend.readQrPhoto}
+            <button type="button" class="btn-pill btn-neutral" onclick={() => codePhotoEl?.click()}>
+              Leer un código
+            </button>
           {/if}
         </div>
+        {#if !canScanCodes && backend.readQrPhoto}
+          <input
+            bind:this={codePhotoEl}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            hidden
+            onchange={(e) => void handleCodePhoto(e)}
+          />
+        {/if}
         <input
           bind:this={fileInputEl}
           type="file"
