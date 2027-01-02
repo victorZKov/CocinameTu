@@ -235,7 +235,7 @@ pub(crate) struct PendingImport {
 fn invalid_decision() -> TauriBoundaryError {
     sharing_error(
         "invalid_decision",
-        "Alguna decisión de importación no corresponde con ninguna receta del paquete.",
+        "Alguna elección no corresponde con ninguna de las recetas recibidas.",
     )
 }
 
@@ -1276,7 +1276,7 @@ impl TauriCoreState {
         let expired = || {
             sharing_error(
                 "import_expired",
-                "Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.",
+                "Estas recetas ya no están disponibles. Vuelve a abrir el enlace o el archivo.",
             )
         };
         // De un cambio de un ordenador solo se toman las recetas con decisión explícita: las demás
@@ -2081,7 +2081,7 @@ impl TauriCoreState {
             if !is_allowed_server_origin(&job.base_url) {
                 return Err(sharing_error(
                     "invalid_server",
-                    "La dirección del servidor vinculado no es segura.",
+                    "La dirección del servidor no es segura.",
                 ));
             }
             let url = format!("{}/v1/sync/{}", job.base_url, job.channel_id);
@@ -2220,7 +2220,7 @@ impl TauriCoreState {
             if !is_allowed_server_origin(&base_url) {
                 return Err(sharing_error(
                     "invalid_server",
-                    "La dirección del servidor vinculado no es segura.",
+                    "La dirección del servidor no es segura.",
                 ));
             }
             let url = format!("{base_url}/v1/sync/{channel_id}?after_seq={after_seq}");
@@ -2301,7 +2301,7 @@ impl TauriCoreState {
                 serde_json::from_slice(&body).map_err(|_| {
                     sharing_error(
                         "sync_invalid_response",
-                        "La respuesta del servidor de sincronización no es válida.",
+                        "La respuesta del servidor no es válida.",
                     )
                 })?;
             listed.deltas.sort_by_key(|d| d.seq);
@@ -2315,7 +2315,7 @@ impl TauriCoreState {
                 let raw_blob = decode_base64url(&wire.blob_b64).map_err(|_| {
                     sharing_error(
                         "sync_invalid_blob",
-                        "Se recibió un bloque de sincronización dañado desde el servidor.",
+                        "Han llegado datos dañados desde el servidor.",
                     )
                 })?;
                 max_seq = max_seq.max(wire.seq);

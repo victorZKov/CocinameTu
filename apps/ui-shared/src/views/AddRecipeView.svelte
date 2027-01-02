@@ -240,14 +240,14 @@
       <h1>Lectura de fotos no disponible aquí</h1>
       <p class="lead">
         El reconocimiento de texto en fotos funciona en iPhone y Android. En este dispositivo puedes
-        pegar el texto de la receta{backend.canImportLinks ? ' o importarla desde una página web' : ''}.
+        pegar el texto de la receta{backend.canImportLinks ? ' o traerla de una página web' : ''}.
       </p>
       <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => onGo('paste', 0)}>
         Pegar texto
       </button>
       {#if backend.canImportLinks}
         <button type="button" class="btn-pill btn-plain wide" onclick={() => onGo('web', 0)}>
-          Importar de internet
+          Traer de internet
         </button>
       {/if}
     {:else}

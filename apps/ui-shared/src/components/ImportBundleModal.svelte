@@ -462,7 +462,7 @@
       );
     }
     if (done.skipped > 0) {
-      lines.push(done.skipped === 1 ? '1 no se ha importado.' : `${done.skipped} no se han importado.`);
+      lines.push(done.skipped === 1 ? '1 no se ha guardado.' : `${done.skipped} no se han guardado.`);
     }
     return lines;
   }

@@ -32,7 +32,7 @@
     </button>
     {#if recipeCount > 0}
       <button type="button" class="btn-pill btn-neutral" disabled={busy} onclick={onExport}>
-        Exportar copia (.cocina)
+        Guardar una copia
       </button>
     {/if}
   </div>

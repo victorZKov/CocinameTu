@@ -48,7 +48,7 @@ describe('userMessage', () => {
       userMessage({ kind: 'backup_corrupted', detail: 'bad magic' }, restoreFallback),
     ).toBe('Ese archivo de copia de seguridad está dañado o no es válido.');
     expect(userMessage({ kind: 'native_image_ocr_unavailable_on_desktop' }, restoreFallback)).toBe(
-      'La lectura de fotos con cámara solo está disponible en iPhone y Android. En este dispositivo puedes pegar el texto o importar una página web.',
+      'La lectura de fotos con cámara solo está disponible en iPhone y Android. En este dispositivo puedes pegar el texto o traer la receta de una página web.',
     );
     expect(
       userMessage(JSON.stringify({ kind: 'backup_wrong_passphrase' }), restoreFallback),

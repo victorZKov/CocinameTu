@@ -1644,7 +1644,7 @@ export class WasmPwaBackend implements RecetarioBackend {
     await this.ensureOpened();
     const packJson = this.pendingImports.get(importToken);
     if (!packJson) {
-      throw new Error('Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.');
+      throw new Error('Estas recetas ya no están disponibles. Vuelve a abrir el enlace o el archivo.');
     }
 
     let applied: AppliedImport;

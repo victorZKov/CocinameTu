@@ -13,7 +13,7 @@ const TAURI_KIND_FALLBACKS = {
   nutrition: 'No se pudo calcular la información nutricional de la receta.',
   capture: 'No se pudo leer o estructurar la receta.',
   native_image_ocr_unavailable_on_desktop:
-    'La lectura de fotos con cámara solo está disponible en iPhone y Android. En este dispositivo puedes pegar el texto o importar una página web.',
+    'La lectura de fotos con cámara solo está disponible en iPhone y Android. En este dispositivo puedes pegar el texto o traer la receta de una página web.',
   book_engine: 'No se pudo preparar el libro de recetas.',
   crypto_or_backup: 'No se pudo completar la operación de seguridad o copia.',
   backup_passphrase_required: 'Esta copia tiene contraseña. Escríbela para poder restaurarla.',
@@ -22,7 +22,7 @@ const TAURI_KIND_FALLBACKS = {
     'Esta copia no tiene contraseña. Si la tuya la tenía, este archivo no es tu copia. Para restaurarla de todos modos, borra la contraseña y vuelve a intentarlo.',
   backup_corrupted: 'Ese archivo de copia de seguridad está dañado o no es válido.',
   state_poisoned: 'La aplicación tuvo un problema interno. Ciérrala y vuelve a abrirla.',
-  sharing: 'No se pudo completar el envío o la importación.',
+  sharing: 'No se pudo enviar ni recibir la receta.',
 } as const;
 
 type TauriBoundaryKind = keyof typeof TAURI_KIND_FALLBACKS;

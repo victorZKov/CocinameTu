@@ -98,6 +98,6 @@ describe('ephemeral mode banner', () => {
     expect(body).toContain('Recetas sin guardar');
     expect(body).toContain('Se borrarán si cierras o recargas esta página');
     expect(body).toContain('Guardar en este equipo');
-    expect(body).toContain('Exportar copia (.cocina)');
+    expect(body).toContain('Guardar una copia');
   });
 });

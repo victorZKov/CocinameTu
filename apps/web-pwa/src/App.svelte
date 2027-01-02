@@ -196,7 +196,7 @@
     try {
       const recipes = await backend.listRecipes();
       if (recipes.length === 0) {
-        ephemeralActionError = 'Todavía no hay recetas para exportar.';
+        ephemeralActionError = 'Todavía no hay recetas para guardar.';
         return;
       }
       const covers: Record<string, string> = {};
@@ -222,7 +222,7 @@
         );
       }
     } catch (err) {
-      ephemeralActionError = userMessage(err, 'No se ha podido exportar la copia de recetas.');
+      ephemeralActionError = userMessage(err, 'No se ha podido guardar la copia.');
     } finally {
       ephemeralActionBusy = false;
     }
@@ -286,7 +286,7 @@
             disabled={ephemeralActionBusy}
             onclick={() => void exportRecipesFromBanner()}
           >
-            Exportar copia (.cocina)
+            Guardar una copia
           </button>
         {/if}
         <button
