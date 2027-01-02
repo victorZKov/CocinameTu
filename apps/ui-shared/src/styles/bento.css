@@ -552,6 +552,8 @@ html[data-letra='grande'] {
 /* En `em` de la consulta cuenta la letra del navegador: solo pasa en pantalla estrecha con la
    letra muy grande. */
 @media (max-width: 12em) {
+  h1,
+  h2,
   .legal-text {
     hyphens: auto;
   }
