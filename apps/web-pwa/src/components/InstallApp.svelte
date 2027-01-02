@@ -36,19 +36,22 @@
       >
         Instalar la aplicación
       </a>
-      {#if started}
-        <div class="next" role="status">
-          <strong>Se está descargando. Después:</strong>
-          <ol>
-            <li>Abre el archivo <strong>CocinameTu.apk</strong> cuando avise el móvil</li>
-            <li>
-              Si el móvil dice que no puede instalar aplicaciones de esta procedencia, pulsa
-              <strong>«Ajustes»</strong> y permítelo
-            </li>
-            <li>Pulsa <strong>«Instalar»</strong></li>
-          </ol>
-        </div>
-      {/if}
+      <!-- El lector de pantalla solo anuncia lo que entra en una región que ya existía. -->
+      <div class="status" role="status">
+        {#if started}
+          <div class="next">
+            <strong>Se está descargando. Después:</strong>
+            <ol>
+              <li>Abre el archivo <strong>CocinameTu.apk</strong> cuando avise el móvil</li>
+              <li>
+                Si el móvil dice que no puede instalar aplicaciones de esta procedencia, pulsa
+                <strong>«Ajustes»</strong> y permítelo
+              </li>
+              <li>Pulsa <strong>«Instalar»</strong></li>
+            </ol>
+          </div>
+        {/if}
+      </div>
     {/if}
     <p>Con ella puedes dictar, hacer fotos a las recetas y preparar el libro.</p>
   {:else if device === 'iphone'}
@@ -110,6 +113,11 @@
 
   .soon {
     font-weight: 700;
+  }
+
+  /* Vacía no debe sumar separación. */
+  .status:empty {
+    margin-block-end: -0.8rem;
   }
 
   .next {
