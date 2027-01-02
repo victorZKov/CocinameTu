@@ -72,5 +72,6 @@
 
   button[aria-disabled='true'] {
     opacity: 0.4;
+    cursor: default;
   }
 </style>
