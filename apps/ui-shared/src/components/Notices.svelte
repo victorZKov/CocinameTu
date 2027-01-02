@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { focusContent } from '../screenFocus.js';
+
   interface Props {
     /** Confirmación: desaparece sola. */
     message: string | null;
@@ -16,24 +18,72 @@
     previous = event.relatedTarget as Element | null;
   }
 
-  function close(): void {
+  function close(event: MouseEvent): void {
+    const dialog = (event.currentTarget as Element).closest('dialog');
     onCloseError();
-    if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+    if (previous instanceof HTMLElement && previous.isConnected && previous !== document.body) {
+      previous.focus();
+      return;
+    }
+    const heading = (dialog ?? document).querySelector<HTMLElement>(dialog ? 'h1, h2' : 'main h1');
+    if (heading) focusContent(heading);
+  }
+
+  /**
+   * Una ventana modal deja inerte y tapado todo lo que queda fuera de ella, así que mientras hay una
+   * abierta los avisos se pintan dentro. La pantalla de bloqueo sigue por encima de todo.
+   */
+  function followDialog(area: HTMLElement) {
+    const home = area.parentElement as HTMLElement;
+    /** Ventanas modales abiertas, en el orden en que se han abierto. */
+    let dialogs: HTMLDialogElement[] = [];
+
+    function place(): void {
+      dialogs = dialogs.filter((dialog) => dialog.isConnected && dialog.matches(':modal'));
+      const locked = dialogs.some((dialog) => dialog.classList.contains('lock'));
+      const target = (locked ? undefined : dialogs.at(-1)) ?? home;
+      if (area.parentElement !== target) target.append(area);
+    }
+
+    const observer = new MutationObserver((changes) => {
+      for (const { type, target } of changes) {
+        if (type === 'attributes' && target instanceof HTMLDialogElement) {
+          dialogs = dialogs.filter((dialog) => dialog !== target);
+          if (target.open) dialogs.push(target);
+        }
+      }
+      place();
+    });
+    observer.observe(document.body, { subtree: true, childList: true, attributeFilter: ['open'] });
+
+    // Las ventanas se cierran al tocar fuera de ellas, y el aviso queda fuera de su recuadro.
+    const keep = (event: Event): void => event.stopPropagation();
+    area.addEventListener('pointerdown', keep);
+    area.addEventListener('pointerup', keep);
+
+    return {
+      destroy() {
+        observer.disconnect();
+        home.append(area);
+      },
+    };
   }
 </script>
 
-<div class="toast-area">
-  <!-- Las dos regiones están siempre, para que los lectores anuncien el texto cuando llega. -->
-  <div role="status">
-    {#if message}<p class="notice">{message}</p>{/if}
-  </div>
-  <div class={{ notice: error }} onfocusin={remember}>
-    <div role="alert">
-      {#if error}<p>{error}</p>{/if}
+<div>
+  <div class="toast-area" use:followDialog>
+    <!-- Las dos regiones están siempre, para que los lectores anuncien el texto cuando llega. -->
+    <div role="status">
+      {#if message}<p class="notice">{message}</p>{/if}
     </div>
-    {#if error}
-      <button type="button" class="btn-pill btn-neutral" onclick={close}>Cerrar</button>
-    {/if}
+    <div class={{ notice: error }} onfocusin={remember}>
+      <div role="alert">
+        {#if error}<p>{error}</p>{/if}
+      </div>
+      {#if error}
+        <button type="button" class="btn-pill btn-neutral" onclick={close}>Cerrar</button>
+      {/if}
+    </div>
   </div>
 </div>
 
