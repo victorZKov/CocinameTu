@@ -494,6 +494,26 @@ html[data-letra='grande'] {
   box-shadow: 0 0 0 3px var(--focus-ring-halo) !important;
 }
 
+/* Con colores forzados el sistema borra fondos y colores de borde, que es como se marca la opción
+   elegida. El foco sigue siendo un contorno separado del relleno. */
+@media (forced-colors: active) {
+  button:is([aria-pressed='true'], [aria-current='page']) {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    border-color: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  button:is([aria-pressed='true'], [aria-current='page']) * {
+    color: HighlightText !important;
+  }
+
+  :focus-visible {
+    outline-color: CanvasText !important;
+    box-shadow: none !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
