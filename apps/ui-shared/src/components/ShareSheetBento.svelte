@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { deliverFile } from '../browserFiles.js';
   import { prepareCoverForSharing } from '../sharePhoto.js';
   import Icon from './Icon.svelte';
@@ -86,6 +87,33 @@
     }
   });
 
+  let panel = $derived.by(() => {
+    if (channel === null) return 'menu';
+    if (channel === 'link') return createdLink ? 'link-ready' : busy ? 'link-busy' : 'link-failed';
+    if (channel === 'qr') return qr ? `qr-${qr.fits}` : 'qr-busy';
+    return exportedFile ? 'file-done' : 'file-form';
+  });
+  let focusedPanel = '';
+  /** Opción de la lista desde la que se abrió el panel: «Volver» devuelve el foco allí. */
+  let openedFrom: Channel | null = null;
+
+  // Al cambiar de panel desaparece el control que tenía el foco.
+  $effect(() => {
+    const next = panel;
+    if (!open) {
+      focusedPanel = '';
+      return;
+    }
+    if (focusedPanel !== '' && next !== focusedPanel) void tick().then(focusPanel);
+    focusedPanel = next;
+  });
+
+  function focusPanel(): void {
+    if (!open || !dialogEl?.open) return;
+    const selector = channel === null ? `[data-opens="${openedFrom}"]` : 'h2.panel-title';
+    (dialogEl.querySelector<HTMLElement>(selector) ?? titleEl)?.focus();
+  }
+
   function resetSheet(): void {
     channel = null;
     extraIds = [];
@@ -171,6 +199,8 @@
   function openChannel(next: Channel): void {
     rememberSender();
     errorText = null;
+    // Desde otro panel («muy larga para un código») se conserva el origen.
+    if (channel === null) openedFrom = next;
     channel = next;
     if (next === 'qr') {
       void loadQr();
@@ -259,6 +289,7 @@
   }
 
   async function saveFile(): Promise<void> {
+    if (busy) return;
     const file = await run('No se pudo crear el archivo.', async () =>
       backend.exportCocinaFile(
         await buildRequest(),
@@ -322,7 +353,12 @@
       {/if}
 
       {#if channel === null}
-        <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={sendNow}>
+        <button
+          type="button"
+          class="btn-pill btn-primary-tangerine main-action"
+          data-opens="link"
+          onclick={sendNow}
+        >
           <Icon name="send" />
           Enviar por WhatsApp o correo
         </button>
@@ -331,7 +367,7 @@
         <ul class="rows">
           {#if !isPack}
             <li>
-              <button type="button" class="row" onclick={() => openChannel('qr')}>
+              <button type="button" class="row" data-opens="qr" onclick={() => openChannel('qr')}>
                 <span class="row-icon"><Icon name="code" /></span>
                 <span class="row-text">
                   <strong>Pasarla a alguien que está aquí</strong>
@@ -341,7 +377,7 @@
             </li>
           {/if}
           <li>
-            <button type="button" class="row" onclick={() => openChannel('file')}>
+            <button type="button" class="row" data-opens="file" onclick={() => openChannel('file')}>
               <span class="row-icon"><Icon name="copy" /></span>
               <span class="row-text">
                 <strong>Guardarla en un archivo</strong>
@@ -456,7 +492,7 @@
 
         {#if channel === 'link'}
           {#if createdLink}
-            <h2 class="panel-title">Lista para enviar</h2>
+            <h2 class="panel-title" tabindex="-1">Lista para enviar</h2>
             {#if !canUseSystemShare}
               <p>Copia el enlace y pégalo en WhatsApp o en un correo.</p>
             {/if}
@@ -490,7 +526,7 @@
           {/if}
         {:else if channel === 'qr'}
           {#if qr?.fits}
-            <h2 class="panel-title">Enseña este código</h2>
+            <h2 class="panel-title" tabindex="-1">Enseña este código</h2>
             <div class="qr-frame">
               <svg
                 viewBox="0 0 {qr.view_box_size} {qr.view_box_size}"
@@ -511,7 +547,7 @@
               La receta pasa de una pantalla a otra sin internet. La foto no se incluye.
             </p>
           {:else if qr}
-            <h2 class="panel-title">Esta receta es muy larga para un código</h2>
+            <h2 class="panel-title" tabindex="-1">Esta receta es muy larga para un código</h2>
             <p class="lead">Puedes enviarla de otra forma:</p>
             <div class="panel-actions">
               <button
@@ -534,7 +570,7 @@
           {/if}
         {:else if channel === 'file'}
           {#if exportedFile}
-            <h2 class="panel-title">Archivo creado</h2>
+            <h2 class="panel-title" tabindex="-1">Archivo creado</h2>
             <p class="lead">
               {#if exportedFile.saved_path}
                 Está guardado en: <span class="path-text">{exportedFile.saved_path}</span>
@@ -552,7 +588,7 @@
               Listo
             </button>
           {:else}
-            <h2 class="panel-title">Guardar como archivo</h2>
+            <h2 class="panel-title" tabindex="-1">Guardar como archivo</h2>
             <p class="lead">
               Se crea un archivo con {isPack ? 'las recetas y sus fotos' : 'la receta y su foto'}.
               Puedes enviarlo por correo, AirDrop o en una memoria USB, y no caduca.
@@ -578,7 +614,8 @@
             <button
               type="button"
               class="btn-pill btn-primary-tangerine"
-              disabled={busy || (usePassword && filePassword.length === 0)}
+              disabled={!busy && usePassword && filePassword.length === 0}
+              aria-disabled={busy}
               onclick={() => void saveFile()}
             >
               {busy ? 'Creando archivo…' : 'Guardar archivo'}
@@ -734,6 +771,12 @@
   .panel-title {
     font-size: 1.15rem;
     margin: 0;
+  }
+
+  /* `aria-disabled` y no `disabled` mientras se espera: un botón desactivado pierde el foco. */
+  button[aria-disabled='true'] {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .active-links {
