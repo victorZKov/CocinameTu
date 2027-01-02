@@ -132,6 +132,40 @@ pub struct CreateQrSessionResponse {
     pub ttl_seconds: u64,
 }
 
+/// `POST /v1/qr/code`: sesión para conectar con un código escrito. El plazo lo fija el servidor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTypedCodeSessionRequest {
+    pub xwing_pubkey_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTypedCodeSessionResponse {
+    /// Identificador largo de la sesión. Solo lo recibe el navegador que la crea: con él espera la
+    /// aprobación y registra el hash del token.
+    pub session_id: String,
+    /// Los 4 primeros caracteres del código, con los que el móvil encuentra la sesión.
+    pub code_id: String,
+    pub ttl_seconds: u64,
+}
+
+/// `PUT /v1/qr/session/{session_id}/approval-token`. Hasta que el navegador lo envía, el móvil no
+/// puede encontrar la sesión.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterApprovalTokenRequest {
+    /// `base64url(BLAKE3(token de aprobación))`.
+    pub approval_token_hash_b64: String,
+}
+
+/// `POST /v1/qr/code/{code_id}/approve`. El token va en el cuerpo y no en una cabecera porque un
+/// proxy puede anotar las cabeceras en su registro.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ApproveTypedCodeSessionRequest {
+    /// Token derivado del código completo: prueba que quien aprueba lo ha leído en la pantalla.
+    pub approval_token_b64: String,
+    #[serde(flatten)]
+    pub approval: ApproveQrSessionRequest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproveQrSessionRequest {
     pub channel_id: String,

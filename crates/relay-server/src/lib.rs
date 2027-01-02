@@ -38,12 +38,15 @@ pub use print::{
     PrintQuoteRequest, PrintQuoteResponse, PRINT_FILE_TTL_SECONDS,
 };
 pub use qr_sync::{
-    ApproveQrSessionRequest, ApproveQrSessionResponse, ChannelRevokedBody, CreateQrSessionRequest,
-    CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
-    QrSyncHub, RevokeSyncChannelResponse, SyncDeltaWire, SyncLimits, SyncStoreError,
+    ApproveQrSessionRequest, ApproveQrSessionResponse, ApproveTypedCodeSessionRequest,
+    ChannelRevokedBody, CreateQrSessionRequest, CreateQrSessionResponse,
+    CreateTypedCodeSessionRequest, CreateTypedCodeSessionResponse, ListSyncDeltasResponse,
+    PostSyncDeltaResponse, QrPairedNotification, QrSyncHub, RegisterApprovalTokenRequest,
+    RevokeSyncChannelResponse, SyncDeltaWire, SyncLimits, SyncStoreError, TypedCodeLimits,
     DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_SYNC_CHANNEL_IDLE_TTL, DEFAULT_SYNC_MAX_CHANNELS,
     DEFAULT_SYNC_MAX_CHANNEL_BYTES, DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_SYNC_REVOKED_CHANNEL_TTL,
-    SYNC_PURGE_INTERVAL,
+    DEFAULT_TYPED_CODE_MAX_SESSIONS, DEFAULT_TYPED_CODE_MAX_SESSIONS_PER_CLIENT,
+    DEFAULT_TYPED_CODE_TTL, SYNC_PURGE_INTERVAL,
 };
 pub use recetario_domain::relay_protocol::{
     ApiErrorBody, ListMailboxItemsResponse, PostMailboxItemResponse, PrintFileUploadResponse,
@@ -344,6 +347,22 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
         .route(
             "/v1/qr/session/{id}/stream",
             get(qr_sync::handle_qr_session_stream),
+        )
+        .route(
+            "/v1/qr/session/{id}/approval-token",
+            put(qr_sync::handle_register_approval_token),
+        )
+        .route(
+            "/v1/qr/code",
+            post(qr_sync::handle_create_typed_code_session).layer(upload_limit.clone()),
+        )
+        .route(
+            "/v1/qr/code/{code_id}/pubkey",
+            get(qr_sync::handle_get_typed_code_pubkey),
+        )
+        .route(
+            "/v1/qr/code/{code_id}/approve",
+            post(qr_sync::handle_approve_typed_code_session).layer(upload_limit.clone()),
         )
         .route(
             "/v1/sync/{channel_id}",

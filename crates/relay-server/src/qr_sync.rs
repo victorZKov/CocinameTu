@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -8,24 +9,39 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use futures_util::stream;
 use recetario_crypto::{
-    decode_base64url, encode_base64url, verify_revoke_secret, verify_sync_channel_token,
+    decode_base64url, encode_base64url, generate_typed_code_session_id, is_typed_code_session_id,
+    verify_revoke_secret, verify_sync_channel_token, verify_typed_code_approval_token,
     BLAKE3_HASH_BYTES, XCHACHA20_NONCE_BYTES, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES,
 };
 use recetario_domain::new_uuid_v7;
 pub use recetario_domain::relay_protocol::{
-    ApproveQrSessionRequest, ApproveQrSessionResponse, ChannelRevokedBody, CreateQrSessionRequest,
-    CreateQrSessionResponse, ListSyncDeltasResponse, PostSyncDeltaResponse, QrPairedNotification,
+    ApproveQrSessionRequest, ApproveQrSessionResponse, ApproveTypedCodeSessionRequest,
+    ChannelRevokedBody, CreateQrSessionRequest, CreateQrSessionResponse,
+    CreateTypedCodeSessionRequest, CreateTypedCodeSessionResponse, ListSyncDeltasResponse,
+    PostSyncDeltaResponse, QrPairedNotification, RegisterApprovalTokenRequest,
     RevokeSyncChannelResponse, SyncDeltaWire, SyncFetchQuery, SYNC_TOKEN_HEADER,
 };
 use tokio::sync::watch;
 
-use crate::{current_unix_seconds, is_safe_identifier, json_error, RelayAppState};
+use crate::{
+    current_unix_seconds, generate_opaque_id, is_safe_identifier, json_error, rate_limit_key,
+    ClientIp, RelayAppState,
+};
 
 /// TTL estricto por defecto para sesiones QR efímeras en memoria (`120` segundos, `SPEC.md` §10).
 pub const DEFAULT_QR_SESSION_TTL_SECONDS: u64 = 120;
+/// Plazo de una sesión con código escrito (10 minutos): teclear 16 caracteres lleva tiempo.
+pub const DEFAULT_TYPED_CODE_TTL: Duration = Duration::from_secs(600);
+/// Sesiones con código escrito abiertas a la vez. Hay 1.048.576 identificadores de 4 caracteres: con
+/// este tope siempre queda libre más del 99 %.
+pub const DEFAULT_TYPED_CODE_MAX_SESSIONS: usize = 10_000;
+/// Sesiones con código escrito abiertas a la vez desde una misma dirección.
+pub const DEFAULT_TYPED_CODE_MAX_SESSIONS_PER_CLIENT: usize = 20;
+/// Intentos de encontrar un identificador corto libre antes de responder con un error.
+const TYPED_CODE_ID_ATTEMPTS: usize = 16;
 /// Memoria que pueden ocupar los blobs cifrados de todos los canales de sincronización (256 MiB).
 pub const DEFAULT_SYNC_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 /// Bytes de blobs cifrados que conserva un canal (16 MiB).
@@ -68,6 +84,26 @@ impl Default for SyncLimits {
     }
 }
 
+/// Plazo y topes de las sesiones con código escrito.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypedCodeLimits {
+    pub ttl: Duration,
+    /// Sesiones abiertas a la vez entre todos los clientes.
+    pub max_sessions: usize,
+    /// Sesiones abiertas a la vez por dirección: una sola no puede agotar `max_sessions`.
+    pub max_sessions_per_client: usize,
+}
+
+impl Default for TypedCodeLimits {
+    fn default() -> Self {
+        Self {
+            ttl: DEFAULT_TYPED_CODE_TTL,
+            max_sessions: DEFAULT_TYPED_CODE_MAX_SESSIONS,
+            max_sessions_per_client: DEFAULT_TYPED_CODE_MAX_SESSIONS_PER_CLIENT,
+        }
+    }
+}
+
 /// Motivo por el que el almacén de canales rechaza una operación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SyncStoreError {
@@ -101,6 +137,19 @@ struct EphemeralQrEntry {
     xwing_pubkey: Option<Vec<u8>>,
     expires_at: Instant,
     tx: watch::Sender<QrSessionLifecycle>,
+    /// Presente en las sesiones con código escrito.
+    typed_code: Option<TypedCodeEntry>,
+}
+
+/// Datos propios de una sesión con código escrito. El identificador corto se puede adivinar
+/// probando, así que no basta para esperar la aprobación (eso exige el identificador largo) ni para
+/// aprobar (eso exige el token).
+struct TypedCodeEntry {
+    code_id: String,
+    /// Dirección que abrió la sesión, agrupada como en el limitador de peticiones.
+    client: IpAddr,
+    /// `base64url(BLAKE3(token de aprobación))`; `None` hasta que lo registra el navegador.
+    approval_token_hash_b64: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +384,7 @@ impl SyncChannelStore {
 /// Coordinador en memoria de sesiones QR efímeras (`TTL = 120s`) y canales de sincronización diferencial opacos.
 pub struct QrSyncHub {
     qr_ttl: Duration,
+    typed_code_limits: TypedCodeLimits,
     sync_limits: SyncLimits,
     sessions: Mutex<HashMap<String, EphemeralQrEntry>>,
     channels: Mutex<SyncChannelStore>,
@@ -355,10 +405,18 @@ impl QrSyncHub {
     pub fn with_limits(qr_ttl: Duration, sync_limits: SyncLimits) -> Self {
         Self {
             qr_ttl,
+            typed_code_limits: TypedCodeLimits::default(),
             sync_limits,
             sessions: Mutex::new(HashMap::new()),
             channels: Mutex::new(SyncChannelStore::default()),
         }
+    }
+
+    /// Cambia el plazo y los topes de las sesiones con código escrito.
+    #[must_use]
+    pub const fn with_typed_code_limits(mut self, limits: TypedCodeLimits) -> Self {
+        self.typed_code_limits = limits;
+        self
     }
 
     pub const fn ttl_seconds(&self) -> u64 {
@@ -562,6 +620,28 @@ fn missing_sync_token_response() -> Response {
     )
 }
 
+/// Decodifica la clave pública del navegador y comprueba su tamaño.
+fn decode_xwing_pubkey(pubkey_b64: &str) -> Result<Vec<u8>, Box<Response>> {
+    let Ok(pubkey) = decode_base64url(pubkey_b64) else {
+        return Err(Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_base64url",
+            "xwing_pubkey_b64 inválido",
+        )));
+    };
+    if pubkey.len() != XWING_PUBLIC_KEY_BYTES {
+        return Err(Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_xwing_pubkey_size",
+            format!(
+                "pk_web debe medir {XWING_PUBLIC_KEY_BYTES} bytes (recibidos {})",
+                pubkey.len()
+            ),
+        )));
+    }
+    Ok(pubkey)
+}
+
 /// `POST /v1/qr/session` — Registra `pk_web` (`1.216` B) en memoria con `TTL` estricto de 120s.
 pub async fn handle_create_qr_session(
     State(state): State<RelayAppState>,
@@ -581,23 +661,10 @@ pub async fn handle_create_qr_session(
         _ => new_uuid_v7(),
     };
 
-    let Ok(pubkey) = decode_base64url(&req.xwing_pubkey_b64) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_base64url",
-            "xwing_pubkey_b64 inválido",
-        );
+    let pubkey = match decode_xwing_pubkey(&req.xwing_pubkey_b64) {
+        Ok(pubkey) => pubkey,
+        Err(response) => return *response,
     };
-    if pubkey.len() != XWING_PUBLIC_KEY_BYTES {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_xwing_pubkey_size",
-            format!(
-                "pk_web debe medir {XWING_PUBLIC_KEY_BYTES} bytes (recibidos {})",
-                pubkey.len()
-            ),
-        );
-    }
 
     let Ok(mut guard) = state.qr_hub.sessions.lock() else {
         return json_error(
@@ -626,6 +693,7 @@ pub async fn handle_create_qr_session(
             xwing_pubkey: Some(pubkey),
             expires_at,
             tx,
+            typed_code: None,
         },
     );
 
@@ -660,7 +728,7 @@ pub async fn handle_get_qr_session_pubkey(
     };
     QrSyncHub::purge_expired(&mut guard);
 
-    let Some(entry) = guard.get(&session_id) else {
+    let Some(entry) = guard.get(&session_id).filter(|e| e.typed_code.is_none()) else {
         return json_error(
             StatusCode::NOT_FOUND,
             "qr_session_not_found_or_expired",
@@ -683,89 +751,129 @@ pub async fn handle_get_qr_session_pubkey(
         .into_response()
 }
 
-/// `POST /v1/qr/session/{id}/approve` — Recibe del móvil el sobre `X-Wing` firmado y el snapshot inicial opaco.
-pub async fn handle_approve_qr_session(
-    State(state): State<RelayAppState>,
-    AxumPath(session_id): AxumPath<String>,
-    Json(req): Json<ApproveQrSessionRequest>,
-) -> Response {
-    if !is_safe_identifier(&session_id) || !is_safe_identifier(&req.channel_id) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_identifier",
-            "session_id o channel_id inválido",
-        );
+/// Aprobación del móvil con los campos ya comprobados.
+struct ValidApproval {
+    channel_id: String,
+    revoke_token_hash_b64: String,
+    sync_token_hash_b64: String,
+    sealed_handshake_b64: String,
+    initial_blob: Option<Bytes>,
+}
+
+/// Comprueba el formato y los tamaños de una aprobación. No consulta ninguna sesión.
+fn validate_approval(
+    req: ApproveQrSessionRequest,
+    max_blob_bytes: usize,
+) -> Result<ValidApproval, Box<Response>> {
+    let reject = |error: &str, detail: &str| {
+        Err(Box::new(json_error(StatusCode::BAD_REQUEST, error, detail)))
+    };
+    if !is_safe_identifier(&req.channel_id) {
+        return reject("invalid_identifier", "session_id o channel_id inválido");
     }
 
     let Ok(revoke_hash_raw) = decode_base64url(&req.revoke_token_hash_b64) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_revoke_hash",
-            "revoke_token_hash_b64 inválido",
-        );
+        return reject("invalid_revoke_hash", "revoke_token_hash_b64 inválido");
     };
     if revoke_hash_raw.len() != BLAKE3_HASH_BYTES {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return reject(
             "invalid_revoke_hash_size",
             "revoke_token_hash debe medir 32 bytes",
         );
     }
 
     let Ok(sync_token_hash_raw) = decode_base64url(&req.sync_token_hash_b64) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_sync_token_hash",
-            "sync_token_hash_b64 inválido",
-        );
+        return reject("invalid_sync_token_hash", "sync_token_hash_b64 inválido");
     };
     if sync_token_hash_raw.len() != BLAKE3_HASH_BYTES {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return reject(
             "invalid_sync_token_hash_size",
             "sync_token_hash debe medir 32 bytes",
         );
     }
 
     let Ok(handshake_bytes) = decode_base64url(&req.sealed_handshake_b64) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_handshake_b64",
-            "sealed_handshake_b64 inválido",
-        );
+        return reject("invalid_handshake_b64", "sealed_handshake_b64 inválido");
     };
     if handshake_bytes.len() < XWING_CIPHERTEXT_BYTES + XCHACHA20_NONCE_BYTES + 16 {
-        return json_error(
-            StatusCode::BAD_REQUEST,
+        return reject(
             "handshake_too_small",
             "el sobre X-Wing del handshake es demasiado corto",
         );
     }
 
-    let mut initial_blob_opt: Option<Bytes> = None;
+    let mut initial_blob = None;
     if let Some(ref blob_b64) = req.initial_sync_blob_b64 {
         let Ok(raw_blob) = decode_base64url(blob_b64) else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_sync_blob_b64",
-                "initial_sync_blob_b64 inválido",
-            );
+            return reject("invalid_sync_blob_b64", "initial_sync_blob_b64 inválido");
         };
-        if raw_blob.len() < XCHACHA20_NONCE_BYTES + 16 || raw_blob.len() > state.max_blob_bytes {
-            return json_error(
-                StatusCode::BAD_REQUEST,
+        if raw_blob.len() < XCHACHA20_NONCE_BYTES + 16 || raw_blob.len() > max_blob_bytes {
+            return reject(
                 "invalid_sync_blob_size",
                 "tamaño de snapshot cifrado fuera de límites",
             );
         }
-        initial_blob_opt = Some(Bytes::from(raw_blob));
+        initial_blob = Some(Bytes::from(raw_blob));
     }
 
-    // La sesión se comprueba antes de tocar los canales, y el canal se registra con el cerrojo de
-    // sesiones tomado (orden fijo: sesiones y después canales). Una aprobación para una sesión que
-    // no existe, ha caducado o ya está aprobada no deja ningún canal creado.
-    let initial_seq;
-    {
+    Ok(ValidApproval {
+        channel_id: req.channel_id,
+        revoke_token_hash_b64: req.revoke_token_hash_b64,
+        sync_token_hash_b64: req.sync_token_hash_b64,
+        sealed_handshake_b64: req.sealed_handshake_b64,
+        initial_blob,
+    })
+}
+
+/// Registra el canal, avisa al navegador que espera en `/stream` y gasta la sesión.
+///
+/// Se llama con el cerrojo de sesiones tomado (orden fijo: sesiones y después canales) y solo con
+/// una sesión pendiente. Una aprobación para una sesión que no existe, ha caducado o ya está
+/// aprobada no deja ningún canal creado.
+fn accept_approval(
+    hub: &QrSyncHub,
+    session_id: &str,
+    entry: &mut EphemeralQrEntry,
+    approval: ValidApproval,
+) -> Result<Option<u64>, SyncStoreError> {
+    let initial_seq = hub.register_channel(
+        approval.channel_id.clone(),
+        approval.revoke_token_hash_b64,
+        approval.sync_token_hash_b64,
+        approval.initial_blob,
+        Instant::now(),
+    )?;
+    entry.xwing_pubkey = None;
+    let _ = entry
+        .tx
+        .send(QrSessionLifecycle::Paired(QrPairedNotification {
+            session_id: session_id.to_string(),
+            channel_id: approval.channel_id,
+            sealed_handshake_b64: approval.sealed_handshake_b64,
+        }));
+    Ok(initial_seq)
+}
+
+/// `POST /v1/qr/session/{id}/approve` — Recibe del móvil el sobre `X-Wing` firmado y el snapshot inicial opaco.
+pub async fn handle_approve_qr_session(
+    State(state): State<RelayAppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(req): Json<ApproveQrSessionRequest>,
+) -> Response {
+    if !is_safe_identifier(&session_id) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_identifier",
+            "session_id o channel_id inválido",
+        );
+    }
+    let approval = match validate_approval(req, state.max_blob_bytes) {
+        Ok(approval) => approval,
+        Err(response) => return *response,
+    };
+    let channel_id = approval.channel_id.clone();
+
+    let initial_seq = {
         let Ok(mut s_guard) = state.qr_hub.sessions.lock() else {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -774,7 +882,10 @@ pub async fn handle_approve_qr_session(
             );
         };
         QrSyncHub::purge_expired(&mut s_guard);
-        let Some(entry) = s_guard.get_mut(&session_id) else {
+        let Some(entry) = s_guard
+            .get_mut(&session_id)
+            .filter(|e| e.typed_code.is_none())
+        else {
             return json_error(
                 StatusCode::NOT_FOUND,
                 "qr_session_not_found_or_expired",
@@ -788,35 +899,261 @@ pub async fn handle_approve_qr_session(
                 "sesión QR ya aprobada previamente",
             );
         }
-
-        // 1. Registrar el canal de sincronización y el snapshot inicial opaco
-        initial_seq = match state.qr_hub.register_channel(
-            req.channel_id.clone(),
-            req.revoke_token_hash_b64,
-            req.sync_token_hash_b64,
-            initial_blob_opt,
-            Instant::now(),
-        ) {
+        match accept_approval(&state.qr_hub, &session_id, entry, approval) {
             Ok(seq) => seq,
             Err(err) => return sync_store_error_response(err),
-        };
-
-        // 2. Notificar en tiempo real al navegador suscrito en /stream y limpiar pk_web de un solo uso
-        entry.xwing_pubkey = None;
-        let _ = entry
-            .tx
-            .send(QrSessionLifecycle::Paired(QrPairedNotification {
-                session_id: session_id.clone(),
-                channel_id: req.channel_id.clone(),
-                sealed_handshake_b64: req.sealed_handshake_b64,
-            }));
-    }
+        }
+    };
 
     (
         StatusCode::OK,
         Json(ApproveQrSessionResponse {
             session_id,
-            channel_id: req.channel_id,
+            channel_id,
+            initial_seq,
+        }),
+    )
+        .into_response()
+}
+
+fn typed_code_not_found_response() -> Response {
+    json_error(
+        StatusCode::NOT_FOUND,
+        "typed_code_not_found_or_expired",
+        "no hay ninguna sesión con ese código o ha caducado",
+    )
+}
+
+/// `POST /v1/qr/code` — Abre una sesión para conectar con un código escrito. Devuelve el
+/// identificador largo, que solo conoce el navegador, y el corto, que es el principio del código.
+pub async fn handle_create_typed_code_session(
+    State(state): State<RelayAppState>,
+    Extension(client_ip): Extension<ClientIp>,
+    Json(req): Json<CreateTypedCodeSessionRequest>,
+) -> Response {
+    let internal_error = || {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "error interno",
+        )
+    };
+    let pubkey = match decode_xwing_pubkey(&req.xwing_pubkey_b64) {
+        Ok(pubkey) => pubkey,
+        Err(response) => return *response,
+    };
+    let Ok(session_id) = generate_opaque_id() else {
+        return internal_error();
+    };
+    let limits = state.qr_hub.typed_code_limits;
+    let client = rate_limit_key(client_ip.0);
+
+    let Ok(mut guard) = state.qr_hub.sessions.lock() else {
+        return internal_error();
+    };
+    QrSyncHub::purge_expired(&mut guard);
+
+    let mut ids_in_use = HashSet::new();
+    let mut from_this_client = 0_usize;
+    for code in guard.values().filter_map(|e| e.typed_code.as_ref()) {
+        ids_in_use.insert(code.code_id.as_str());
+        if code.client == client {
+            from_this_client += 1;
+        }
+    }
+    if from_this_client >= limits.max_sessions_per_client {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "typed_code_client_limit_reached",
+            "demasiados códigos pedidos desde esta dirección IP; reintenta en unos minutos",
+        );
+    }
+    if ids_in_use.len() >= limits.max_sessions {
+        return json_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "typed_code_limit_reached",
+            "el servidor no puede dar más códigos ahora; reintenta en unos minutos",
+        );
+    }
+    let free_id = (0..TYPED_CODE_ID_ATTEMPTS)
+        .filter_map(|_| generate_typed_code_session_id().ok())
+        .find(|id| !ids_in_use.contains(id.as_str()));
+    let Some(code_id) = free_id else {
+        return internal_error();
+    };
+
+    let (tx, _rx) = watch::channel(QrSessionLifecycle::Pending);
+    guard.insert(
+        session_id.clone(),
+        EphemeralQrEntry {
+            xwing_pubkey: Some(pubkey),
+            expires_at: Instant::now() + limits.ttl,
+            tx,
+            typed_code: Some(TypedCodeEntry {
+                code_id: code_id.clone(),
+                client,
+                approval_token_hash_b64: None,
+            }),
+        },
+    );
+
+    (
+        StatusCode::CREATED,
+        Json(CreateTypedCodeSessionResponse {
+            session_id,
+            code_id,
+            ttl_seconds: limits.ttl.as_secs(),
+        }),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/qr/session/{session_id}/approval-token` — El navegador registra el hash del token que
+/// tendrá que presentar quien apruebe. Solo se admite una vez, y hasta entonces el código no vale.
+pub async fn handle_register_approval_token(
+    State(state): State<RelayAppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(req): Json<RegisterApprovalTokenRequest>,
+) -> Response {
+    if !decode_base64url(&req.approval_token_hash_b64)
+        .is_ok_and(|raw| raw.len() == BLAKE3_HASH_BYTES)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_approval_token_hash",
+            "approval_token_hash_b64 debe ser el base64url de 32 bytes",
+        );
+    }
+    let Ok(mut guard) = state.qr_hub.sessions.lock() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lock_error",
+            "error interno",
+        );
+    };
+    QrSyncHub::purge_expired(&mut guard);
+    let Some(code) = guard
+        .get_mut(&session_id)
+        .and_then(|e| e.typed_code.as_mut())
+    else {
+        return typed_code_not_found_response();
+    };
+    if code.approval_token_hash_b64.is_some() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "approval_token_already_registered",
+            "esta sesión ya tiene registrado su token de aprobación",
+        );
+    }
+    code.approval_token_hash_b64 = Some(req.approval_token_hash_b64);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /v1/qr/code/{code_id}/pubkey` — Entrega la clave pública del navegador al móvil en el que se
+/// ha escrito el código.
+pub async fn handle_get_typed_code_pubkey(
+    State(state): State<RelayAppState>,
+    AxumPath(code_id): AxumPath<String>,
+) -> Response {
+    let Ok(mut guard) = state.qr_hub.sessions.lock() else {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lock_error",
+            "error interno",
+        );
+    };
+    QrSyncHub::purge_expired(&mut guard);
+    let Some((_, entry, _)) = find_typed_code(&mut guard, &code_id) else {
+        return typed_code_not_found_response();
+    };
+    let Some(ref pk) = entry.xwing_pubkey else {
+        return json_error(
+            StatusCode::GONE,
+            "typed_code_already_used",
+            "este código ya se ha usado",
+        );
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/octet-stream")],
+        pk.clone(),
+    )
+        .into_response()
+}
+
+/// Sesión lista para aprobar con ese identificador corto: `(identificador largo, sesión, hash del
+/// token de aprobación)`. Una sesión sin el hash registrado cuenta como inexistente.
+fn find_typed_code<'a>(
+    sessions: &'a mut HashMap<String, EphemeralQrEntry>,
+    code_id: &str,
+) -> Option<(String, &'a mut EphemeralQrEntry, String)> {
+    if !is_typed_code_session_id(code_id) {
+        return None;
+    }
+    sessions.iter_mut().find_map(|(session_id, entry)| {
+        let code = entry.typed_code.as_ref()?;
+        if code.code_id != code_id {
+            return None;
+        }
+        let token_hash = code.approval_token_hash_b64.clone()?;
+        Some((session_id.clone(), entry, token_hash))
+    })
+}
+
+/// `POST /v1/qr/code/{code_id}/approve` — Aprobación de un código escrito.
+///
+/// Exige el token derivado del código completo. Sin él responde `403` y no cambia nada: quien
+/// prueba identificadores cortos no puede gastar la sesión de otra persona, y quien se equivoca al
+/// teclear puede corregir el código.
+pub async fn handle_approve_typed_code_session(
+    State(state): State<RelayAppState>,
+    AxumPath(code_id): AxumPath<String>,
+    Json(req): Json<ApproveTypedCodeSessionRequest>,
+) -> Response {
+    let approval = match validate_approval(req.approval, state.max_blob_bytes) {
+        Ok(approval) => approval,
+        Err(response) => return *response,
+    };
+    let channel_id = approval.channel_id.clone();
+
+    let initial_seq = {
+        let Ok(mut guard) = state.qr_hub.sessions.lock() else {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock_error",
+                "error interno",
+            );
+        };
+        QrSyncHub::purge_expired(&mut guard);
+        let Some((session_id, entry, token_hash)) = find_typed_code(&mut guard, &code_id) else {
+            return typed_code_not_found_response();
+        };
+        if !verify_typed_code_approval_token(&req.approval_token_b64, &token_hash) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "invalid_approval_token",
+                "el código no corresponde a esta sesión",
+            );
+        }
+        if entry.xwing_pubkey.is_none() {
+            return json_error(
+                StatusCode::CONFLICT,
+                "typed_code_already_used",
+                "este código ya se ha usado",
+            );
+        }
+        match accept_approval(&state.qr_hub, &session_id, entry, approval) {
+            Ok(seq) => seq,
+            Err(err) => return sync_store_error_response(err),
+        }
+    };
+
+    // El identificador largo no se devuelve: solo lo conoce el navegador.
+    (
+        StatusCode::OK,
+        Json(ApproveQrSessionResponse {
+            session_id: code_id,
+            channel_id,
             initial_seq,
         }),
     )
