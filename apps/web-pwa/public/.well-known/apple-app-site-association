@@ -1,0 +1,10 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["M67Z86T2VX.es.cocinametu.app"],
+        "components": [{ "/": "/b/*", "comment": "Invitaciones a buzones" }]
+      }
+    ]
+  }
+}

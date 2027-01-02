@@ -444,6 +444,10 @@ async fn serve_file_response(path: &Path) -> Response {
 }
 
 fn guess_mime_type(path: &Path) -> &'static str {
+    // Apple pide este archivo sin extensión y como JSON.
+    if path.ends_with(".well-known/apple-app-site-association") {
+        return "application/json";
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())

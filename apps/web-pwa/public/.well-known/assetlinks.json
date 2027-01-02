@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "es.cocinametu.app",
+      "sha256_cert_fingerprints": [
+        "8A:71:04:EF:57:89:F8:B0:3C:A6:E9:10:16:70:14:4B:F4:F2:87:9E:B0:85:BC:B1:F2:DD:56:04:F7:6B:61:2E"
+      ]
+    }
+  }
+]

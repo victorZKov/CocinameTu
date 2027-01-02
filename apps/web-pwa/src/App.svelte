@@ -13,13 +13,15 @@
   import PublicLandingView from './routes/PublicLandingView.svelte';
   import PublicMailboxSubmitView from './routes/PublicMailboxSubmitView.svelte';
   import PublicShareViewerView from './routes/PublicShareViewerView.svelte';
+  import SpaceInviteView from './routes/SpaceInviteView.svelte';
   import TechnicalView from './routes/TechnicalView.svelte';
   import { WasmPwaBackend, type WebVaultState } from './wasmBackend.js';
 
   type Route =
     | { kind: 'landing' | 'app' | 'technical' | 'privacy' | 'legal' | 'invalid' }
     | { kind: 'share'; shareId: string; fragmentHash: string }
-    | { kind: 'mailbox'; boxId: string; fragmentHash: string };
+    | { kind: 'mailbox'; boxId: string; fragmentHash: string }
+    | { kind: 'space'; spaceId: string; fragmentHash: string };
 
   const backend = new WasmPwaBackend();
 
@@ -27,6 +29,7 @@
     landing: 'CocinameTu · Las recetas de tu familia, siempre a mano',
     technical: 'Información técnica · CocinameTu',
     mailbox: 'Envía tu receta al libro familiar · CocinameTu',
+    space: 'Te han invitado a un buzón de recetas · CocinameTu',
     privacy: 'Privacidad · CocinameTu',
     legal: 'Aviso legal · CocinameTu',
     share: 'Te han enviado una receta · CocinameTu',
@@ -60,6 +63,12 @@
       const boxId = safeDecodeSegment(mailbox[1]);
       if (!boxId) return { kind: 'invalid' };
       return { kind: 'mailbox', boxId, fragmentHash: hash };
+    }
+    const space = /^\/b\/([^/]+)\/?$/.exec(pathname);
+    if (space?.[1]) {
+      const spaceId = safeDecodeSegment(space[1]);
+      if (!spaceId) return { kind: 'invalid' };
+      return { kind: 'space', spaceId, fragmentHash: hash };
     }
     return { kind: 'landing' };
   }
@@ -354,6 +363,8 @@
     fragmentHash={route.fragmentHash}
     onGo={go}
   />
+{:else if route.kind === 'space'}
+  <SpaceInviteView spaceId={route.spaceId} fragmentHash={route.fragmentHash} onGo={go} />
 {:else if route.kind === 'technical'}
   <TechnicalView onGo={go} />
 {:else if route.kind === 'privacy' || route.kind === 'legal'}
