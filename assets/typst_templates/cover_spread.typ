@@ -7,7 +7,7 @@
 #let cream = rgb("#FAF8F5")
 #let card = rgb("#FFFDF9")
 #let tangerine = rgb("#FF6B35")
-#let berry = rgb("#E83F6F")
+#let berry-ink = rgb("#B8214F")
 #let mint-soft = rgb("#EBF9F3")
 #let saffron-soft = rgb("#FFF9E6")
 #let border-warm = rgb("#E6DFD5")
@@ -84,7 +84,7 @@
     #if cover.spine_width_mm >= 4.5 [
       #align(center + horizon)[
         #rotate(90deg, reflow: true)[
-          #text(size: 8.5pt, weight: "bold", fill: rgb("#FFFFFF"))[
+          #text(size: 8.5pt, weight: "bold", fill: ink)[
             #cover.title
           ]
         ]
@@ -109,7 +109,7 @@
     )[
       #align(center + top)[
         #box(inset: (x: 9pt, y: 4pt), radius: 99pt, fill: saffron-soft)[
-          #text(size: 8.5pt, weight: "bold", fill: berry)[#cover.binding_label]
+          #text(size: 8.5pt, weight: "bold", fill: berry-ink)[#cover.binding_label]
         ]
       ]
       #align(center + horizon)[
