@@ -970,7 +970,10 @@ export class WasmPwaBackend implements RecetarioBackend {
     try {
       return JSON.parse(wasm_parse_capture_draft(rawOcrText, CATALOG_JSON)) as ParsedRecipeDraft;
     } catch (err) {
-      throw wasmFailure(err, 'No se ha podido interpretar el texto de la receta.');
+      throw wasmFailure(
+        err,
+        'No encontramos los ingredientes ni los pasos. Escribe «Ingredientes» antes de la lista y «Preparación» antes de los pasos.',
+      );
     }
   }
 

@@ -43,7 +43,7 @@
     paste: { title: 'Pegar texto', hint: 'Si la tienes copiada de otro sitio', icon: 'paste' },
   };
   const NOT_UNDERSTOOD =
-    'No distinguimos los ingredientes o los pasos. Revisa el texto y prueba otra vez.';
+    'No encontramos los ingredientes ni los pasos. Escribe «Ingredientes» antes de la lista y «Preparación» antes de los pasos.';
   const WRITE_STEPS = 5;
 
   let text = $state('');
@@ -155,7 +155,10 @@
     if (way === 'write') {
       // Tras las preguntas viene el repaso.
       if (step < WRITE_STEPS) onGo('write', step + 1);
-      else void save(NOT_UNDERSTOOD, () => backend.saveWrittenRecipe(written, null));
+      else
+        void save('No se ha podido guardar. Revisa el nombre, los ingredientes y los pasos.', () =>
+          backend.saveWrittenRecipe(written, null),
+        );
     } else if (way === 'web') {
       void previewParsed('No hemos encontrado una receta en esa página.', () =>
         backend.parseHtml(address.trim()),
