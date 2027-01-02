@@ -52,6 +52,11 @@ class SetWakeLockArgs {
 }
 
 @InvokeArg
+class SetPrivacyScreenArgs {
+    var enabled: Boolean = false
+}
+
+@InvokeArg
 class ShareTextArgs {
     var text: String = ""
 }
@@ -187,6 +192,26 @@ class MobileSecurityPlugin(private val activity: Activity) : Plugin(activity) {
             val ret = JSObject()
             ret.put("enabled", args.enabled)
             invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun setPrivacyScreen(invoke: Invoke) {
+        val args = invoke.parseArgs(SetPrivacyScreenArgs::class.java)
+        activity.runOnUiThread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    activity.setRecentsScreenshotEnabled(!args.enabled)
+                } else if (args.enabled) {
+                    // Antes de Android 13 la única forma impide también las capturas de pantalla.
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                invoke.resolve()
+            } catch (e: Exception) {
+                invoke.reject("privacy_screen_failed: ${e.javaClass.simpleName}")
+            }
         }
     }
 

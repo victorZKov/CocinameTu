@@ -111,6 +111,13 @@ fn identify(app: &AppHandle, title: &str) -> Result<(), TauriBoundaryError> {
         .map_err(|_| message_error("not_identified", "No te hemos reconocido. Prueba otra vez."))
 }
 
+/// Con la identificación activada, las recetas tampoco deben verse en el selector de aplicaciones.
+pub(crate) fn apply_privacy_screen(app: &AppHandle, enabled: bool) {
+    if let Err(err) = app.mobile_security().set_privacy_screen(enabled) {
+        eprintln!("cubierta del selector de aplicaciones: {err}");
+    }
+}
+
 #[tauri::command(async)]
 pub fn cmd_setup(
     app: AppHandle,
@@ -152,7 +159,9 @@ pub fn cmd_set_lock(
             "Dejar de proteger tus recetas"
         },
     )?;
-    store.change(|choices| choices.lock = enabled)
+    store.change(|choices| choices.lock = enabled)?;
+    apply_privacy_screen(&app, enabled);
+    Ok(())
 }
 
 #[tauri::command(async)]

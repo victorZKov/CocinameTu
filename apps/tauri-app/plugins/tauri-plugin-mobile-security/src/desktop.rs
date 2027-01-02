@@ -27,6 +27,11 @@ impl<R: Runtime> MobileSecurity<R> {
         }
     }
 
+    /// En el ordenador no se tapa nada.
+    pub fn set_privacy_screen(&self, _enabled: bool) -> Result<(), MobileSecurityError> {
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<SecurityStatus, MobileSecurityError> {
         Ok(SecurityStatus {
             biometrics_available: false,

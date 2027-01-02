@@ -30,6 +30,10 @@ struct SetWakeLockArgs: Decodable {
     let enabled: Bool
 }
 
+struct SetPrivacyScreenArgs: Decodable {
+    let enabled: Bool
+}
+
 struct ShareTextArgs: Decodable {
     let text: String
 }
@@ -40,6 +44,10 @@ struct ShareFileArgs: Decodable {
 }
 
 final class MobileSecurityPlugin: Plugin {
+    private lazy var privacyCover = PrivacyCover { [weak self] in
+        self?.manager.viewController?.view.window
+    }
+
     @objc public func status(_ invoke: Invoke) {
         let context = LAContext()
         var error: NSError?
@@ -133,6 +141,14 @@ final class MobileSecurityPlugin: Plugin {
         DispatchQueue.main.async {
             UIApplication.shared.isIdleTimerDisabled = args.enabled
             invoke.resolve(["enabled": args.enabled])
+        }
+    }
+
+    @objc public func setPrivacyScreen(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(SetPrivacyScreenArgs.self)
+        DispatchQueue.main.async {
+            self.privacyCover.setEnabled(args.enabled)
+            invoke.resolve()
         }
     }
 

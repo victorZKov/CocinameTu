@@ -52,6 +52,11 @@ struct SetWakeLockArgs {
 }
 
 #[derive(Debug, Serialize)]
+struct SetPrivacyScreenArgs {
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct ShareTextArgs<'a> {
     text: &'a str,
 }
@@ -150,6 +155,13 @@ impl<R: Runtime> MobileSecurity<R> {
     pub fn set_wake_lock(&self, enabled: bool) -> Result<WakeLockState, MobileSecurityError> {
         self.0
             .run_mobile_plugin("setWakeLock", SetWakeLockArgs { enabled })
+            .map_err(|e| map_security_bridge_err(&e.to_string()))
+    }
+
+    /// Tapa el contenido en la imagen que el sistema enseña en el selector de aplicaciones.
+    pub fn set_privacy_screen(&self, enabled: bool) -> Result<(), MobileSecurityError> {
+        self.0
+            .run_mobile_plugin::<()>("setPrivacyScreen", SetPrivacyScreenArgs { enabled })
             .map_err(|e| map_security_bridge_err(&e.to_string()))
     }
 

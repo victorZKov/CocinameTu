@@ -407,9 +407,17 @@ pub fn try_run() -> tauri::Result<()> {
             if !choices.is_done() {
                 state.remove_untouched_examples()?;
             }
-            state.set_locked(choices.is_locked_at_start());
+            let lock = choices.is_locked_at_start();
+            state.set_locked(lock);
             app.manage(choices);
             app.manage(state);
+            if lock {
+                // Fuera del hilo principal: preguntar al plugin desde él bloquea la aplicación en iOS.
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    setup::apply_privacy_screen(&handle, true);
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
