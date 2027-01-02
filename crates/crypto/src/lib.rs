@@ -5,6 +5,7 @@
 
 pub mod qr_pairing;
 pub mod sharing;
+pub mod typed_code;
 pub mod zstd_codec;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -34,10 +35,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub use qr_pairing::{
     accept_sync_delta, approve_qr_session_from_mobile, build_qr_pairing_uri,
     encode_qr_svg_geometry, open_sync_delta, parse_qr_pairing_uri, render_qr_code_svg,
-    seal_sync_delta, verify_revoke_secret, verify_sync_channel_token, AcceptedSyncDelta,
-    MobileQrApprovalBundle, ParsedQrPairingUri, QrPairingSecret, QrSvgGeometry,
-    QrWebEphemeralSession, SyncChannelKey, SyncDeltaPayloadV1, SyncSender, VerifiedWebSyncChannel,
-    QR_PAIRING_SECRET_BYTES, QR_PAIRING_URI_PREFIX,
+    seal_sync_delta, verify_revoke_secret, verify_sync_channel_token,
+    verify_typed_code_approval_token, AcceptedSyncDelta, MobileQrApprovalBundle, PairingMethod,
+    ParsedQrPairingUri, QrPairingSecret, QrSvgGeometry, QrWebEphemeralSession, SyncChannelKey,
+    SyncDeltaPayloadV1, SyncSender, VerifiedWebSyncChannel, QR_PAIRING_SECRET_BYTES,
+    QR_PAIRING_URI_PREFIX,
 };
 pub use recetario_domain::{ShareBundleV1, SharedRecipeEntry, SHARE_BUNDLE_VERSION_V1};
 pub use sharing::{
@@ -47,6 +49,10 @@ pub use sharing::{
     OfflineQrEncoded, ParsedShareLink, SealedShareBundleV1, SharedPackView, SharedRecipeView,
     COCINA_ENCRYPTED_MAGIC, COCINA_MIME_TYPE, COCINA_PLAIN_MAGIC, MAX_OFFLINE_QR_BYTES,
     OFFLINE_QR_PREFIX,
+};
+pub use typed_code::{
+    generate_typed_code_session_id, is_typed_code_session_id, TypedCodeWebSession,
+    TypedCodeWebSetup, TypedPairingCode, TYPED_CODE_CHARS, TYPED_CODE_SESSION_CHARS,
 };
 pub use zstd_codec::{
     compress_zstd, compress_zstd_pure_rust, compress_zstd_with_level, decompress_zstd_bounded,
@@ -103,6 +109,12 @@ pub enum CryptoError {
 
     #[error("URI de emparejamiento QR inválida: {0}")]
     InvalidQrPairingUri(String),
+
+    #[error("el código de emparejamiento tiene {expected} caracteres y se han escrito {actual}")]
+    TypedCodeInvalidLength { expected: usize, actual: usize },
+
+    #[error("el código de emparejamiento no usa el carácter '{character}'")]
+    TypedCodeInvalidCharacter { character: char },
 
     #[error("la aprobación recibida no se ha creado a partir de este código QR")]
     QrPairingSecretMismatch,

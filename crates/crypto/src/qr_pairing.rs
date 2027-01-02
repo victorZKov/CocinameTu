@@ -23,16 +23,64 @@ pub const QR_PAIRING_SECRET_BYTES: usize = 16;
 const QR_APPROVAL_MAGIC_V2: &[u8; 8] = b"CMTQRP02";
 const QR_APPROVAL_KEY_CONTEXT: &str = "cocinametu qr pairing v2 approval key";
 const QR_APPROVAL_AAD_DOMAIN: &[u8] = b"cocinametu-qr-approval-v2|";
+/// Constantes del emparejamiento con código escrito. Son distintas de las del QR: un sobre, una
+/// clave o una firma de una vía no sirven en la otra.
+const TYPED_CODE_TRANSCRIPT_DOMAIN: &[u8] = b"cocinametu-typed-code-pair-v1|";
+const TYPED_CODE_APPROVAL_MAGIC: &[u8; 8] = b"CMTTCP01";
+const TYPED_CODE_APPROVAL_KEY_CONTEXT: &str = "cocinametu typed code pairing v1 approval key";
+const TYPED_CODE_APPROVAL_AAD_DOMAIN: &[u8] = b"cocinametu-typed-code-approval-v1|";
+const TYPED_CODE_RELAY_TOKEN_CONTEXT: &str =
+    "cocinametu typed code pairing v1 relay approval token";
 /// Contexto de derivación del token de canal. Es distinto del de cualquier clave de cifrado, de
 /// modo que el token no sirve para descifrar ni para obtener `K_sync`.
 const SYNC_CHANNEL_TOKEN_CONTEXT: &str = "cocinametu sync channel v1 relay token";
 const AEAD_TAG_BYTES: usize = 16;
 
-/// Secreto aleatorio de 128 bits que el navegador genera para cada sesión QR.
+/// Vía por la que el móvil ha obtenido el secreto de emparejamiento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingMethod {
+    /// Foto del código QR, que lleva el secreto y el hash de la clave pública.
+    Qr,
+    /// Código escrito a mano ([`crate::typed_code`]).
+    TypedCode,
+}
+
+impl PairingMethod {
+    const fn approval_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Qr => QR_APPROVAL_MAGIC_V2,
+            Self::TypedCode => TYPED_CODE_APPROVAL_MAGIC,
+        }
+    }
+
+    const fn approval_key_context(self) -> &'static str {
+        match self {
+            Self::Qr => QR_APPROVAL_KEY_CONTEXT,
+            Self::TypedCode => TYPED_CODE_APPROVAL_KEY_CONTEXT,
+        }
+    }
+
+    const fn approval_aad_domain(self) -> &'static [u8] {
+        match self {
+            Self::Qr => QR_APPROVAL_AAD_DOMAIN,
+            Self::TypedCode => TYPED_CODE_APPROVAL_AAD_DOMAIN,
+        }
+    }
+
+    const fn transcript_domain(self) -> &'static [u8] {
+        match self {
+            Self::Qr => QR_TRANSCRIPT_DOMAIN,
+            Self::TypedCode => TYPED_CODE_TRANSCRIPT_DOMAIN,
+        }
+    }
+}
+
+/// Secreto de 128 bits de una sesión de emparejamiento.
 ///
-/// Solo se transmite por la pantalla, dentro del QR: el navegador no lo envía en ninguna petición y
-/// el relay no lo ve. El móvil cifra con él su aprobación, de modo que el navegador solo acepta la
-/// aprobación de quien ha leído el QR.
+/// Con el QR es aleatorio y solo se transmite por la pantalla, dentro del QR: el navegador no lo
+/// envía en ninguna petición y el relay no lo ve. Con el código escrito lo derivan los dos extremos
+/// del código ([`crate::typed_code`]). El móvil cifra con él su aprobación, de modo que el navegador
+/// solo acepta la aprobación de quien ha leído la pantalla.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct QrPairingSecret([u8; QR_PAIRING_SECRET_BYTES]);
 
@@ -41,6 +89,10 @@ impl QrPairingSecret {
         let mut raw = [0_u8; QR_PAIRING_SECRET_BYTES];
         fill_random_bytes(&mut raw)?;
         Ok(Self(raw))
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; QR_PAIRING_SECRET_BYTES]) -> Self {
+        Self(bytes)
     }
 
     pub fn from_base64url(s: &str) -> Result<Self, CryptoError> {
@@ -65,8 +117,18 @@ impl QrPairingSecret {
     }
 
     /// Clave AEAD del sobre de aprobación, derivada del secreto con `BLAKE3 derive_key`.
-    fn approval_key(&self) -> zeroize::Zeroizing<[u8; SYMMETRIC_KEY_BYTES]> {
-        zeroize::Zeroizing::new(blake3::derive_key(QR_APPROVAL_KEY_CONTEXT, &self.0))
+    fn approval_key(&self, method: PairingMethod) -> zeroize::Zeroizing<[u8; SYMMETRIC_KEY_BYTES]> {
+        zeroize::Zeroizing::new(blake3::derive_key(method.approval_key_context(), &self.0))
+    }
+
+    /// Token con el que el móvil demuestra al relay que conoce el código escrito completo. No sirve
+    /// para obtener el secreto ni la clave del sobre.
+    fn relay_approval_token(&self) -> zeroize::Zeroizing<[u8; BLAKE3_HASH_BYTES]> {
+        zeroize::Zeroizing::new(blake3::derive_key(TYPED_CODE_RELAY_TOKEN_CONTEXT, &self.0))
+    }
+
+    pub(crate) fn relay_approval_token_hash_b64(&self) -> String {
+        encode_base64url(&blake3_256(self.relay_approval_token().as_ref()))
     }
 }
 
@@ -77,10 +139,10 @@ impl std::fmt::Debug for QrPairingSecret {
 }
 
 /// Datos autenticados del sobre de aprobación: lo atan a la sesión y a la clave pública del navegador.
-fn approval_aad(session_id: &str, pk_hash_b64: &str) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(QR_APPROVAL_AAD_DOMAIN.len() + session_id.len() + pk_hash_b64.len() + 1);
-    out.extend_from_slice(QR_APPROVAL_AAD_DOMAIN);
+fn approval_aad(method: PairingMethod, session_id: &str, pk_hash_b64: &str) -> Vec<u8> {
+    let domain = method.approval_aad_domain();
+    let mut out = Vec::with_capacity(domain.len() + session_id.len() + pk_hash_b64.len() + 1);
+    out.extend_from_slice(domain);
     out.extend_from_slice(session_id.as_bytes());
     out.push(b'|');
     out.extend_from_slice(pk_hash_b64.as_bytes());
@@ -153,7 +215,8 @@ impl SyncChannelKey {
     }
 }
 
-/// URI de emparejamiento QR parseada y validada antes de contactar con el relay.
+/// Sesión que el móvil va a aprobar: una URI de QR parseada y validada, o un código escrito ya
+/// unido a la clave pública ([`crate::TypedPairingCode::bind_to_public_key`]).
 ///
 /// `pairing_secret` no debe salir del dispositivo que ha leído el QR: no se serializa ni se envía
 /// al relay.
@@ -163,6 +226,7 @@ pub struct ParsedQrPairingUri {
     pub pk_hash_b64: String,
     pub expected_pk_hash: [u8; BLAKE3_HASH_BYTES],
     pub pairing_secret: QrPairingSecret,
+    pub method: PairingMethod,
 }
 
 /// Construye el payload QR compacto
@@ -248,6 +312,7 @@ pub fn parse_qr_pairing_uri(uri: &str) -> Result<ParsedQrPairingUri, CryptoError
         pk_hash_b64: hash_str,
         expected_pk_hash,
         pairing_secret: pairing_secret?,
+        method: PairingMethod::Qr,
     })
 }
 
@@ -307,11 +372,17 @@ struct QrHandshakeInner {
     pairing_signature: HybridSignature,
 }
 
-fn pairing_transcript_bytes(session_id: &str, pk_hash_b64: &str, channel_id: &str) -> Vec<u8> {
+fn pairing_transcript_bytes(
+    method: PairingMethod,
+    session_id: &str,
+    pk_hash_b64: &str,
+    channel_id: &str,
+) -> Vec<u8> {
+    let domain = method.transcript_domain();
     let mut out = Vec::with_capacity(
-        QR_TRANSCRIPT_DOMAIN.len() + session_id.len() + pk_hash_b64.len() + channel_id.len() + 2,
+        domain.len() + session_id.len() + pk_hash_b64.len() + channel_id.len() + 2,
     );
-    out.extend_from_slice(QR_TRANSCRIPT_DOMAIN);
+    out.extend_from_slice(domain);
     out.extend_from_slice(session_id.as_bytes());
     out.push(b'|');
     out.extend_from_slice(pk_hash_b64.as_bytes());
@@ -327,6 +398,7 @@ pub struct QrWebEphemeralSession {
     xwing_kp: MailboxKeypair,
     pk_hash_b64: String,
     pairing_secret: QrPairingSecret,
+    method: PairingMethod,
 }
 
 /// Canal E2EE establecido en el navegador tras abrir una aprobación cifrada con el secreto del QR.
@@ -346,15 +418,32 @@ pub struct VerifiedWebSyncChannel {
 
 impl QrWebEphemeralSession {
     pub fn generate(session_id: String) -> Result<Self, CryptoError> {
-        let xwing_kp = MailboxKeypair::generate()?;
+        Ok(Self::from_parts(
+            session_id,
+            MailboxKeypair::generate()?,
+            QrPairingSecret::generate()?,
+            PairingMethod::Qr,
+        ))
+    }
+
+    pub(crate) fn from_parts(
+        session_id: String,
+        xwing_kp: MailboxKeypair,
+        pairing_secret: QrPairingSecret,
+        method: PairingMethod,
+    ) -> Self {
         let pk_hash_b64 = xwing_kp.public_key_fingerprint_b64();
-        let pairing_secret = QrPairingSecret::generate()?;
-        Ok(Self {
+        Self {
             session_id,
             xwing_kp,
             pk_hash_b64,
             pairing_secret,
-        })
+            method,
+        }
+    }
+
+    pub(crate) const fn pairing_secret(&self) -> &QrPairingSecret {
+        &self.pairing_secret
     }
 
     pub fn session_id(&self) -> &str {
@@ -392,21 +481,22 @@ impl QrWebEphemeralSession {
         let mut envelope = self
             .xwing_kp
             .open_item(&self.session_id, sealed_handshake)?;
-        let header_len = QR_APPROVAL_MAGIC_V2.len() + XCHACHA20_NONCE_BYTES;
-        if envelope.get(..QR_APPROVAL_MAGIC_V2.len()) != Some(QR_APPROVAL_MAGIC_V2.as_slice())
+        let magic = self.method.approval_magic();
+        let header_len = magic.len() + XCHACHA20_NONCE_BYTES;
+        if envelope.get(..magic.len()) != Some(magic.as_slice())
             || envelope.len() < header_len + AEAD_TAG_BYTES
         {
             envelope.zeroize();
             return Err(CryptoError::UnsupportedQrPairingVersion);
         }
-        let (nonce, ct) = envelope[QR_APPROVAL_MAGIC_V2.len()..].split_at(XCHACHA20_NONCE_BYTES);
-        let approval_key = self.pairing_secret.approval_key();
+        let (nonce, ct) = envelope[magic.len()..].split_at(XCHACHA20_NONCE_BYTES);
+        let approval_key = self.pairing_secret.approval_key(self.method);
         let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(approval_key.as_ref()));
         let opened = cipher.decrypt(
             XNonce::from_slice(nonce),
             Payload {
                 msg: ct,
-                aad: &approval_aad(&self.session_id, &self.pk_hash_b64),
+                aad: &approval_aad(self.method, &self.session_id, &self.pk_hash_b64),
             },
         );
         envelope.zeroize();
@@ -415,8 +505,12 @@ impl QrWebEphemeralSession {
         plain.zeroize();
 
         let mut inner = parsed_res.map_err(|e| CryptoError::Serialization(e.to_string()))?;
-        let transcript =
-            pairing_transcript_bytes(&self.session_id, &self.pk_hash_b64, &inner.channel_id);
+        let transcript = pairing_transcript_bytes(
+            self.method,
+            &self.session_id,
+            &self.pk_hash_b64,
+            &inner.channel_id,
+        );
         inner
             .mobile_verifying_key
             .verify(&transcript, &inner.pairing_signature)?;
@@ -443,6 +537,24 @@ pub struct MobileQrApprovalBundle {
     /// `base64url(BLAKE3(token de canal))`, para `sync_token_hash_b64` de la aprobación.
     pub sync_token_hash_b64: String,
     pub sealed_handshake: Vec<u8>,
+    /// Token que el relay exige para aceptar la aprobación de un código escrito. `None` con el QR.
+    pub relay_approval_token_b64: Option<zeroize::Zeroizing<String>>,
+}
+
+/// Comprueba que `fetched_pk_web` es una clave pública `X-Wing` válida y devuelve su `BLAKE3`.
+pub(crate) fn parse_pairing_public_key(
+    fetched_pk_web: &[u8],
+) -> Result<[u8; BLAKE3_HASH_BYTES], CryptoError> {
+    if fetched_pk_web.len() != XWING_PUBLIC_KEY_BYTES {
+        return Err(CryptoError::InvalidLength {
+            item: "qr_xwing_pk_web".to_string(),
+            expected: XWING_PUBLIC_KEY_BYTES,
+            actual: fetched_pk_web.len(),
+        });
+    }
+    let _ = XWingEncapsulationKey::try_from(fetched_pk_web)
+        .map_err(|_| CryptoError::InvalidXWingMaterial)?;
+    Ok(blake3_256(fetched_pk_web))
 }
 
 /// Verifica en tiempo constante `BLAKE3(fetched_pk_web) == h`, genera `K_sync` (256 bits) y secreto de revocación,
@@ -480,8 +592,13 @@ pub fn approve_qr_session_from_mobile(
     let revoke_secret_b64 = zeroize::Zeroizing::new(encode_base64url(&revoke_raw));
     revoke_raw.zeroize();
 
-    let transcript =
-        pairing_transcript_bytes(&parsed_qr.session_id, &parsed_qr.pk_hash_b64, channel_id);
+    let method = parsed_qr.method;
+    let transcript = pairing_transcript_bytes(
+        method,
+        &parsed_qr.session_id,
+        &parsed_qr.pk_hash_b64,
+        channel_id,
+    );
     let pairing_signature = mobile_signing_kp.sign(&transcript);
     let mobile_verifying_key = mobile_signing_kp.verifying_key();
 
@@ -501,21 +618,21 @@ pub fn approve_qr_session_from_mobile(
     // la clave. El relay conoce `session_id` y `pk_web`, pero no puede producir este cifrado.
     let mut nonce = [0_u8; XCHACHA20_NONCE_BYTES];
     fill_random_bytes(&mut nonce)?;
-    let approval_key = parsed_qr.pairing_secret.approval_key();
+    let approval_key = parsed_qr.pairing_secret.approval_key(method);
     let cipher = XChaCha20Poly1305::new(AeadKey::from_slice(approval_key.as_ref()));
     let encrypted = cipher.encrypt(
         XNonce::from_slice(&nonce),
         Payload {
             msg: &inner_bytes,
-            aad: &approval_aad(&parsed_qr.session_id, &parsed_qr.pk_hash_b64),
+            aad: &approval_aad(method, &parsed_qr.session_id, &parsed_qr.pk_hash_b64),
         },
     );
     inner_bytes.zeroize();
     let ct = encrypted.map_err(|_| CryptoError::AeadAuthenticationFailed)?;
 
-    let mut envelope =
-        Vec::with_capacity(QR_APPROVAL_MAGIC_V2.len() + XCHACHA20_NONCE_BYTES + ct.len());
-    envelope.extend_from_slice(QR_APPROVAL_MAGIC_V2);
+    let magic = method.approval_magic();
+    let mut envelope = Vec::with_capacity(magic.len() + XCHACHA20_NONCE_BYTES + ct.len());
+    envelope.extend_from_slice(magic);
     envelope.extend_from_slice(&nonce);
     envelope.extend_from_slice(&ct);
 
@@ -527,6 +644,12 @@ pub fn approve_qr_session_from_mobile(
     )?;
 
     let sync_token_hash_b64 = sync_key.channel_token_hash_b64(channel_id);
+    let relay_approval_token_b64 = match method {
+        PairingMethod::Qr => None,
+        PairingMethod::TypedCode => Some(zeroize::Zeroizing::new(encode_base64url(
+            parsed_qr.pairing_secret.relay_approval_token().as_ref(),
+        ))),
+    };
 
     Ok(MobileQrApprovalBundle {
         channel_id: channel_id.to_string(),
@@ -535,6 +658,7 @@ pub fn approve_qr_session_from_mobile(
         revoke_token_hash_b64,
         sync_token_hash_b64,
         sealed_handshake,
+        relay_approval_token_b64,
     })
 }
 
@@ -546,6 +670,12 @@ pub fn verify_revoke_secret(revoke_secret_b64: &str, expected_hash_b64: &str) ->
 /// Verifica en tiempo constante un `X-Sync-Token` recibido contra el `sync_token_hash_b64`
 /// registrado al aprobar la vinculación.
 pub fn verify_sync_channel_token(token_b64: &str, expected_hash_b64: &str) -> bool {
+    secret_matches_blake3_hash(token_b64, expected_hash_b64)
+}
+
+/// Verifica en tiempo constante el token con el que el móvil aprueba un código escrito contra el
+/// hash que registró el navegador.
+pub fn verify_typed_code_approval_token(token_b64: &str, expected_hash_b64: &str) -> bool {
     secret_matches_blake3_hash(token_b64, expected_hash_b64)
 }
 
