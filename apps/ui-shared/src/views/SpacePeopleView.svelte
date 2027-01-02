@@ -119,7 +119,7 @@
     <ConfirmDialog
       open={asking === 'remove'}
       question="¿Sacar a {target.name} de {space.name}?"
-      detail="Dejará de ver las recetas del buzón. Las que puso se quedan, y conserva las copias que guardó. Para volver necesitará otra invitación."
+      detail="Dejará de ver las recetas del buzón. Las que puso se quedan, y conserva las copias que guardó. Si quiere volver, tendrá que pedir entrar otra vez."
       yes="Sí, sacar"
       no="No, que se quede"
       onYes={() => void remove(target)}

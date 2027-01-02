@@ -1,6 +1,6 @@
 # Publicar CocinameTu en App Store y Google Play
 
-Textos de las fichas, respuestas a los cuestionarios y pasos. Identificador en las dos tiendas: `es.cocinametu.app`. Versión: `1.0.3`. Empresa: Kovimatic Limited.
+Textos de las fichas, respuestas a los cuestionarios y pasos. Identificador en las dos tiendas: `es.cocinametu.app`. Versión: `1.1.0`. Empresa: Kovimatic Limited.
 
 Las respuestas salen del código y de `apps/ui-shared/src/components/PrivacyText.svelte`. Si cambia lo que se guarda o se envía, hay que cambiar también las respuestas y la ficha.
 
@@ -39,6 +39,9 @@ Un paso en cada pantalla, con letra grande y un reloj que avisa. Di cuántos com
 ENVÍALA A QUIEN TE LA PIDE
 Por WhatsApp o por correo. Quien la recibe la abre sin instalar nada.
 
+UN BUZÓN PARA CADA FAMILIA
+Crea un buzón, invita a los tuyos y juntad ahí vuestras recetas. Tú decides quién entra.
+
 HAZ UN LIBRO
 Elige las recetas, la tapa y la dedicatoria. La aplicación prepara el archivo para que lo lleves a una imprenta.
 
@@ -50,10 +53,10 @@ El dictado necesita un móvil reciente. Si el tuyo no puede, no verás el botón
 Las cantidades, los tiempos y los valores nutricionales se calculan de forma automática y pueden tener errores. Si tienes alergias, comprueba siempre los ingredientes.
 ```
 
-### Novedades de la versión 1.0.3
+### Novedades de la versión 1.1.0
 
 ```
-Primera versión: dicta, fotografía o escribe tus recetas, cocínalas paso a paso, envíalas y haz un libro con ellas.
+Primera versión: dicta, fotografía o escribe tus recetas, cocínalas paso a paso, júntalas en un buzón con tu familia y haz un libro con ellas.
 ```
 
 ## Apple
@@ -63,7 +66,7 @@ Primera versión: dicta, fotografía o escribe tus recetas, cocínalas paso a pa
 Respuesta propuesta: **no se recopilan datos**.
 
 - Recetas, fotos y voz se quedan en el móvil.
-- La receta que se envía y la copia para el ordenador pasan por el servidor cifradas, con una clave que el servidor no tiene.
+- La receta que se envía, los buzones y la copia para el ordenador pasan por el servidor cifradas, con una clave que el servidor no tiene.
 - La dirección IP queda en el registro del servidor para que funcione y para frenar ataques. No se usa para identificar, seguir ni situar a nadie.
 
 `PrivacyInfo.xcprivacy` declara las fechas de archivos (`C617.1`), el espacio en disco (`E174.1`, lo usa SQLite) y el tiempo desde el arranque (`35F9.1`).
@@ -78,7 +81,9 @@ La app usa cifrado propio del programa, además del que trae el sistema: XChaCha
 
 ### Clasificación por edades
 
-Todo «Ninguno» o «No»: violencia, sexo, drogas, apuestas, concursos, publicidad y acceso libre a internet. Las recetas pueden llevar vino o licor como ingrediente: responder «Poco frecuente» en referencias al alcohol. Las recetas se envían por enlace a una persona concreta; no hay muro público, chat ni perfiles.
+Todo «Ninguno» o «No»: violencia, sexo, drogas, apuestas, concursos, publicidad y acceso libre a internet. Las recetas pueden llevar vino o licor como ingrediente: responder «Poco frecuente» en referencias al alcohol. Las recetas se envían por enlace a una persona concreta o se ponen en un buzón privado, al que se entra con invitación y con permiso de una persona encargada. No hay muro público, chat ni perfiles. Una persona encargada puede quitar recetas y sacar a gente.
+
+Pendiente antes de enviar a revisión: las dos tiendas piden que se pueda denunciar el contenido de otras personas, y la app todavía no tiene ese botón.
 
 ### Notas para quien revisa
 
@@ -100,7 +105,7 @@ The app is in Spanish. It has no ads, purchases or tracking.
 
 - ¿Recopila o comparte datos? **No.** Google excluye lo que se procesa solo en el móvil y lo cifrado de extremo a extremo. La dirección IP no se usa para situar ni identificar a nadie.
 - ¿Se cifran los datos en tránsito? **Sí.**
-- ¿Se pueden borrar? No hay cuentas. Un envío se anula desde la receta y caduca a los 90 días.
+- ¿Se pueden borrar? No hay cuentas. Un envío se anula desde la receta y caduca a los 90 días. Una receta de un buzón se quita desde la receta, y al cerrar el buzón se borran todas.
 
 ### Contenido de la aplicación
 
@@ -111,7 +116,7 @@ The app is in Spanish. It has no ads, purchases or tracking.
 | Público | 18 años o más, no dirigida a niños |
 | Noticias, salud, finanzas, administración pública | No |
 | Permisos delicados | Ninguno con formulario propio. Cámara y micrófono se piden al usarlos |
-| Clasificación de contenido | Utilidad. Los usuarios pueden enviarse recetas por enlace; no comparten ubicación |
+| Clasificación de contenido | Utilidad. Los usuarios pueden enviarse recetas por enlace y compartirlas en buzones privados; no comparten ubicación |
 
 ### Firma
 
