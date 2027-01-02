@@ -201,6 +201,11 @@
 
 <div class="page" bind:this={root}>
   <BackHeader {onBack} />
+  <p class="visually-hidden" role="status">
+    {#if busy}
+      {draft ? 'Guardando…' : way === 'photo' && step === 0 ? 'Leyendo la receta…' : 'Un momento…'}
+    {/if}
+  </p>
 
   {#if way === undefined}
     <h1>¿Cómo quieres añadirla?</h1>
@@ -248,9 +253,7 @@
     {:else}
       <h1>Haz una foto a la receta</h1>
       <p class="lead">Con buena luz y que se vea la hoja entera. Nosotros copiamos el texto.</p>
-      <p class={busy ? 'reading' : 'visually-hidden'} role="status">
-        {busy ? 'Leyendo la receta…' : ''}
-      </p>
+      {#if busy}<p class="reading">Leyendo la receta…</p>{/if}
       <label class="btn-pill btn-primary-tangerine main-action photo-button">
         <Icon name="camera" />
         Hacer la foto

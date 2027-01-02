@@ -47,6 +47,7 @@
 <form class="page" novalidate onsubmit={save}>
   <BackHeader {onBack} label="Volver sin cambiar nada" />
   <h1>Corregir la receta</h1>
+  <p class="visually-hidden" role="status">{busy ? 'Guardando…' : ''}</p>
 
   {#if fields}
     <RecipeFields bind:this={form} {backend} {voice} fresh={false} bind:fields bind:dictating />

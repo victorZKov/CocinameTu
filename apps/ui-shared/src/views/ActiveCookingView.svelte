@@ -258,6 +258,7 @@
   </div>
 
   <footer>
+    <p class="visually-hidden" role="status">{cookedBusy ? 'Apuntando…' : ''}</p>
     {#if finished}
       {#if onMarkCooked && !cookedMarked}
         <button

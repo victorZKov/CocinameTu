@@ -76,12 +76,22 @@
   let computers = $state<LinkedBrowserView[]>([]);
   let syncing = $state(false);
   let syncStatus = $state('');
+  /** Los cambios se han pedido con el botón, no al abrir la pantalla. */
+  let askedSync = $state(false);
   let pairingQuestion = $state<{ code: string; ticket: string } | null>(null);
   let canConnect = $derived(
     Boolean(backend.requestWebPairing && backend.pairWebQrSession && backend.readQrPhoto),
   );
   let canRestore = $derived(Boolean(backend.restoreBackup));
   let canManageMailboxes = $derived(Boolean(backend.listMailboxes && backend.pickupMailbox));
+  /** La misma espera que dice el botón pulsado, para quien no ve la pantalla. */
+  let waiting = $derived.by(() => {
+    if (panel === 'copy') return busy ? 'Guardando…' : '';
+    if (panel === 'restore') return busy ? 'Restaurando…' : '';
+    if (panel !== 'computer') return '';
+    if (busy) return 'Conectando…';
+    return syncing && askedSync ? 'Comprobando cambios…' : '';
+  });
 
   $effect(() => {
     void panel;
@@ -133,6 +143,7 @@
   async function syncFromComputers(silentOnEmpty: boolean): Promise<void> {
     if (!backend.pullLinkedBrowsersSync || syncing) return;
     syncing = true;
+    askedSync = !silentOnEmpty;
     error = '';
     try {
       const res = await backend.pullLinkedBrowsersSync();
@@ -624,6 +635,7 @@
     </ul>
   {/if}
 
+  <p class="visually-hidden" role="status">{waiting}</p>
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 </div>
 

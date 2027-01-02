@@ -285,6 +285,7 @@
       {/if}
     </ul>
   {/if}
+  <p class="visually-hidden" role="status">{busy ? 'Haciendo el libro…' : ''}</p>
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 </div>
 
