@@ -50,6 +50,15 @@
 
   let shown = $derived(found ?? recipes);
   let root = $state<HTMLElement>();
+
+  // Nombra el filtro para que el aviso cambie, y se vuelva a leer, al pasar de uno a otro.
+  let result = $derived.by(() => {
+    if (!found) return '';
+    if (found.length === 0) return 'No hemos encontrado ninguna receta así.';
+    const filter = kinds.find((option) => option.query === kind);
+    const count = found.length === 1 ? '1 receta encontrada' : `${found.length} recetas encontradas`;
+    return filter ? `${count} en «${filter.label}»` : count;
+  });
 </script>
 
 <div class="page" bind:this={root}>
@@ -88,6 +97,8 @@
     <p class="error-text" role="alert">{searchError}</p>
   {/if}
 
+  <p class={result ? 'lead' : 'visually-hidden'} role="status">{result}</p>
+
   {#if shown.length > 0}
     <ul class="rows">
       {#each shown as item (item.doc.id)}
@@ -95,7 +106,6 @@
       {/each}
     </ul>
   {:else if recipes.length > 0}
-    <p class="lead" role="status">No hemos encontrado ninguna receta así.</p>
     <button
       type="button"
       class="btn-pill btn-neutral wide"
