@@ -18,11 +18,13 @@
 
   let boxName = $state('');
   let busy = $state(false);
+  let creating = $state(false);
   let pickingBoxId = $state<string | null>(null);
   let error = $state('');
   let mailboxes = $state<CollaborativeMailboxView[]>([]);
   let unreadableByBox = $state<Record<string, MailboxUnreadableItem[]>>({});
   let emptyBoxNotice = $state('');
+  let waiting = $derived(creating ? 'Creando…' : pickingBoxId ? 'Recogiendo…' : '');
 
   async function loadMailboxes(): Promise<void> {
     if (!backend.listMailboxes) return;
@@ -41,8 +43,9 @@
   async function createMailbox(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const clean = boxName.trim();
-    if (!clean || busy || !backend.createCollaborativeMailbox) return;
+    if (clean.length < 3 || busy || !backend.createCollaborativeMailbox) return;
     busy = true;
+    creating = true;
     error = '';
     emptyBoxNotice = '';
     try {
@@ -54,6 +57,7 @@
       error = userMessage(err, 'No se pudo crear el buzón.');
     } finally {
       busy = false;
+      creating = false;
     }
   }
 
@@ -103,7 +107,7 @@
 
   async function discardUnreadable(boxId: string): Promise<void> {
     const items = unreadableByBox[boxId] ?? [];
-    if (!backend.discardMailboxItems || items.length === 0) return;
+    if (busy || !backend.discardMailboxItems || items.length === 0) return;
     busy = true;
     error = '';
     try {
@@ -147,13 +151,15 @@
   <button
     type="submit"
     class="btn-pill btn-primary-tangerine main-action"
-    disabled={busy || boxName.trim().length < 3}
+    aria-disabled={busy || boxName.trim().length < 3}
   >
-    {busy ? 'Creando…' : 'Crear buzón'}
+    {creating ? 'Creando…' : 'Crear buzón'}
   </button>
 </form>
 
-<p class={{ 'visually-hidden': !emptyBoxNotice }} role="status">{emptyBoxNotice}</p>
+<!-- Siempre presente: una región que nace con su texto no se lee. Las esperas no se ven aquí
+     porque ya las dice el botón. -->
+<p class={{ 'visually-hidden': waiting || !emptyBoxNotice }} role="status">{waiting || emptyBoxNotice}</p>
 
 {#if mailboxes.length > 0}
   <h2>Tus buzones familiares</h2>
@@ -169,7 +175,7 @@
           <button
             type="button"
             class="btn-pill btn-primary-tangerine"
-            disabled={pickingBoxId === box.box_id}
+            aria-disabled={pickingBoxId === box.box_id}
             aria-describedby="mailbox-name-{i}"
             onclick={() => void pickup(box.box_id)}
           >
@@ -195,7 +201,7 @@
               <button
                 type="button"
                 class="btn-pill btn-neutral"
-                disabled={busy}
+                aria-disabled={busy}
                 aria-describedby="mailbox-name-{i}"
                 onclick={() => void discardUnreadable(box.box_id)}
               >
@@ -214,6 +220,11 @@
 {/if}
 
 <style>
+  button[aria-disabled='true'] {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
   .mailbox-form {
     display: grid;
     gap: 0.8rem;
