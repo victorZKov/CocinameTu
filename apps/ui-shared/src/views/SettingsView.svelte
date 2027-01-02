@@ -60,6 +60,8 @@
   let busy = $state(false);
   let error = $state('');
   let saved = $state(false);
+  /** La copia completa se recupera por otro camino que la normal. */
+  let savedFull = $state(false);
   let savedPath = $state<string | null>(null);
   let restoreFileName = $state('');
   let restoreBytesB64 = $state('');
@@ -108,6 +110,7 @@
     pairingQuestion = null;
     disconnectQuestion = null;
     saved = false;
+    savedFull = false;
     password = '';
     restoreFileName = '';
     restoreBytesB64 = '';
@@ -283,9 +286,18 @@
     if (!backend.exportEncryptedBackup) return;
     busy = true;
     error = '';
+    savedPath = null;
     try {
       const file = await backend.exportEncryptedBackup(password.trim() ? password : null);
-      await deliverFile(backend, file.filename, file.bytes_b64, 'application/octet-stream');
+      const result = await deliverFile(
+        backend,
+        file.filename,
+        file.bytes_b64,
+        'application/octet-stream',
+      );
+      if (!result.saved) return;
+      savedPath = result.savedPath;
+      savedFull = true;
       saved = true;
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar la copia completa.');
@@ -426,8 +438,10 @@
         <p>Guardada en: <span class="path-text">{savedPath}</span></p>
       {/if}
       <p>
-        Guárdala en un sitio seguro. Para recuperar tus recetas, entra en «Añadir una receta», elige
-        «Me la han enviado» y abre ese archivo.
+        Guárdala en un sitio seguro. Para recuperar tus recetas,
+        {savedFull
+          ? 'entra en «Ajustes», elige «Restaurar una copia» y abre ese archivo.'
+          : 'entra en «Añadir una receta», elige «Me la han enviado» y abre ese archivo.'}
       </p>
       <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
         Listo
@@ -473,8 +487,11 @@
           aria-disabled={busy}
           onclick={() => void saveFullBackup()}
         >
-          Exportar copia completa (.tar.zst)
+          Guardar copia completa (con fotos)
         </button>
+        <p class="lead">
+          Guarda todo lo que hay en la aplicación. Se recupera en «Restaurar una copia».
+        </p>
       {/if}
     {/if}
   {:else if panel === 'restore'}
@@ -488,8 +505,8 @@
     {:else}
       <h1>Restaurar copia de seguridad</h1>
       <p>
-        Al restaurar una copia (<code>.tar.zst</code> o <code>.tar.zst.enc</code>), se sustituirán
-        todas tus recetas y fotos actuales por las de ese archivo.
+        Elige una copia completa. Todas las recetas y fotos que tienes ahora se cambiarán por las de
+        esa copia.
       </p>
       <label class="btn-pill btn-plain wide photo-button">
         {restoreFileName ? `Archivo elegido: ${restoreFileName}` : 'Elegir archivo de copia'}
@@ -501,7 +518,7 @@
         />
       </label>
       <div class="field">
-        <label for="restore-pass">Contraseña (si la copia está cifrada)</label>
+        <label for="restore-pass">Contraseña (si le pusiste una)</label>
         <input
           id="restore-pass"
           type="password"

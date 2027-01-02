@@ -1480,11 +1480,9 @@ impl TauriCoreState {
             },
             None => BackupProtection::PlainTarZst,
         };
-        let filename = match protection {
-            BackupProtection::EncryptedPassphrase { .. } => {
-                "cocinametu_backup.tar.zst.enc".to_string()
-            }
-            BackupProtection::PlainTarZst => "cocinametu_backup.tar.zst".to_string(),
+        let extension = match protection {
+            BackupProtection::EncryptedPassphrase { .. } => "tar.zst.enc",
+            BackupProtection::PlainTarZst => "tar.zst",
         };
 
         // La copia intermedia de la base va sin cifrar: se escribe en un directorio privado junto a la
@@ -1515,6 +1513,9 @@ impl TauriCoreState {
         let bytes_b64 = BASE64_STD.encode(&raw_bytes);
 
         let backup_iso = format_unix_to_iso8601_utc(manifest.created_at_unix);
+        // El nombre lleva la fecha para que la persona reconozca después cuál es cada copia.
+        let day = backup_iso.split('T').next().unwrap_or_default();
+        let filename = format!("copia-completa-cocinametu-{day}.{extension}");
         let mut guard = self
             .inner
             .lock()
@@ -3636,7 +3637,8 @@ mod tests {
         let snap = state
             .export_encrypted_backup(Some("clave-tauri-familiar".to_string()))
             .expect("backup");
-        assert_eq!(snap.filename, "cocinametu_backup.tar.zst.enc");
+        assert!(snap.filename.starts_with("copia-completa-cocinametu-20"));
+        assert!(snap.filename.ends_with(".tar.zst.enc"));
 
         let invite = state
             .create_collaborative_mailbox("libro-tauri")
@@ -4043,7 +4045,10 @@ mod tests {
         let exported = state
             .export_encrypted_backup(Some("clave-de-la-copia".to_string()))
             .expect("export");
-        assert_eq!(exported.filename, "cocinametu_backup.tar.zst.enc");
+        assert!(exported
+            .filename
+            .starts_with("copia-completa-cocinametu-20"));
+        assert!(exported.filename.ends_with(".tar.zst.enc"));
 
         // Las copias intermedias se escriben en `.cocinametu-tmp`, junto a la base, y se borran.
         let scratch = dir.join(recetario_sync_backup::SCRATCH_DIR_NAME);
