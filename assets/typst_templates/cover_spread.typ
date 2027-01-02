@@ -43,7 +43,7 @@
   )[
     #align(top + left)[
       #box(inset: (x: 8pt, y: 4pt), radius: 99pt, fill: mint-soft)[
-        #text(size: 8.5pt, weight: "bold")[RECETARIO FAMILIAR SOBERANO]
+        #text(size: 9pt, weight: "bold")[RECETARIO FAMILIAR SOBERANO]
       ]
       #v(10mm)
       #text(size: 13pt, weight: "bold")[La memoria gastronómica de nuestra mesa]
@@ -68,7 +68,7 @@
     #align(bottom + left)[
       #line(length: 100%, stroke: 0.5pt + border-warm)
       #v(3mm)
-      #text(size: 8pt, fill: muted)[
+      #text(size: 9pt, fill: muted)[
         #cover.interior_pages páginas interiores · Papel #cover.paper_ppi PPI · Lomo exacto #cover.spine_label_mm mm · Sangrado #cover.bleed_mm mm
       ]
     ]
@@ -84,7 +84,7 @@
     #if cover.spine_width_mm >= 4.5 [
       #align(center + horizon)[
         #rotate(90deg, reflow: true)[
-          #text(size: 8.5pt, weight: "bold", fill: ink)[
+          #text(size: 9pt, weight: "bold", fill: ink)[
             #cover.title
           ]
         ]
@@ -109,7 +109,7 @@
     )[
       #align(center + top)[
         #box(inset: (x: 9pt, y: 4pt), radius: 99pt, fill: saffron-soft)[
-          #text(size: 8.5pt, weight: "bold", fill: berry-ink)[#cover.binding_label]
+          #text(size: 9pt, weight: "bold", fill: berry-ink)[#cover.binding_label]
         ]
       ]
       #align(center + horizon)[
@@ -124,7 +124,7 @@
         #text(size: 10pt, fill: ink)[#cover.total_recipes recetas de casa]
       ]
       #align(center + bottom)[
-        #text(size: 8.5pt, fill: muted)[CocinameTu · Edición Familiar]
+        #text(size: 9pt, fill: muted)[CocinameTu · Edición Familiar]
       ]
     ]
   ],

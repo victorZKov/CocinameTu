@@ -27,7 +27,7 @@
   footer: context {
     let p = counter(page).get().first()
     if p > 1 [
-      #set text(size: 8.5pt, fill: muted)
+      #set text(size: 9pt, fill: muted)
       #data.title #h(1fr) *Pág. #p*
     ]
   },
@@ -56,7 +56,7 @@
       stroke: 1pt + border-subtle,
     )[
       #box(inset: (x: 8pt, y: 3pt), radius: 99pt, fill: tangerine-soft)[
-        #text(size: 8.5pt, weight: "bold", fill: tangerine-ink)[EDICIÓN MERCADO FRESCO POP]
+        #text(size: 9pt, weight: "bold", fill: tangerine-ink)[EDICIÓN MERCADO FRESCO POP]
       ]
       #v(10pt)
       #text(size: 23pt, weight: "bold")[#data.title]
@@ -108,11 +108,11 @@
         == #recipe.title #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[
-          #text(size: 8pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
+          #text(size: 10pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
         ]
         #h(4pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: mint-soft)[
-          #text(size: 8pt, weight: "bold", fill: ink)[#recipe.category_es]
+          #text(size: 10pt, weight: "bold", fill: ink)[#recipe.category_es]
         ]
         #if recipe.author_note != none [
           #v(5pt)
@@ -139,7 +139,7 @@
 = Índice por Ingrediente
 #v(6pt)
 #columns(2, gutter: 12pt)[
-  #set text(size: 8.5pt)
+  #set text(size: 9pt)
   #for entry in data.ingredient_index [
     #block(breakable: false, spacing: 4pt)[
       *#entry.ingredient:*

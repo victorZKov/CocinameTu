@@ -24,7 +24,7 @@
   ),
   header: context {
     if counter(page).get().first() > 2 [
-      #set text(size: 8pt, fill: muted, style: "italic")
+      #set text(size: 9pt, fill: muted, style: "italic")
       #data.title
       #h(1fr)
       Recetario Familiar
@@ -35,7 +35,7 @@
   footer: context {
     let p = counter(page).get().first()
     if p > 1 [
-      #set text(size: 8.5pt, fill: muted)
+      #set text(size: 9pt, fill: muted)
       #line(length: 100%, stroke: 0.4pt + border-warm)
       #v(3pt)
       #if calc.odd(p) [
@@ -59,7 +59,7 @@
 )
 #set par(justify: true, leading: 0.68em)
 #show heading: set block(sticky: true)
-#show heading.where(level: 3): set text(size: 9.5pt)
+#show heading.where(level: 3): set text(size: 10.5pt)
 #show heading.where(level: 3): set block(above: 0pt, below: 7pt)
 #set list(marker: [•], body-indent: 0.35em)
 #set enum(numbering: n => [*#n.*], body-indent: 0.35em)
@@ -88,7 +88,7 @@
         #text(size: 10.5pt, style: "italic", fill: ink)[«#data.dedication»]
       ]
       #v(18pt)
-      #text(size: 8.5pt, fill: muted)[
+      #text(size: 9pt, fill: muted)[
         #data.total_recipes recetas · #data.binding_label · Formato #data.trim_label
       ]
     ]
@@ -126,7 +126,7 @@
     #block(breakable: false)[
       == #recipe.title #label("rec-" + str(recipe.number))
       #v(2pt)
-      #text(size: 8.8pt, fill: muted)[
+      #text(size: 10pt, fill: muted)[
         *Raciones:* #recipe.servings_base #if recipe.total_minutes > 0 [· *Tiempo total:* #recipe.total_minutes min ]· *Dificultad:* #recipe.difficulty_es · *Categoría:* #recipe.category_es
       ]
       #v(4pt)
@@ -175,7 +175,7 @@
         stroke: 0.5pt + border-warm,
       )[
         #heading(level: 3, outlined: false)[#text(fill: accent-ink)[Ingredientes]]
-        #set text(size: 8.8pt)
+        #set text(size: 10pt)
         #list(..recipe.ingredients.map(ing => [#ing]))
       ],
       block(width: 100%)[
@@ -192,7 +192,7 @@
                 radius: 3pt,
                 fill: saffron-bg,
                 stroke: 0.4pt + saffron-stroke,
-              )[#text(size: 7.5pt, weight: "bold")[#step.badge]]
+              )[#text(size: 10pt, weight: "bold")[#step.badge]]
             ]
           ]),
         )
@@ -216,7 +216,7 @@
 ]
 
 #columns(2, gutter: 14pt)[
-  #set text(size: 8.6pt)
+  #set text(size: 9pt)
   #for entry in data.ingredient_index [
     #block(breakable: false, spacing: 5pt)[
       *#entry.ingredient* #h(3pt)
