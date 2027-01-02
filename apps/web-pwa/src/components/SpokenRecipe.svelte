@@ -23,8 +23,16 @@
   // Hasta que empieza a escribirse (y siempre sin movimiento) se ve la receta ya terminada.
   let heard = $state(END);
   let timer: ReturnType<typeof setInterval> | undefined;
+  // Quien pulsa el botón antes de que empiece sola no quiere que después empiece otra vez.
+  let started = false;
+
+  function stop(): void {
+    clearInterval(timer);
+    heard = END;
+  }
 
   function play(): void {
+    started = true;
     clearInterval(timer);
     heard = 0;
     timer = setInterval(() => {
@@ -40,7 +48,7 @@
       (entries) => {
         if (!entries.some((entry) => entry.isIntersecting)) return;
         seen.disconnect();
-        play();
+        if (!started) play();
       },
       // Con mucho zoom la demostración es más alta que la ventana: basta con que su principio
       // haya subido del tercio de abajo.
@@ -91,8 +99,8 @@
       >.
     </p>
   </figure>
-  <button type="button" class={['again-button', { hidden: heard < END }]} onclick={play}>
-    Verlo otra vez
+  <button type="button" class="again-button" onclick={heard < END ? stop : play}>
+    {heard < END ? 'Parar' : 'Verlo otra vez'}
   </button>
 </div>
 
@@ -216,10 +224,6 @@
     translate: none;
   }
 
-  .hidden {
-    visibility: hidden;
-  }
-
   .mark {
     background-color: transparent;
   }
@@ -235,8 +239,7 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .written :is(li, p),
-    .again-button {
+    .written :is(li, p) {
       transition:
         opacity 0.3s,
         translate 0.3s;
