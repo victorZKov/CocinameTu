@@ -323,6 +323,7 @@
 <style>
   .voice {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.6rem;
   }
 
@@ -346,9 +347,12 @@
     place-items: center;
     align-content: center;
     gap: 0.2rem;
-    min-inline-size: 9rem;
-    min-block-size: 9rem;
-    padding: 1rem;
+    /* Nunca más ancho que la pantalla, y siempre redondo. */
+    inline-size: min(9rem, 100%);
+    min-block-size: min(9rem, calc(100vw - min(2rem, 44px)));
+    padding: min(1rem, 18px);
+    text-align: center;
+    overflow-wrap: anywhere;
     border: 0;
     border-radius: 50%;
     background: var(--color-action);
@@ -361,8 +365,9 @@
 
   .panel {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.9rem;
-    padding: 1.1rem;
+    padding: min(1.1rem, 22px);
     border-radius: var(--radius-md);
     background: var(--color-tangerine-soft);
   }
@@ -379,6 +384,8 @@
     gap: 0.8rem;
     font-size: 1.2rem;
     font-weight: 800;
+    hyphens: auto;
+    overflow-wrap: anywhere;
   }
 
   .dot {
