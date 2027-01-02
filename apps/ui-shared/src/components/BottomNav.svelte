@@ -17,9 +17,25 @@
     { id: 'settings', label: 'Ajustes', icon: 'settings' },
   ];
   let tabs = $derived(all.filter((tab) => tab.id !== 'book' || showBook));
+
+  let bar: HTMLElement;
+
+  // El alto cambia con el tamaño de la letra y con el número de filas: se mide para dejar ese
+  // hueco bajo el contenido.
+  $effect(() => {
+    const root = document.documentElement.style;
+    const observer = new ResizeObserver(() => {
+      root.setProperty('--alto-menu', `${bar.offsetHeight}px`);
+    });
+    observer.observe(bar, { box: 'border-box' });
+    return () => {
+      observer.disconnect();
+      root.removeProperty('--alto-menu');
+    };
+  });
 </script>
 
-<nav aria-label="Principal">
+<nav aria-label="Principal" bind:this={bar}>
   <strong class="brand">CocinameTu</strong>
   {#each tabs as tab (tab.id)}
     <button

@@ -16,7 +16,9 @@ html {
   font-size: calc(112.5% * var(--letra-sistema, 1));
   line-height: 1.5;
   -webkit-text-size-adjust: 100%;
-  scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  /* Alto del menú inferior (lo mide BottomNav), su separación del borde y un margen. */
+  --hueco-menu: calc(var(--alto-menu, 5rem) + 1.2rem + env(safe-area-inset-bottom, 0px));
+  scroll-padding-bottom: var(--hueco-menu);
 }
 
 body {
@@ -133,13 +135,18 @@ dialog.bento-dialog::backdrop {
   max-inline-size: 760px;
   margin-inline: auto;
   padding-block-start: max(1rem, env(safe-area-inset-top, 0px));
-  padding-block-end: calc(96px + env(safe-area-inset-bottom, 0px));
+  padding-block-end: var(--hueco-menu);
   /* Con la letra muy grande el margen no crece más, para dejar sitio a las palabras. */
   padding-inline: max(min(1rem, 22px), env(safe-area-inset-left, 0px))
     max(min(1rem, 22px), env(safe-area-inset-right, 0px));
 }
 
 @media (min-width: 768px) {
+  html {
+    /* El menú está a un lado: abajo no hay nada que esquivar. */
+    scroll-padding-bottom: 0;
+  }
+
   .app-shell {
     /* Con la letra muy grande los nombres del menú necesitan una columna más ancha. */
     grid-template-columns: max(250px, 11rem) minmax(0, 1fr);
