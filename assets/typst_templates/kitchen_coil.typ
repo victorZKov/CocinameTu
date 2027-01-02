@@ -6,6 +6,7 @@
 #let muted = rgb("#6B6158")
 #let paper = rgb("#FAF8F5")
 #let tangerine = rgb("#FF6B35")
+#let tangerine-ink = rgb("#A8400F")
 #let saffron-soft = rgb("#FFF9E6")
 #let border-warm = rgb("#E6DFD5")
 
@@ -39,7 +40,7 @@
 
 #page(footer: none)[
   #align(left + horizon)[
-    #text(size: 10pt, weight: "bold", fill: tangerine)[CUADERNO ESPIRAL DE COCINA]
+    #text(size: 10pt, weight: "bold", fill: tangerine-ink)[CUADERNO ESPIRAL DE COCINA]
     #v(8pt)
     #text(size: 25pt, weight: "bold")[#data.title]
     #if data.subtitle != none [
