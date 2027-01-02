@@ -389,8 +389,18 @@
     gap: 0.8rem;
     font-size: 1.2rem;
     font-weight: 800;
-    hyphens: auto;
     overflow-wrap: anywhere;
+  }
+
+  /* Guiones solo cuando la letra es grande respecto al ancho. */
+  .panel {
+    container-type: inline-size;
+  }
+
+  @container (max-width: 12em) {
+    .state {
+      hyphens: auto;
+    }
   }
 
   .dot {
