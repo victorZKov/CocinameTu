@@ -6,6 +6,7 @@
   import ShareSheetBento from './components/ShareSheetBento.svelte';
   import { photoToJpeg } from './photo.js';
   import { createScreenFocus } from './screenFocus.js';
+  import { screenTitle } from './screenTitle.js';
   import { applyLargeText, readLargeText } from './textSize.js';
   import type {
     AddWay,
@@ -95,6 +96,13 @@
         ? view.name
         : null,
   );
+
+  // Con la aplicación cerrada el título no dice qué receta había abierta.
+  $effect(() => {
+    if (setup?.locked) document.title = 'CocinameTu';
+    else if (openFailed) document.title = 'No se abren tus recetas · CocinameTu';
+    else document.title = screenTitle(view, current?.doc.title);
+  });
 
   // --- Moverse por la app. Cada pantalla es una entrada del historial. ---
 

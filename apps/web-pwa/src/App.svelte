@@ -21,9 +21,8 @@
 
   const backend = new WasmPwaBackend();
 
-  const titles: Record<Route['kind'], string> = {
+  const titles: Record<Exclude<Route['kind'], 'app'>, string> = {
     landing: 'CocinameTu · Las recetas de tu familia, siempre a mano',
-    app: 'Mis recetas · CocinameTu',
     technical: 'Información técnica · CocinameTu',
     mailbox: 'CocinameTu',
     privacy: 'Privacidad · CocinameTu',
@@ -184,8 +183,9 @@
     }
   }
 
+  // En `/app` el título lo pone `AppShell` según la pantalla.
   $effect(() => {
-    document.title = titles[route.kind];
+    if (route.kind !== 'app') document.title = titles[route.kind];
   });
 
   $effect(() => {
