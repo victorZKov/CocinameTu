@@ -11,6 +11,7 @@
   let { backend, open, onClose, onConnected }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
+  let recipesButton: HTMLButtonElement | undefined = $state();
   let session = $state.raw<QrVisualSession | null>(null);
   let failed = $state(false);
   let incomplete = $state(false);
@@ -19,6 +20,11 @@
     if (!dialogEl) return;
     if (open && !dialogEl.open) dialogEl.showModal();
     else if (!open && dialogEl.open) dialogEl.close();
+  });
+
+  // Al conectar el móvil cambia el contenido de la ventana: el foco pasa a la acción que toca.
+  $effect(() => {
+    if (incomplete) recipesButton?.focus();
   });
 
   // El código caduca a los dos minutos: mientras la ventana está abierta se pide otro a tiempo.
@@ -77,11 +83,17 @@
   <div class="page">
     <h2 id="phone-code-title">Ver las recetas de mi móvil</h2>
     {#if incomplete}
-      <p role="alert">
+      <p id="phone-code-incomplete">
         El móvil está conectado, pero no han llegado todos los cambios. Si echas en falta alguna
         receta, vuelve a conectar el móvil.
       </p>
-      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onConnected}>
+      <button
+        bind:this={recipesButton}
+        type="button"
+        class="btn-pill btn-primary-tangerine main-action"
+        aria-describedby="phone-code-incomplete"
+        onclick={onConnected}
+      >
         Ver mis recetas
       </button>
     {:else}
@@ -108,8 +120,8 @@
       {:else}
         <p class="lead" role="status">Preparando el código…</p>
       {/if}
-      <button type="button" class="btn-pill btn-neutral main-action" onclick={onClose}>Cerrar</button>
     {/if}
+    <button type="button" class="btn-pill btn-neutral main-action" onclick={onClose}>Cerrar</button>
   </div>
 </dialog>
 
