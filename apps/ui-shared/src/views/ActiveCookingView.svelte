@@ -35,6 +35,9 @@
   let heading = $state<HTMLElement>();
   /** Lo que lee el lector de pantalla al cambiar de paso o añadir un minuto. */
   let announcement = $state('');
+  let footer = $state<HTMLElement>();
+  /** El pie se queda fijo abajo mientras deje sitio al paso. */
+  let docked = $state(true);
 
   let lines = $derived(ingredients ?? recipe.ingredients.map((entry) => entry.display_text));
   let step = $derived(recipe.steps[index] ?? null);
@@ -67,6 +70,28 @@
     index = -1;
     cookedMarked = false;
     expired = [];
+  });
+
+  // Con la letra muy grande el pie llega a ocupar casi toda la pantalla. El alto cambia con la
+  // letra y con el número de botones: se mide.
+  $effect(() => {
+    const element = footer;
+    if (!element) return;
+    const root = document.documentElement.style;
+    const measure = (): void => {
+      const height = element.offsetHeight;
+      docked = height <= window.innerHeight * 0.45;
+      // Para que lo que recibe el foco no quede debajo del pie.
+      root.scrollPaddingBottom = docked ? `${height}px` : '0px';
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element, { box: 'border-box' });
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+      root.removeProperty('scroll-padding-bottom');
+    };
   });
 
   $effect(() => {
@@ -198,7 +223,7 @@
     {#if step}
       <h1 class="where" tabindex="-1" bind:this={heading}>Paso {index + 1} de {recipe.steps.length}</h1>
     {:else}
-      <strong>{recipe.title}</strong>
+      <strong class="where">{recipe.title}</strong>
     {/if}
     <button type="button" class="btn-pill btn-neutral" onclick={onExit}>Salir</button>
   </header>
@@ -240,7 +265,7 @@
       {/if}
       {#if clock}
         <div class="clock">
-          <span class="time" role="timer">{show(clock.left)}</span>
+          <span class={['time', { hours: clock.left >= 3600 }]} role="timer">{show(clock.left)}</span>
           <button type="button" class="btn-pill btn-neutral main-action" onclick={toggleClock}>
             {clock.endsAt !== null ? 'Parar el reloj' : 'Poner el reloj'}
           </button>
@@ -257,14 +282,14 @@
     {/if}
   </div>
 
-  <footer>
+  <footer bind:this={footer} class={{ docked }}>
     <p class="visually-hidden" role="status">{cookedBusy ? 'Apuntando…' : ''}</p>
     {#if finished}
       {#if onMarkCooked && !cookedMarked}
         <button
           type="button"
           class="btn-pill btn-primary-tangerine main-action"
-          disabled={cookedBusy}
+          aria-disabled={cookedBusy}
           onclick={() => void finishAndMarkCooked()}
         >
           {cookedBusy ? 'Apuntando…' : '¡Hecho! Apuntar que la cociné'}
@@ -308,14 +333,24 @@
 
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     gap: 1rem;
     font-size: 1.1rem;
   }
 
-  /* Es el encabezado principal del paso, con el mismo aspecto que el nombre de la receta. */
+  header button {
+    flex: none;
+    /* Solo en pantallas estrechas tiene menos relleno, para dejar sitio al nombre. */
+    padding-inline: clamp(12px, calc(100vw - 367px), min(1.25rem, 28px));
+  }
+
+  /* El encabezado del paso tiene el mismo aspecto que el nombre de la receta. Si no cabe junto a
+     «Salir», el botón baja. */
   .where {
+    flex: 1 1 6em;
+    min-inline-size: 0;
     font: inherit;
     font-weight: 700;
     letter-spacing: normal;
@@ -342,6 +377,7 @@
   }
 
   .clock {
+    container-type: inline-size;
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
@@ -352,10 +388,15 @@
   }
 
   .time {
-    font-size: 3.4rem;
+    font-size: min(3.4rem, 32cqi);
+    white-space: nowrap;
     font-weight: 800;
     font-variant-numeric: tabular-nums;
     line-height: 1.1;
+  }
+
+  .time.hours {
+    font-size: min(3.4rem, 21cqi);
   }
 
   .ringing {
@@ -390,9 +431,12 @@
     text-align: center;
   }
 
-  footer {
+  footer.docked {
     position: sticky;
     inset-block-end: 0;
+  }
+
+  footer {
     padding-block: 0.6rem calc(0.4rem + env(safe-area-inset-bottom, 0px));
     background: var(--bg-canvas);
   }
