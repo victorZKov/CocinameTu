@@ -45,6 +45,8 @@
   let recipes = $state.raw<RecipeCardItem[]>([]);
   let setup = $state.raw<SetupState | null>(null);
   let ready = $state(false);
+  /** No se han podido leer las recetas al abrir: se explica en la pantalla hasta que se consiga. */
+  let openFailed = $state(false);
   let toast = $state<string | null>(null);
 
   let scaled = $state.raw<ScaledRecipe | null>(null);
@@ -83,7 +85,9 @@
     current ? { ...current.doc, steps: scaled?.steps ?? current.doc.steps } : null,
   );
   let tab = $derived<AppTab | null>(
-    view.name === 'home' || view.name === 'recipes'
+    openFailed
+      ? null
+      : view.name === 'home' || view.name === 'recipes'
       ? view.name
       : (view.name === 'book' || view.name === 'settings') && !view.panel
         ? view.name
@@ -186,8 +190,13 @@
   }
 
   function cannotOpen(): void {
-    ready = true;
-    notify('No se han podido abrir tus recetas. Cierra la aplicación y vuelve a abrirla.');
+    openFailed = true;
+  }
+
+  function retryOpen(): void {
+    openFailed = false;
+    ready = false;
+    start().catch(cannotOpen);
   }
 
   function enqueueSyncConflicts(previews: ImportPreview[]): void {
@@ -467,7 +476,7 @@
 {/if}
 
 <div bind:this={screenEl} inert={setup?.locked}>
-  {#if view.name === 'cook' && cookingDoc}
+  {#if view.name === 'cook' && cookingDoc && !openFailed}
     <main class="app-main alone">
       <ActiveCookingView
         recipe={cookingDoc}
@@ -490,7 +499,20 @@
       {/if}
 
       <main class={['app-main', { alone: tab === null }]}>
-        {#if view.name === 'welcome' && setup}
+        {#if openFailed}
+          <div class="page">
+            <h1>No hemos podido abrir tus recetas</h1>
+            <p class="lead" role="alert">
+              No las hemos borrado. Pulsa «Probar otra vez». Si sigue igual,
+              {backend.runtimeKind === 'tauri'
+                ? 'cierra la aplicación y vuelve a abrirla.'
+                : 'cierra esta página y vuelve a abrirla.'}
+            </p>
+            <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={retryOpen}>
+              Probar otra vez
+            </button>
+          </div>
+        {:else if view.name === 'welcome' && setup}
           <WelcomeView
             {backend}
             {setup}
