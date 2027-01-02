@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ConfirmDialog, Icon, userMessage } from '@recetario/ui-shared';
   import type { WasmPwaBackend } from '../wasmBackend.js';
+  import { visitorDevice } from '../appLinks.js';
   import PhoneCodeDialog from './PhoneCodeDialog.svelte';
 
   interface Props {
@@ -17,6 +18,7 @@
   let confirming = $state(false);
   let error = $state('');
   let persistenceSeq = 0;
+  const handheld = visitorDevice() !== 'computer';
 
   $effect(() => {
     return backend.subscribeState((state) => {
@@ -69,7 +71,7 @@
 </section>
 
 <ul class="rows">
-  <li class="wide-only">
+  <li class={{ 'wide-only': handheld }}>
     <button type="button" class="row" onclick={() => (connecting = true)}>
       <span class="row-icon"><Icon name="code" /></span>
       <span class="row-text">

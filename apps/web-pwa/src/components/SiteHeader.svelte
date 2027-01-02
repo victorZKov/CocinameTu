@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { visitorDevice } from '../appLinks.js';
+
   interface Props {
     onGo: (path: string) => void;
     /** Abre el código para ver aquí las recetas del móvil. Solo en la portada. */
@@ -7,6 +9,10 @@
 
   let { onGo, onPhoneCode }: Props = $props();
   let menu: HTMLElement | undefined = $state();
+
+  // En un móvil la opción no sirve: las recetas ya están ahí. En un ordenador se enseña aunque
+  // la ventana sea estrecha, porque al ampliar la página cuenta como estrecha.
+  const handheld = visitorDevice() !== 'computer';
 
   function pick(action: () => void): void {
     menu?.hidePopover();
@@ -28,7 +34,7 @@
       Versión web, con menos opciones
     </a>
     {#if onPhoneCode}
-      <button type="button" class="wide-only" onclick={() => pick(onPhoneCode)}>
+      <button type="button" class={{ 'wide-only': handheld }} onclick={() => pick(onPhoneCode)}>
         Ver las recetas de mi móvil
       </button>
     {/if}
