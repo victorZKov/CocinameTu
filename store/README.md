@@ -1,6 +1,6 @@
 # Publicar CocinameTu en App Store y Google Play
 
-Textos de las fichas, respuestas a los cuestionarios y pasos. Identificador en las dos tiendas: `es.cocinametu.app`. Versión: `1.0.0`. Empresa: Kovimatic Limited.
+Textos de las fichas, respuestas a los cuestionarios y pasos. Identificador en las dos tiendas: `es.cocinametu.app`. Versión: `1.0.1`. Empresa: Kovimatic Limited.
 
 Las respuestas salen del código y de `apps/ui-shared/src/components/PrivacyText.svelte`. Si cambia lo que se guarda o se envía, hay que cambiar también las respuestas y la ficha.
 
@@ -50,7 +50,7 @@ El dictado necesita un móvil reciente. Si el tuyo no puede, no verás el botón
 Las cantidades, los tiempos y los valores nutricionales se calculan de forma automática y pueden tener errores. Si tienes alergias, comprueba siempre los ingredientes.
 ```
 
-### Novedades de la versión 1.0.0
+### Novedades de la versión 1.0.1
 
 ```
 Primera versión: dicta, fotografía o escribe tus recetas, cocínalas paso a paso, envíalas y haz un libro con ellas.
