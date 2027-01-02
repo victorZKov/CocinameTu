@@ -124,10 +124,10 @@
     <h1>¿Lees bien esta letra?</h1>
     <div class="letters">
       <button type="button" aria-pressed={!large} onclick={() => setLarge(false)}>
-        Letra normal
+        <span>Letra normal</span>
       </button>
       <button type="button" class="big" aria-pressed={large} onclick={() => setLarge(true)}>
-        Letra grande
+        <span>Letra grande</span>
       </button>
     </div>
     <button
@@ -225,13 +225,18 @@
     border-radius: var(--radius-md);
     background: var(--bg-card);
     color: var(--text-primary);
-    font-size: 18px;
+    /* Cada botón enseña su tamaño aunque cambie la raíz: parte de la letra del navegador. */
+    font-size: medium;
     font-weight: 700;
     cursor: pointer;
   }
 
-  .letters .big {
-    font-size: 26px;
+  .letters span {
+    font-size: 112.5%;
+  }
+
+  .letters .big span {
+    font-size: 162.5%;
   }
 
   .letters button[aria-pressed='true'] {

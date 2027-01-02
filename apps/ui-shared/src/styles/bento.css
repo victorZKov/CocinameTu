@@ -12,7 +12,8 @@ html {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 18px;
+  /* En porcentaje para respetar la letra elegida en el navegador: 112,5 % de 16px son 18px. */
+  font-size: 112.5%;
   line-height: 1.5;
   -webkit-text-size-adjust: 100%;
   scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
@@ -285,7 +286,7 @@ dialog.bento-dialog::backdrop {
 
 /* Piezas de todas las pantallas: una tarjeta principal, acciones redondas y listas */
 html[data-letra='grande'] {
-  font-size: 22px;
+  font-size: 137.5%;
 }
 
 .page {
