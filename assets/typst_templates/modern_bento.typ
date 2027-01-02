@@ -104,7 +104,7 @@
       fill: white-card,
       stroke: 0.7pt + border-subtle,
     )[
-      #block(breakable: false)[
+      #block(breakable: false, sticky: true)[
         #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[

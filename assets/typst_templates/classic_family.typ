@@ -123,7 +123,7 @@
   #v(8pt)
 
   #for recipe in chapter.recipes [
-    #block(breakable: false)[
+    #block(breakable: false, sticky: true)[
       #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
       #v(2pt)
       #text(size: 10pt, fill: muted)[
