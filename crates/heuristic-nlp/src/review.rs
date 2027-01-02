@@ -8,7 +8,7 @@ use recetario_nutrition::FoodCatalogIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::dictation::{has_amount, is_cooking_verb};
-use crate::{parse_ingredient_line, parse_step_instruction, WrittenRecipe};
+use crate::{parse_ingredient_line, parse_step_instruction, WrittenField, WrittenRecipe};
 
 /// Lista en la que se aplica una sugerencia.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +37,8 @@ pub struct RecipeReview {
     pub suggestions: Vec<Suggestion>,
     /// Lo que no cuadra y solo la persona puede resolver.
     pub advice: Vec<String>,
+    /// Casillas obligatorias en blanco.
+    pub blank: Vec<WrittenField>,
 }
 
 /// Cantidad habitual por persona en una cocina de casa.
@@ -729,6 +731,7 @@ pub fn review_recipe(fields: &WrittenRecipe, catalog: &FoodCatalogIndex) -> Reci
         untidy,
         suggestions,
         advice,
+        blank: fields.blank_fields(),
     }
 }
 

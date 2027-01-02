@@ -18,7 +18,30 @@ pub struct WrittenRecipe {
     pub note: String,
 }
 
+/// Casilla sin la que no se puede guardar una receta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrittenField {
+    Title,
+    Ingredients,
+    Steps,
+}
+
 impl WrittenRecipe {
+    /// Casillas obligatorias que están en blanco, en el orden en que se enseñan.
+    #[must_use]
+    pub fn blank_fields(&self) -> Vec<WrittenField> {
+        [
+            (WrittenField::Title, &self.title),
+            (WrittenField::Ingredients, &self.ingredients),
+            (WrittenField::Steps, &self.steps),
+        ]
+        .into_iter()
+        .filter(|(_, text)| text.trim().is_empty())
+        .map(|(field, _)| field)
+        .collect()
+    }
+
     /// Campos con los que se vuelve a abrir una receta guardada para corregirla.
     #[must_use]
     pub fn from_doc(doc: &RecipeDocV1) -> Self {

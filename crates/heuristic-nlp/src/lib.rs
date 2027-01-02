@@ -13,7 +13,7 @@ pub use dictation::{
 pub use review::{
     apply_suggestions, review_recipe, tidy_recipe, RecipeReview, Suggestion, SuggestionPlace,
 };
-pub use written::{build_written_recipe, WrittenRecipe};
+pub use written::{build_written_recipe, WrittenField, WrittenRecipe};
 
 use std::sync::OnceLock;
 

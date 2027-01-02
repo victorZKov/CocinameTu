@@ -2,7 +2,7 @@
 
 use recetario_heuristic_nlp::{
     apply_suggestions, build_written_recipe, review_recipe, tidy_recipe, RecipeReview,
-    SuggestionPlace, WrittenRecipe,
+    SuggestionPlace, WrittenField, WrittenRecipe,
 };
 use recetario_nutrition::FoodCatalogIndex;
 use seed_builder::default_food_catalog;
@@ -318,4 +318,16 @@ fn unknown_cooking_time_is_not_invented() {
     // Y una ensalada con su tiempo escrito se respeta.
     old.prep_minutes = 15;
     assert_eq!(old.total_minutes(), 15);
+}
+
+#[test]
+fn names_the_required_fields_left_blank() {
+    let blank = review(&recipe("Lentejas", 4, "   ", " \n "));
+    assert_eq!(
+        blank.blank,
+        [WrittenField::Ingredients, WrittenField::Steps]
+    );
+    assert!(review(&recipe("Lentejas", 4, LENTILS, LENTIL_STEPS))
+        .blank
+        .is_empty());
 }

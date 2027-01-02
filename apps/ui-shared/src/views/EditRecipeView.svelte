@@ -19,6 +19,7 @@
   let busy = $state(false);
   let dictating = $state(false);
   let error = $state('');
+  let form = $state<ReturnType<typeof RecipeFields>>();
 
   $effect(() => {
     void backend
@@ -33,6 +34,7 @@
     busy = true;
     error = '';
     try {
+      if (form && !(await form.complete())) return;
       onSaved(await backend.saveWrittenRecipe(fields, recipeId));
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar. Revisa los ingredientes y los pasos.');
@@ -42,12 +44,12 @@
   }
 </script>
 
-<form class="page" onsubmit={save}>
+<form class="page" novalidate onsubmit={save}>
   <BackHeader {onBack} label="Volver sin cambiar nada" />
   <h1>Corregir la receta</h1>
 
   {#if fields}
-    <RecipeFields {backend} {voice} fresh={false} bind:fields bind:dictating />
+    <RecipeFields bind:this={form} {backend} {voice} fresh={false} bind:fields bind:dictating />
   {/if}
 
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}

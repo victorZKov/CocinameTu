@@ -58,6 +58,7 @@
   let busy = $state(false);
   let listening = $state(false);
   let error = $state('');
+  let form = $state<ReturnType<typeof RecipeFields>>();
   let draft = $state<ParsedRecipeDraft | null>(null);
   let draftFields = $state<WrittenRecipe>({
     title: '',
@@ -83,7 +84,8 @@
         written.ingredients.trim() !== '',
         written.steps.trim() !== '',
         true,
-        written.ingredients.trim() !== '' && written.steps.trim() !== '',
+        // En el repaso, las casillas en blanco se señalan al guardar.
+        true,
       ][step] === true,
   );
 
@@ -139,6 +141,7 @@
   async function saveDraft(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!draft || busy || listening) return;
+    if (form && !(await form.complete())) return;
     const { doc, source_type, extraction_engine } = draft;
     await save('No se ha podido guardar. Revisa los ingredientes y los pasos.', async () =>
       backend.saveRecipe(
@@ -149,10 +152,11 @@
     );
   }
 
-  function submit(event: SubmitEvent): void {
+  async function submit(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (busy || listening || !canContinue) return;
     if (way === 'write') {
+      if (step === WRITE_STEPS && form && !(await form.complete())) return;
       // Tras las preguntas viene el repaso.
       if (step < WRITE_STEPS) onGo('write', step + 1);
       else
@@ -234,9 +238,14 @@
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
     {/if}
   {:else if draft}
-    <form class="page" onsubmit={saveDraft}>
+    <form class="page" novalidate onsubmit={saveDraft}>
       <h1>Revisa la receta antes de guardar</h1>
-      <RecipeFields {backend} {voice} fresh bind:fields={draftFields} bind:dictating={listening} />
+      <RecipeFields
+        bind:this={form}
+        {backend}
+        {voice}
+        fresh
+        bind:fields={draftFields} bind:dictating={listening} />
 
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 
@@ -256,7 +265,7 @@
       </button>
     </form>
   {:else}
-    <form class="page" onsubmit={submit}>
+    <form class="page" novalidate onsubmit={submit}>
       {#if way === 'write'}
         {#if step < WRITE_STEPS}
           <p class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
@@ -357,7 +366,12 @@
           </div>
         {:else}
           <h1>¿Está bien?</h1>
-          <RecipeFields {backend} {voice} fresh bind:fields={written} bind:dictating={listening} />
+          <RecipeFields
+            bind:this={form}
+            {backend}
+            {voice}
+            fresh
+            bind:fields={written} bind:dictating={listening} />
         {/if}
       {:else if way === 'web'}
         <div class="field">

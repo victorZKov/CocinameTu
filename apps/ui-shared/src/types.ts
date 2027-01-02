@@ -103,6 +103,8 @@ export interface RecipeReview {
   suggestions: RecipeSuggestion[];
   /** Lo que no cuadra y tiene que mirar la persona. */
   advice: string[];
+  /** Casillas obligatorias en blanco. */
+  blank: ('title' | 'ingredients' | 'steps')[];
 }
 
 /** Con qué se identifica la persona en su móvil. */

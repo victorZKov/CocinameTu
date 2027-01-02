@@ -72,6 +72,7 @@
   let looking = $state(true);
   let saving = $state(false);
   let error = $state('');
+  let form = $state<ReturnType<typeof RecipeFields>>();
 
   let question = $derived(questions[step]);
 
@@ -148,6 +149,7 @@
     saving = true;
     error = '';
     try {
+      if (form && !(await form.complete())) return;
       onSaved(await voice.save($state.snapshot(fields)));
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar. Revisa los ingredientes y los pasos.');
@@ -168,7 +170,8 @@
     step === FREE
       ? told.trim() !== ''
       : step === REVIEW
-        ? fields.ingredients.trim() !== '' && fields.steps.trim() !== ''
+        ? // En la revisión, las casillas en blanco se señalan al guardar.
+          true
         : question
           ? fields[question.field].trim() !== ''
           : false,
@@ -196,7 +199,7 @@
     Borrarla y empezar otra
   </button>
 {:else}
-  <form class="page" onsubmit={submit}>
+  <form class="page" novalidate onsubmit={submit}>
     {#if question}
       {#key step}
         <p class="lead">Pregunta {step + 1} de {questions.length}</p>
@@ -274,6 +277,7 @@
         </section>
       {/if}
       <RecipeFields
+        bind:this={form}
         {backend}
         {voice}
         fresh
