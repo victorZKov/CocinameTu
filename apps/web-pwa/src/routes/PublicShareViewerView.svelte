@@ -134,9 +134,12 @@
     window.scrollTo(0, 0);
   }
 
-  function closeSaving(): void {
+  async function closeSaving(): Promise<void> {
     saving = false;
-    if (savedSomething) onGo('/app');
+    if (!savedSomething) return;
+    // WebKit no deja poner el foco en la página nueva si la vista se quita con la ventana abierta.
+    await tick();
+    onGo('/app');
   }
 </script>
 
@@ -262,7 +265,7 @@
     {backend}
     open={saving}
     initialText={pageLink}
-    onClose={closeSaving}
+    onClose={() => void closeSaving()}
     onImported={(result) => {
       if (result.saved.length > 0) savedSomething = true;
     }}
