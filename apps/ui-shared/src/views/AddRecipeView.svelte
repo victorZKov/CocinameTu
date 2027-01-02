@@ -153,10 +153,21 @@
     }
   }
 
+  /** Con `busy` desde ya, una segunda pulsación no guarda la receta dos veces. */
+  async function complete(): Promise<boolean> {
+    if (!form) return true;
+    busy = true;
+    try {
+      return await form.complete();
+    } finally {
+      busy = false;
+    }
+  }
+
   async function saveDraft(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!draft || busy || listening) return;
-    if (form && !(await form.complete())) return;
+    if (!(await complete())) return;
     const { doc, source_type, extraction_engine } = draft;
     await save('No se ha podido guardar. Revisa los ingredientes y los pasos.', async () =>
       backend.saveRecipe(
@@ -171,7 +182,7 @@
     event.preventDefault();
     if (busy || listening || !canContinue) return;
     if (way === 'write') {
-      if (step === WRITE_STEPS && form && !(await form.complete())) return;
+      if (step === WRITE_STEPS && !(await complete())) return;
       // Tras las preguntas viene el repaso.
       if (step < WRITE_STEPS) onGo('write', step + 1);
       else
