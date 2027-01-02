@@ -37,6 +37,7 @@
 <style>
   .table {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.2rem;
     inline-size: min(100%, 27rem);
   }
@@ -46,7 +47,10 @@
     padding: 0;
     list-style: none;
     font-family: var(--font-display);
-    font-size: clamp(1.5rem, 4.5vw, 2.1rem);
+    /* El tope en `vw` solo actúa con la letra ampliada en pantallas estrechas: «zanahorias»
+       tiene que caber entera. */
+    font-size: min(clamp(1.5rem, 4.5vw, 2.1rem), 13vw);
+    overflow-wrap: anywhere;
     font-weight: 700;
     line-height: 1.3;
   }
