@@ -13,7 +13,7 @@ html {
   color: var(--text-primary);
   font-family: var(--font-sans);
   /* En porcentaje para respetar la letra elegida en el navegador: 112,5 % de 16px son 18px. */
-  font-size: 112.5%;
+  font-size: calc(112.5% * var(--letra-sistema, 1));
   line-height: 1.5;
   -webkit-text-size-adjust: 100%;
   scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
@@ -131,8 +131,9 @@ dialog.bento-dialog::backdrop {
   margin-inline: auto;
   padding-block-start: max(1rem, env(safe-area-inset-top, 0px));
   padding-block-end: calc(96px + env(safe-area-inset-bottom, 0px));
-  padding-inline: max(1rem, env(safe-area-inset-left, 0px))
-    max(1rem, env(safe-area-inset-right, 0px));
+  /* Con la letra muy grande el margen no crece más, para dejar sitio a las palabras. */
+  padding-inline: max(min(1rem, 22px), env(safe-area-inset-left, 0px))
+    max(min(1rem, 22px), env(safe-area-inset-right, 0px));
 }
 
 @media (min-width: 768px) {
@@ -152,7 +153,7 @@ dialog.bento-dialog::backdrop {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-bento);
-  padding: 1.25rem;
+  padding: min(1.25rem, 28px);
   box-shadow: var(--shadow-bento);
   transition: transform 160ms ease, opacity 160ms ease;
 }
@@ -214,7 +215,7 @@ dialog.bento-dialog::backdrop {
   gap: 0.5rem;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
-  padding-inline: 1.25rem;
+  padding-inline: min(1.25rem, 28px);
   padding-block: 0.65rem;
   font-weight: 700;
   cursor: pointer;
@@ -286,7 +287,8 @@ dialog.bento-dialog::backdrop {
 
 /* Piezas de todas las pantallas: una tarjeta principal, acciones redondas y listas */
 html[data-letra='grande'] {
-  font-size: 137.5%;
+  /* Con el tamaño del sistema no se pasa del doble de la letra normal (36px). */
+  font-size: min(137.5% * var(--letra-sistema, 1), 225%);
 }
 
 .page {
@@ -385,10 +387,10 @@ html[data-letra='grande'] {
 .row {
   display: flex;
   align-items: center;
-  gap: 0.9rem;
+  gap: min(0.9rem, 20px);
   inline-size: 100%;
   min-block-size: 4.2rem;
-  padding: 0.7rem 1rem;
+  padding: 0.7rem min(1rem, 22px);
   border: 0;
   background: none;
   color: var(--text-primary);

@@ -232,11 +232,11 @@
   }
 
   .letters span {
-    font-size: 112.5%;
+    font-size: calc(112.5% * var(--letra-sistema, 1));
   }
 
   .letters .big span {
-    font-size: 162.5%;
+    font-size: min(162.5% * var(--letra-sistema, 1), 225%);
   }
 
   .letters button[aria-pressed='true'] {

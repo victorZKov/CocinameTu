@@ -35,8 +35,8 @@
     flex: none;
     display: grid;
     place-items: center;
-    inline-size: 3.4rem;
-    block-size: 3.4rem;
+    inline-size: min(3.4rem, 76px);
+    block-size: min(3.4rem, 76px);
     border-radius: 14px;
     overflow: hidden;
     background: var(--color-saffron-soft);

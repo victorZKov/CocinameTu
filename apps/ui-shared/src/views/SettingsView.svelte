@@ -761,7 +761,8 @@
 
   .letter > div {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    /* Con la letra muy grande, las dos opciones pasan a una debajo de otra. */
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
     gap: 0.6rem;
   }
 

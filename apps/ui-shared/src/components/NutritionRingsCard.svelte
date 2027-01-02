@@ -183,7 +183,7 @@
     background: var(--color-tangerine-soft);
     color: var(--color-tangerine-ink);
     border-radius: var(--radius-pill);
-    padding: 0.28rem 0.8rem;
+    padding: 0.28rem min(0.8rem, 18px);
     font-family: var(--font-mono);
     font-weight: 800;
     font-size: 0.85rem;

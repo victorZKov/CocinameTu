@@ -239,14 +239,15 @@
 
   .stars {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.25rem;
   }
 
   .star-btn {
     display: grid;
     place-items: center;
-    inline-size: 2.5rem;
-    block-size: 2.5rem;
+    inline-size: min(2.5rem, 56px);
+    block-size: min(2.5rem, 56px);
     border: 1px solid var(--border-subtle);
     border-radius: 50%;
     background: var(--bg-card);

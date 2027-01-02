@@ -39,7 +39,8 @@
     gap: 0.75rem;
     padding: 0.6rem;
     border: 1px solid var(--border-subtle);
-    border-radius: 2.2rem;
+    /* Con radio de píldora, al pasar a dos filas quedaría un círculo. */
+    border-radius: 44px;
     background: var(--bg-card);
   }
 
@@ -61,8 +62,8 @@
     display: grid;
     flex: none;
     place-items: center;
-    inline-size: 3.2rem;
-    block-size: 3.2rem;
+    inline-size: min(3.2rem, 72px);
+    block-size: min(3.2rem, 72px);
     border: 0;
     border-radius: 50%;
     background: var(--color-tangerine-soft);
