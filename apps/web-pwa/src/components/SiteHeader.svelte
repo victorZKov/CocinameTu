@@ -9,6 +9,7 @@
 
   let { onGo, onPhoneCode }: Props = $props();
   let menu: HTMLElement | undefined = $state();
+  let opener: HTMLButtonElement | undefined = $state();
 
   // En un móvil la opción no sirve: las recetas ya están ahí. En un ordenador se enseña aunque
   // la ventana sea estrecha, porque al ampliar la página cuenta como estrecha.
@@ -19,6 +20,14 @@
     action();
   }
 
+  // Al salir con el tabulador el menú taparía lo que tiene el foco. Sin destino no se cierra:
+  // en Safari un toque en una opción no le da el foco y se perdería la pulsación.
+  function closeOnLeave(event: FocusEvent): void {
+    const next = event.relatedTarget;
+    if (!(next instanceof Node) || next === opener || menu?.contains(next)) return;
+    menu?.hidePopover();
+  }
+
   function follow(event: MouseEvent, path: string): void {
     event.preventDefault();
     pick(() => onGo(path));
@@ -27,8 +36,16 @@
 
 <header>
   <a class="logo" href="/" onclick={(event) => follow(event, '/')}>CocinameTu</a>
-  <button type="button" class="btn-pill btn-neutral" popovertarget="site-menu">Menú</button>
-  <nav id="site-menu" popover bind:this={menu} aria-label="Menú">
+  <button
+    type="button"
+    class="btn-pill btn-neutral"
+    popovertarget="site-menu"
+    bind:this={opener}
+    onfocusout={closeOnLeave}
+  >
+    Menú
+  </button>
+  <nav id="site-menu" popover bind:this={menu} aria-label="Menú" onfocusout={closeOnLeave}>
     <a href="/" onclick={(event) => follow(event, '/')}>Instalar la aplicación</a>
     <a href="/app" onclick={(event) => follow(event, '/app')}>
       Versión web, con menos opciones
