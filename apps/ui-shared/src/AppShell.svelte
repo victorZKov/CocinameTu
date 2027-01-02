@@ -94,6 +94,9 @@
   /** `true` mientras se añade o corrige: al terminar, «atrás» no vuelve a un formulario ya guardado. */
   let formOpen = false;
 
+  /** Número de la entrada del historial en la que se está. Cada entrada guarda el suyo en `n`. */
+  let entry: number = (history.state as { n?: number } | null)?.n ?? 0;
+
   function isForm(target: AppView): boolean {
     return target.name === 'add' || target.name === 'edit';
   }
@@ -112,7 +115,8 @@
 
   function go(next: AppView): void {
     if (isForm(next)) formOpen = true;
-    history.pushState({ view: next }, '');
+    entry += 1;
+    history.pushState({ view: next, n: entry }, '');
     show(next);
   }
 
@@ -123,7 +127,7 @@
   function finishForm(id: string): void {
     formOpen = false;
     const next: AppView = { name: 'recipe', id };
-    history.replaceState({ view: next }, '');
+    history.replaceState({ view: next, n: entry }, '');
     view = next;
     void loadRecipe(id);
     window.scrollTo(0, 0);
@@ -131,12 +135,22 @@
 
   $effect(() => {
     applyLargeText(readLargeText());
-    history.replaceState({ view }, '');
+    history.replaceState({ view, n: entry }, '');
     const onPop = (event: PopStateEvent): void => {
-      const target = (event.state as { view?: AppView } | null)?.view ?? { name: 'home' };
+      const state = event.state as { view?: AppView; n?: number } | null;
+      // Una entrada sin número no es de esta parte de la app: se toma como la anterior.
+      const n = state?.n ?? entry - 1;
+      if (setup?.locked) {
+        // Cerrada, «atrás» no cambia de pantalla: se vuelve a la entrada en la que se estaba. No se
+        // añade ninguna, así el historial queda igual al abrir.
+        if (n !== entry) history.go(entry - n);
+        return;
+      }
+      entry = n;
+      const target = state?.view ?? { name: 'home' };
       if (target.name === 'welcome' && setup?.done) {
         // El asistente ya ha terminado: sus pantallas no vuelven a salir.
-        history.replaceState({ view: { name: 'home' } satisfies AppView }, '');
+        history.replaceState({ view: { name: 'home' } satisfies AppView, n: entry }, '');
         show({ name: 'home' });
         afterWelcome?.();
         afterWelcome = null;
@@ -200,7 +214,7 @@
     const state = await backend.setup();
     if (!state.done) {
       view = { name: 'welcome', step: 0 };
-      history.replaceState({ view }, '');
+      history.replaceState({ view, n: entry }, '');
     }
     setup = state;
     if (!state.locked) {
