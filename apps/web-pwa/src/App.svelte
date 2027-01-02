@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { AppShell, prepareCoverForSharing, userMessage } from '@recetario/ui-shared';
+  import { AppShell, focusContent, prepareCoverForSharing, userMessage } from '@recetario/ui-shared';
+  import { tick } from 'svelte';
   import { downloadBase64File, downloadBytes } from './browserDownload.js';
   import EphemeralBanner from './components/EphemeralBanner.svelte';
   import InstallBanner from './components/InstallBanner.svelte';
@@ -71,10 +72,27 @@
   let vaultRecoveryBusy = $state(false);
   let vaultRecoveryError = $state('');
 
+  /** La dirección sin `#`, para distinguir otra página de un salto dentro de la misma. */
+  let pathname = window.location.pathname;
+
+  async function showRoute(): Promise<void> {
+    route = readRoute();
+    if (window.location.pathname === pathname) return;
+    pathname = window.location.pathname;
+    await tick();
+    focusMain();
+  }
+
+  /** Para que el lector de pantalla y el teclado sigan desde el contenido y no desde el principio. */
+  function focusMain(): void {
+    const main = document.querySelector('main');
+    if (main) focusContent(main);
+  }
+
   function go(path: string): void {
     history.pushState({}, '', path);
-    route = readRoute();
     window.scrollTo(0, 0);
+    void showRoute();
   }
 
   async function retryVaultFromBanner(): Promise<void> {
@@ -204,9 +222,7 @@
   });
 
   $effect(() => {
-    const sync = (): void => {
-      route = readRoute();
-    };
+    const sync = (): void => void showRoute();
     window.addEventListener('popstate', sync);
     window.addEventListener('hashchange', sync);
     return () => {
