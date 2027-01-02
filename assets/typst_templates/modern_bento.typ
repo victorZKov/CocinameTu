@@ -41,6 +41,10 @@
 )
 #set par(justify: true, leading: 0.65em)
 #show heading: set block(sticky: true)
+#show heading.where(level: 3): set text(size: 10pt)
+#show heading.where(level: 3): set block(above: 10pt, below: 6pt)
+#set list(marker: [·], body-indent: 0.35em)
+#set enum(numbering: n => [*#n.*], body-indent: 0.35em)
 
 #page(footer: none)[
   #align(center + horizon)[
@@ -117,15 +121,15 @@
           ]
         ]
       ]
-      #v(6pt)
-      #text(weight: "bold", fill: berry-ink)[Ingredientes:]
-      #for ing in recipe.ingredients [ · #ing ]
-      #v(6pt)
-      #for step in recipe.steps [
-        *#step.number.* #step.instruction
-        #if step.badge != none [ *(#step.badge)* ]
-        #linebreak()
-      ]
+      #heading(level: 3, outlined: false)[#text(fill: berry-ink)[Ingredientes:]]
+      #list(..recipe.ingredients.map(ing => [#ing]))
+      #heading(level: 3, outlined: false)[Preparación:]
+      #enum(
+        ..recipe.steps.map(step => enum.item(step.number)[
+          #step.instruction
+          #if step.badge != none [ *(#step.badge)* ]
+        ]),
+      )
     ]
     #v(8pt)
   ]

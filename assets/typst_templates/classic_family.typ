@@ -59,6 +59,10 @@
 )
 #set par(justify: true, leading: 0.68em)
 #show heading: set block(sticky: true)
+#show heading.where(level: 3): set text(size: 9.5pt)
+#show heading.where(level: 3): set block(above: 0pt, below: 7pt)
+#set list(marker: [•], body-indent: 0.35em)
+#set enum(numbering: n => [*#n.*], body-indent: 0.35em)
 
 // 1. PORTADILLA Y DEDICATORIA FAMILIAR
 #page(header: none, footer: none)[
@@ -170,19 +174,17 @@
         fill: card-bg,
         stroke: 0.5pt + border-warm,
       )[
-        #text(size: 9.5pt, weight: "bold", fill: accent-ink)[Ingredientes]
-        #v(4pt)
+        #heading(level: 3, outlined: false)[#text(fill: accent-ink)[Ingredientes]]
         #set text(size: 8.8pt)
-        #for ing in recipe.ingredients [
-          • #ing #linebreak()
-        ]
+        #list(..recipe.ingredients.map(ing => [#ing]))
       ],
       block(width: 100%)[
-        #text(size: 9.5pt, weight: "bold", fill: ink)[Preparación paso a paso]
-        #v(4pt)
-        #for step in recipe.steps [
-          #block(spacing: 5pt)[
-            *#step.number.* #step.instruction
+        #heading(level: 3, outlined: false)[Preparación paso a paso]
+        #enum(
+          tight: false,
+          spacing: 7pt,
+          ..recipe.steps.map(step => enum.item(step.number)[
+            #step.instruction
             #if step.badge != none [
               #h(4pt)
               #box(
@@ -192,8 +194,8 @@
                 stroke: 0.4pt + saffron-stroke,
               )[#text(size: 7.5pt, weight: "bold")[#step.badge]]
             ]
-          ]
-        ]
+          ]),
+        )
       ],
     )
     #v(10pt)
