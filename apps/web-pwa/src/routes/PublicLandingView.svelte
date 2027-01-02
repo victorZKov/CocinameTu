@@ -123,14 +123,21 @@
             Por WhatsApp o por correo. Quien la recibe la abre y la cocina sin instalar nada.
           </p>
         </div>
-        <div class="chat">
-          <p class="theirs">¿Cómo hacías las lentejas? A mí no me salen igual</p>
+        <div class="chat" role="group" aria-label="Ejemplo de conversación">
+          <p class="theirs">
+            <span class="visually-hidden">Te escriben:</span>
+            ¿Cómo hacías las lentejas? A mí no me salen igual
+          </p>
           <div class="mine">
+            <span class="visually-hidden">Tú respondes:</span>
             <strong>Lentejas de mamá</strong>
             <span>Para 4 personas</span>
             <span class="open">Ver la receta</span>
           </div>
-          <p class="mine">Hazlas a fuego lento, ahí está el truco</p>
+          <p class="mine">
+            <span class="visually-hidden">Tú respondes:</span>
+            Hazlas a fuego lento, ahí está el truco
+          </p>
         </div>
       </div>
     </section>
