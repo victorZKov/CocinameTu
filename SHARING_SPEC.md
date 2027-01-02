@@ -171,6 +171,11 @@ Al abrir un enlace `/s/{id}#key`, escanear un QR `COCINA1:` o abrir un archivo `
    * Si alguna candidata tiene el mismo contenido, la receta ya está; si hay candidatas pero ninguna coincide, hay conflicto con cambios respecto a la candidata principal (primero la de mismo `id`; después una receta que no sea variante).
    * "Guardar como variante familiar" guarda la receta recibida con identificadores nuevos y `variant_of_recipe_id` apuntando a la local. "Actualizar mi receta" conserva el `id`, la valoración, las veces cocinada y la fecha de alta de la local, y archiva la versión anterior en la tabla `recipe_history`.
    * El conflicto se vuelve a calcular al guardar: si el recetario cambió desde la vista previa, no se sobrescribe nada sin una decisión explícita.
+5. **Conflictos llegados de un ordenador conectado (`/v1/sync`):**
+   * La app los guarda en SQLite (tabla `sync_conflicts`, esquema v6) en la misma transacción que avanza la última secuencia descargada, porque el servidor no los vuelve a entregar.
+   * Los ofrece en cada sincronización y al abrir la app, también sin conexión, hasta que la persona decide. Cerrar la ventana no es una decisión. «Dejar la mía» sí lo es.
+   * Una versión nueva de la misma receta desde el mismo ordenador sustituye a la anterior.
+   * Se borran al decidir, cuando la receta del móvil ya es idéntica o cuando se desconecta el ordenador desde el móvil. Si se desconecta desde el propio ordenador o caduca su conexión, se conservan.
 
 ---
 

@@ -7,10 +7,11 @@ La aplicación la usa gente sin ninguna experiencia. Se comprueba cada pantalla 
 2. **Palabras de la calle.** Nunca «escalar», «OCR», «importar», «exportar», «cifrado», «sincronizar», «raciones» ni «AOVE» en pantalla. Se dice «para cuántas personas», «con una foto», «me la han enviado», «guardar una copia».
 3. **No se enseña un control que no hace nada**, ni una función que no termina de funcionar.
 4. **«Atrás» funciona siempre.** Cada pantalla es una entrada del historial. Al salir de un formulario guardado no se vuelve a él.
-5. **Lo que no se puede deshacer se pregunta**, con el botón de no hacerlo primero.
-6. **Letra base de 18px**, y 22px con «Letra grande» en Ajustes. Áreas táctiles de 48px como mínimo; botón principal de 60px. Texto blanco solo sobre `--color-action` (contraste 5:1), no sobre `--color-tangerine`.
+5. **Lo que no se puede deshacer se pregunta**, con el botón de no hacerlo primero. También desconectar un ordenador y borrar un dictado a medias.
+6. **Letra base de 18px**, y 22px con «Letra grande» en Ajustes. Son los tamaños con el navegador sin tocar: la letra se define en porcentaje y crece con la del navegador. En iPhone y iPad crece con el tamaño elegido en los ajustes del sistema, hasta 36px (`textSize.ts`). Áreas táctiles de 48px como mínimo; botón principal de 60px. Texto blanco solo sobre `--color-action` (contraste 5:1), no sobre `--color-tangerine`.
 7. **Una receta sin foto** lleva un dibujo según el tipo de plato, nunca un hueco gris.
 8. **Sin lógica de negocio en la interfaz.** Svelte pinta el estado y llama a Rust (IPC en la aplicación, `wasm-web` en el navegador).
+9. **Accesible según WCAG 2.2 AA.** Las reglas están en §5.2 y se comprueban en cada pantalla nueva.
 
 ---
 
@@ -27,9 +28,14 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
   /* Tipografía y Tinta */
   --text-primary: #1E1916;        /* Carbón cálido de máximo contraste (AAA) */
-  --text-secondary: #6B6158;      /* Metadatos, subtítulos y notas */
+  --text-secondary: #524941;      /* Metadatos, subtítulos y notas: 7:1 o más sobre los fondos claros */
+  --text-placeholder: #6B6158;    /* Texto de ejemplo de los campos: más claro que lo escrito */
   --text-on-accent: #FFFFFF;      /* Texto sobre botones vibrantes */
   --border-subtle: #EFEAE2;       /* Divisor suave de tarjetas */
+
+  /* Anillo de foco en dos colores: sobre fondo claro se ve el oscuro; sobre oscuro, el claro. */
+  --focus-ring: #1E1916;
+  --focus-ring-halo: #FFFFFF;
 
   /* Paleta Vibrante Pop + Variantes Pastel para Bento */
   --color-mint: #26C485;          /* Nutrición, salud, éxito, carbohidratos/verduras */
@@ -72,18 +78,20 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 * **Pestañas:** `Inicio`, `Recetas`, `Libro` (solo si el dispositivo puede crear los PDF) y `Ajustes`. Abajo en el móvil; a la izquierda desde 768px.
 * Al entrar en una receta, en un formulario o en una opción, las pestañas desaparecen y arriba queda «Volver».
 * `AppShell.svelte` guarda la pantalla en `history.state` como `AppView` (`types.ts`).
+* Al cambiar de pantalla, el foco va al título nuevo y el título de la página lleva el nombre de la pantalla (`screenFocus.ts`, `screenTitle.ts`).
+* La pestaña actual se distingue por el color y por una raya. Con la letra grande, las pestañas pasan a dos filas y el contenido deja debajo el alto real del menú.
 
 ---
 
 ## 4. Pantallas
 
 0. **Asistente de inicio (`WelcomeView`)**, la primera vez: nombre, tamaño de la letra y, en el móvil, abrir la aplicación con la huella, la cara o el código del móvil. Todo se puede dejar para después. No crea ninguna cuenta. La aplicación empieza sin recetas.
-   Con el cierre activado, `LockView` pide identificarse al abrir y al volver tras 3 minutos fuera. Rust no entrega ninguna receta mientras está cerrada (`src-tauri/src/setup.rs`). El cierre no cifra el archivo de recetas.
+   Con el cierre activado, `LockView` pide identificarse al abrir y al volver tras 3 minutos fuera. Rust no entrega ninguna receta mientras está cerrada (`src-tauri/src/setup.rs`). El cierre no cifra el archivo de recetas. Con el cierre activado, el selector de aplicaciones del móvil tampoco enseña las recetas.
 1. **Inicio (`HomeView`)**: «¿Qué cocinamos hoy?» con una receta distinta cada día y el botón «Ver la receta». Debajo, «Añadir una receta» con botones redondos (Con una foto, Escribirla, De internet o Pegar texto, Me la han enviado) y las últimas recetas. Sin recetas, solo invita a guardar la primera.
 2. **Recetas (`RecipesView`)**: buscador y lista.
 3. **Añadir (`AddRecipeView`)**: una pregunta por pantalla: nombre, personas, ingredientes, pasos y truco. Con foto o desde internet se revisa el resultado antes de guardar. El dictado de la Fase 8 se añade como otra forma más (`AddWay`).
 4. **Receta (`RecipeDetailView`)**: foto, nombre y tiempo; Enviar, Poner foto, Corregir y Borrar; truco; ingredientes con «N personas», que cambia las cantidades en la frase y en los pasos (`crates/domain/src/amounts.rs`: huevos enteros, medias cebollas, «1 diente» → «2 dientes»); pasos. Versiones sin gluten o con menos grasa y calorías, plegadas. Botón fijo «Empezar a cocinar».
-5. **Cocinar (`ActiveCookingView`)**: «Ten a mano» con los ingredientes, y después un paso por pantalla con letra grande. El reloj suena y vibra hasta que se para, y sigue en marcha al cambiar de paso. La pantalla no se apaga.
+5. **Cocinar (`ActiveCookingView`)**: «Ten a mano» con los ingredientes, y después un paso por pantalla con letra grande. El reloj suena y vibra hasta que se para, como mucho un minuto, y sigue en marcha al cambiar de paso. El aviso de que ha terminado se queda en pantalla hasta pulsar «Entendido». La pantalla no se apaga.
 6. **Libro (`BookView`)**: dibujo de la tapa y botón «Hacer el libro». Título, tipo de tapa y orden de las partes en pantallas propias. No se muestra precio de imprenta mientras no haya un proveedor real.
 7. **Ajustes (`SettingsView`)**: tamaño de la letra, guardar una copia (archivo `.cocina`) y ver las recetas en el ordenador.
 8. **Enviar (`ShareSheetBento`)**: botón «Enviar por WhatsApp o correo», que abre el menú del móvil. Debajo, pasarla con un código y guardarla en un archivo.
@@ -92,7 +100,15 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 
 ## 5. Criterios de Aceptación de UI para el Agente (Fase 5)
 1. **Cero dependencias externas en runtime:** La app abierta en modo avión debe cargar todas sus fuentes, iconos SVG, colores y animaciones sin un solo error de red en consola.
-2. **Accesibilidad:** Todos los botones con solo icono tienen `aria-label`; contraste de texto principal `>= 7:1`; soporte de navegación por teclado en escritorio/web.
+2. **Accesibilidad (WCAG 2.2 AA):**
+   * Contraste: texto principal y secundario `>= 7:1`; cualquier otro texto `>= 4,5:1`; bordes de los campos, anillos y marcas de lo elegido `>= 3:1`.
+   * Nada se corta, se monta ni obliga a desplazarse en horizontal a 320px de ancho con la letra al 200 %.
+   * Todo se puede hacer con el teclado y el foco se ve siempre. Ninguna acción deja el foco en `body`: al abrir, cerrar, guardar o borrar va al título o al botón que corresponde.
+   * Un botón que está esperando usa `aria-disabled` y no hace nada al pulsarlo. Con `disabled` perdería el foco.
+   * Las esperas y los resultados se escriben en una región `role="status"` que ya está en la página antes de que cambie su texto.
+   * Los errores se quedan en pantalla hasta pulsar «Cerrar». Las confirmaciones desaparecen solas (`Notices.svelte`).
+   * Lo elegido y lo que propone la aplicación no se distinguen solo por el color, y se ven con los colores forzados del sistema (`forced-colors`).
+   * Todos los botones con solo un icono tienen `aria-label`. Si una lista repite un botón, cada uno dice a qué elemento pertenece.
 3. **Rendimiento:** Transiciones suaves a 60 fps usando únicamente propiedades componibles por GPU (`transform`, `opacity`), sin librerías pesadas de animación.
 4. **Verificación automática:** `pnpm --filter @recetario/ui-shared check` (`svelte-check` + `tsc --noEmit`) sin errores ni warnings antes de cerrar la Fase 5.
 
@@ -101,7 +117,7 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 ## 6. Web `cocinametu.es`
 
 1. **Portada `/`. Tiene un único objetivo: que se instale la aplicación.** La página sigue una sola receta:
-   * *«Cuenta tu receta en voz alta y queda escrita»*, con el botón de instalar y `SpokenRecipe.svelte`: lo que se dice y lo que la aplicación escribe, sobre un mantel de cuadros. Lo propuesto va en amarillo. Empieza cuando se ve en pantalla, y cada línea se escribe al nombrarla. En el móvil el orden es título, demostración y botón de instalar; los tres tienen que caber en la primera pantalla de 412 × 732 y la demostración completa en la de 390 × 664. La explicación va después del botón. `web_home_example.rs` comprueba que el motor escribe exactamente eso.
+   * *«Cuenta tu receta en voz alta y queda escrita»*, con el botón de instalar y `SpokenRecipe.svelte`: lo que se dice y lo que la aplicación escribe, sobre un mantel de cuadros. Lo propuesto va en amarillo y subrayado, y se explica con texto. Se puede parar con «Parar» y repetir con «Verlo otra vez». Empieza cuando se ve en pantalla, y cada línea se escribe al nombrarla. En el móvil el orden es título, demostración y botón de instalar; los tres tienen que caber en la primera pantalla de 412 × 732 y la demostración completa en la de 390 × 664. La explicación va después del botón. `web_home_example.rs` comprueba que el motor escribe exactamente eso.
    * La foto a la libreta, las personas (`PeopleDemo.svelte`, que calcula con el motor en Wasm), cocinar paso a paso, enviarla y el libro. Cierra con preguntas y otra vez el botón de instalar.
    * No se anuncia nada que la aplicación no haga. Las condiciones del dictado están en las preguntas.
 
@@ -131,15 +147,15 @@ Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin t
    * Botón de micrófono redondo de `9rem`. Se pulsa una vez para empezar y «Ya está» para terminar; no hay que mantenerlo pulsado.
    * El estado se indica con texto, color y un círculo que sigue el volumen de la voz: *«Te escucho…»*, *«En pausa»*. Respeta `prefers-reduced-motion`.
    * El texto aparece a `1.4rem` mientras se habla.
-   * Un silencio no termina el dictado: pasa a *«En pausa»*, con **«Seguir hablando»**.
+   * Un silencio de 20 segundos no termina el dictado: pasa a pausa y lo explica, *«He dejado de escuchar porque había silencio. Pulsa Seguir hablando.»*, con **«Seguir hablando»**.
    * Al terminar, el texto ya ordenado se puede tocar y corregir. Acciones: **«Añadir más»**, **«Borrar y decirlo otra vez»** y **«Siguiente»**.
    * En la primera pantalla, *«Prefiero contarla toda seguida»* lleva al modo libre.
 3. **Revisión (*«¿Está bien?»*):**
    * Nombre, personas, ingredientes, pasos y truco. Cada casilla se corrige escribiendo o dictando.
-   * *«Nos falta saber»*, sobre `--color-saffron-soft`, pregunta por lo que falta: nombre, personas, ingredientes o pasos. Se puede guardar sin responder. Las cantidades las propone «Te ayudamos a completarla» (§8).
+   * *«Nos falta saber»*, sobre `--color-saffron-soft`, pregunta por lo que falta: nombre, personas, ingredientes o pasos. Para guardar hacen falta el nombre, los ingredientes y los pasos; el resto se puede dejar sin responder. Si al guardar falta uno, se marca su casilla, se dice qué escribir y el foco va a ella. Las cantidades las propone «Te ayudamos a completarla» (§8).
    * *«Ver lo que dije»* muestra lo dicho, sin ordenar.
 4. **En las casillas de escribir y de corregir una receta (`VoiceButton`):** botón con micrófono debajo de cada una. En el nombre, lo dictado sustituye a lo que había; en las demás, se añade en líneas nuevas. **«Deshacer»** lo quita. Mientras se dicta no se puede guardar.
-5. **Avisos:** permiso de micrófono denegado, idioma pendiente de descarga (con botón **«Descargar»**) y *«Tienes una receta a medias»*, con **«Seguir con ella»** y **«Borrarla y empezar otra»**. Pendiente: un botón que abra los ajustes del móvil cuando falta el permiso.
+5. **Avisos:** permiso de micrófono denegado, permiso de reconocimiento de voz denegado (solo en iOS anterior a 26), idioma pendiente de descarga (con botón **«Descargar»**) y *«Tienes una receta a medias»*, con **«Seguir con ella»** y **«Borrarla y empezar otra»**, que pregunta antes de borrar. Pendiente: un botón que abra los ajustes del móvil cuando falta el permiso.
 
 ## 8. Ayuda para Completar la Receta (`RecipeHelp.svelte` y `RecipeFields.svelte`)
 

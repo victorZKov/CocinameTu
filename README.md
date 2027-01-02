@@ -4,7 +4,7 @@
 *Local-First & Zero-Cloud-AI family recipe manager and print-ready cookbook publisher built in Rust & Svelte 5.*
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](./Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](./Cargo.toml)
 
 ---
 
@@ -73,7 +73,7 @@ CocinameTu/
 ## Guía de Compilación y Ejecución
 
 ### Requisitos
-- **Rust** `1.89+` (`rustup target add wasm32-unknown-unknown`, `rustfmt`, `clippy`). No requiere instalar SQLite ni `wasm-bindgen-cli` global en el sistema.
+- **Rust** `1.92+` (`rustup target add wasm32-unknown-unknown`, `rustfmt`, `clippy`). No requiere instalar SQLite ni `wasm-bindgen-cli` global en el sistema.
 - **Node.js** `22+` y **pnpm** `10+`.
 - **Linux (solo para compilar el binario gráfico de escritorio `--features desktop-wry` / CI):** cabeceras de desarrollo de WebKitGTK 4.1 y GTK 3 (`sudo apt-get install -y build-essential pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev patchelf`).
 

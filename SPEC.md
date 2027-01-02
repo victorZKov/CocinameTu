@@ -325,6 +325,7 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
    * Verifica resolución efectiva de cada foto ($\text{DPI} \ge 220$ a tamaño real en milímetros) y adapta automáticamente la plantilla si una foto antigua tiene baja resolución.
    * Compila localmente `interior.pdf` (con sangrado de `3mm`, margen interior *gutter* adaptado a tapa dura o espiral, control de viudas/huérfanas e índice alfabético automático por ingrediente).
    * Calcula el grosor exacto del lomo según el número final de páginas y el gramaje (`paper_ppi`) y compila `cover.pdf`.
+   * Los dos PDF salen etiquetados para lectores de pantalla (PDF/UA-1): título, encabezados, listas de ingredientes y pasos, y el nombre de la receta como texto alternativo de cada foto. Si PDF/UA-1 rechaza algo que ha escrito la persona, como un emoji sin dibujo en las fuentes, se exporta el PDF etiquetado sin esa norma. Texto de cocinar a 10 pt o más; el resto, a 9 pt o más.
 3. **Impresión y Encuadernación:**
    * **Modo Directo Gratuito:** Exporta los PDFs de imprenta listos para llevar a una encuadernadora local o imprimir en casa.
    * **Modo 1-Clic (Opcional):** Sube los dos PDFs generados a través del `relay-server` hacia una API Print-on-Demand (ej. Lulu Print API o Gelato API) previo pago en Stripe Checkout.

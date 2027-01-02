@@ -87,6 +87,9 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - [x] Cantidades recalculadas en la frase del ingrediente y en los pasos al cambiar de personas
 - [x] Portada orientada a instalar la aplicación e información técnica en `/tecnico`
 - [x] Aviso legal (`/aviso-legal`) y privacidad (`/privacidad` y «Ajustes»), con el plazo de los envíos comprobado por un test
+- [x] Auditoría de accesibilidad WCAG 2.2 AA de la aplicación, la web y el PDF del libro, con sus 105 incidencias resueltas (`UI_SPEC.md` §5.2)
+- [ ] Repasar en un iPhone y un Android reales: VoiceOver y TalkBack, letra del sistema grande, iconos de la barra de estado y selector de aplicaciones
+- [ ] Pasar los PDF del libro por un validador PDF/UA externo
 - [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
 
 Ocultado porque no funcionaba: precio de imprenta y copia en un NAS.
