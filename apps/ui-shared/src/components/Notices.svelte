@@ -61,17 +61,15 @@
     area.addEventListener('pointerdown', keep);
     area.addEventListener('pointerup', keep);
 
-    return {
-      destroy() {
-        observer.disconnect();
-        home.append(area);
-      },
+    return () => {
+      observer.disconnect();
+      home.append(area);
     };
   }
 </script>
 
 <div>
-  <div class="toast-area" use:followDialog>
+  <div class="toast-area" {@attach followDialog}>
     <!-- Las dos regiones están siempre, para que los lectores anuncien el texto cuando llega. -->
     <div role="status">
       {#if message}<p class="notice">{message}</p>{/if}

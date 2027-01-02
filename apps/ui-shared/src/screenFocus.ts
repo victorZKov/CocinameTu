@@ -1,7 +1,7 @@
 /** Pone el foco en un título o en una zona que no es un control. */
-export function focusContent(element: HTMLElement): void {
+export function focusContent(element: HTMLElement, options?: FocusOptions): void {
   if (!element.hasAttribute('tabindex')) element.tabIndex = -1;
-  element.focus();
+  element.focus(options);
 }
 
 /**

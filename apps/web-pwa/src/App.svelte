@@ -89,7 +89,8 @@
   /** Para que el lector de pantalla y el teclado sigan desde el contenido y no desde el principio. */
   function focusMain(): void {
     const main = document.querySelector('main');
-    if (main) focusContent(main);
+    // Sin desplazar: la página ya está donde tiene que estar.
+    if (main) focusContent(main, { preventScroll: true });
   }
 
   function go(path: string): void {
