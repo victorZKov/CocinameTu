@@ -578,7 +578,7 @@
       {/if}
       <ul class="rows">
         {#each computers as computer (computer.channel_id)}
-          <li class="row">
+          <li class="row computer">
             <span class="row-text">
               <strong>{computer.device_label}</strong>
               <small>Conectado {connectedAt(computer.paired_at_unix)}</small>
@@ -790,6 +790,15 @@
     display: grid;
     gap: 0.7rem;
     font-size: 1.1rem;
+  }
+
+  /* Con la letra grande el botón pasa debajo; si no, el texto queda en una letra por línea. */
+  .computer {
+    flex-wrap: wrap;
+  }
+
+  .computer .row-text {
+    flex: 1 1 10rem;
   }
 
   summary {
