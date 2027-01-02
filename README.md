@@ -1,5 +1,7 @@
 # CocinameTu
 
+[English version](./README-en.md)
+
 **Recetario familiar y editor de libros de cocina *Local-First & Zero-Cloud-AI*, escrito en Rust y Svelte 5.**  
 *Local-First & Zero-Cloud-AI family recipe manager and print-ready cookbook publisher built in Rust & Svelte 5.*
 
@@ -37,6 +39,7 @@ CocinameTu/
 ├── SHARING_SPEC.md             # Especificación de compartición autoalojada y offline (Fase 7)
 ├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
 ├── progress.md                 # Estado actualizado del roadmap por fases
+├── *-en.md                     # Traducción al inglés de los documentos anteriores
 ├── prompts/                    # Playbook de prompts fase a fase para agentes de IA
 ├── scripts/
 │   └── download-embedding-model.sh # Descarga reproducible de modelos con verificación SHA-256
