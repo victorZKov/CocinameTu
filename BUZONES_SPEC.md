@@ -38,11 +38,19 @@ Un buzón es un lugar común de recetas para varias personas.
 - Sustituye a «Recibir recetas de la familia» en Ajustes. Con al menos un buzón, también se llega desde el filtro de la lista.
 - Crear: se pide el nombre del buzón y el nombre con el que te verán los demás.
 - Cada buzón: sus recetas, sus miembros, «Invitar», y «Salir» o «Cerrar el buzón».
-- Las peticiones salen en Inicio y en el buzón: «Rosa quiere entrar en Familia Zaragoza», con «Aceptar» y «No aceptar».
+- Las peticiones salen en Avisos (2.5) y en el buzón: «Rosa quiere entrar en Familia Zaragoza», con «Aceptar» y «No aceptar».
 
 ### 2.4. Invitación
 - El enlace abre la app: «¿Quieres entrar en el buzón Familia Zaragoza?». Se pide el nombre y queda «Esperando a que te acepten».
 - No hay avisos con la app cerrada: la petición y la respuesta se ven al abrirla.
+
+### 2.5. Avisos
+- Botón con una campana y la palabra «Avisos» en Inicio, con el número de avisos sin ver.
+- Avisos que piden respuesta: alguien quiere entrar. Se quedan arriba hasta que se contestan.
+- Avisos informativos: te han aceptado o no, recetas nuevas (agrupadas: «Rosa ha puesto 3 recetas en Familia Zaragoza»), alguien ha salido, te han sacado o se ha cerrado el buzón. Al tocarlos se abre la receta o el buzón.
+- Una receta corregida o quitada no genera aviso.
+- Se marcan como vistos al abrir la pantalla y se borran a los 30 días. Se guardan solo en el móvil (`mailbox_notices`), que los crea al sincronizar: el servidor no los conoce.
+- Cada buzón permite silenciar los avisos de recetas nuevas.
 
 ## 3. Datos en el móvil (`crates/db`)
 
