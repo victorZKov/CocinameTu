@@ -74,7 +74,7 @@
   #for recipe in chapter.recipes [
     #block(breakable: false, sticky: true)[
       #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
-      #text(size: 10pt, fill: muted)[#recipe.servings_base raciones#if recipe.total_minutes > 0 [ · #recipe.total_minutes min]]
+      #text(size: 10pt, fill: muted)[Para #recipe.servings_base #if recipe.servings_base == 1 [persona] else [personas]#if recipe.total_minutes > 0 [ · #recipe.total_minutes min]]
       #if recipe.author_note != none [
         #v(4pt)
         #block(width: 100%, inset: 8pt, radius: 6pt, fill: saffron-soft)[

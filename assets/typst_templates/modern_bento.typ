@@ -109,7 +109,7 @@
         #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[
-          #text(size: 10pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]
+          #text(size: 10pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]Para #recipe.servings_base #if recipe.servings_base == 1 [persona] else [personas]]
         ]
         #h(4pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: mint-soft)[

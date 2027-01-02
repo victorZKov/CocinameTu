@@ -118,7 +118,7 @@
       #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
       #v(2pt)
       #text(size: 10pt, fill: muted)[
-        *Raciones:* #recipe.servings_base #if recipe.total_minutes > 0 [· *Tiempo total:* #recipe.total_minutes min ]· *Dificultad:* #recipe.difficulty_es · *Categoría:* #recipe.category_es
+        Para #recipe.servings_base #if recipe.servings_base == 1 [persona] else [personas] #if recipe.total_minutes > 0 [· *Tiempo total:* #recipe.total_minutes min ]· *Dificultad:* #recipe.difficulty_es · *Categoría:* #recipe.category_es
       ]
       #v(4pt)
 

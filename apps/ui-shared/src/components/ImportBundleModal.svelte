@@ -249,7 +249,7 @@
     }
   }
 
-  /** Calorías por ración de cada receta recibida, para la vista previa. Si falla, no se muestran. */
+  /** Calorías por persona de cada receta recibida, para la vista previa. Si falla, no se muestran. */
   async function loadCalories(current: ImportPreview): Promise<void> {
     for (const entry of current.recipes) {
       try {
@@ -449,8 +449,8 @@
     if (done.saved_as_variant > 0) {
       lines.push(
         done.saved_as_variant === 1
-          ? '1 guardada como variante familiar.'
-          : `${done.saved_as_variant} guardadas como variantes familiares.`,
+          ? '1 guardada al lado de la tuya.'
+          : `${done.saved_as_variant} guardadas al lado de las tuyas.`,
       );
     }
     if (done.updated > 0) {
@@ -630,11 +630,11 @@
               <div class="recipe-text">
                 <strong>{entry.card.doc.title}</strong>
                 <span class="meta">
-                  {entry.card.total_minutes > 0 ? `${entry.card.total_minutes} min · ` : ''}{entry.card.doc
-                    .servings_base}
-                  {entry.card.doc.servings_base === 1 ? 'ración' : 'raciones'}
+                  {entry.card.total_minutes > 0 ? `${entry.card.total_minutes} min · para` : 'Para'}
+                  {entry.card.doc.servings_base}
+                  {entry.card.doc.servings_base === 1 ? 'persona' : 'personas'}
                   {#if kcalByIndex[entry.index] !== undefined}
-                    · {kcalByIndex[entry.index]} kcal por ración
+                    · {kcalByIndex[entry.index]} kcal por persona
                   {/if}
                 </span>
               </div>
