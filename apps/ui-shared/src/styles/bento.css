@@ -235,7 +235,7 @@ dialog.bento-dialog::backdrop {
 }
 
 .btn-primary-berry {
-  background: var(--color-berry);
+  background: var(--color-berry-ink);
   color: var(--text-on-accent);
   min-block-size: var(--cta-height);
 }
