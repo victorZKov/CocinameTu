@@ -36,6 +36,7 @@
   /* Tipografía y Tinta */
   --text-primary: #1E1916;        /* Carbón cálido de máximo contraste (AAA) */
   --text-secondary: #524941;      /* Metadatos, subtítulos y notas: 7:1 o más sobre los fondos claros */
+  --text-placeholder: #6B6158;    /* Texto de ejemplo de los campos: más claro que lo escrito */
   --text-on-accent: #FFFFFF;      /* Texto sobre botones vibrantes */
   --border-subtle: #EFEAE2;       /* Divisor suave de tarjetas */
 
