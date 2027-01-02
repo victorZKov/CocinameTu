@@ -63,9 +63,12 @@ code {
   min-inline-size: var(--target-min);
 }
 
-:where(button, [role="button"], a, input, select, textarea):focus-visible {
-  outline: 3px solid var(--color-tangerine);
+:where(button, [role="button"], a, input, select, textarea, summary):focus-visible {
+  outline: 3px solid var(--focus-ring);
   outline-offset: 3px;
+  /* Rellena el hueco entre el control y el contorno. !important para que ganen los dos colores
+     a la sombra propia de algunos botones. */
+  box-shadow: 0 0 0 3px var(--focus-ring-halo) !important;
 }
 
 /* Utilidad accesible Visually Hidden (Modern Web Guidance) */
@@ -469,8 +472,9 @@ html[data-letra='grande'] {
 }
 
 .photo-button:focus-within {
-  outline: 3px solid var(--color-tangerine);
+  outline: 3px solid var(--focus-ring);
   outline-offset: 3px;
+  box-shadow: 0 0 0 3px var(--focus-ring-halo) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -135,8 +135,14 @@
   }
 
   .search:focus-within {
-    outline: 3px solid var(--color-tangerine);
-    outline-offset: 2px;
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 3px;
+    box-shadow: 0 0 0 3px var(--focus-ring-halo);
+  }
+
+  /* El anillo lo dibuja la caja entera; el del campo taparía su borde. */
+  .search input:focus-visible {
+    box-shadow: none !important;
   }
 
   .search input {

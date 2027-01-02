@@ -40,6 +40,10 @@
   --text-on-accent: #FFFFFF;      /* Texto sobre botones vibrantes */
   --border-subtle: #EFEAE2;       /* Divisor suave de tarjetas */
 
+  /* Anillo de foco en dos colores: sobre fondo claro se ve el oscuro; sobre oscuro, el claro. */
+  --focus-ring: #1E1916;
+  --focus-ring-halo: #FFFFFF;
+
   /* Paleta Vibrante Pop + Variantes Pastel para Bento */
   --color-mint: #26C485;          /* Nutrición, salud, éxito, carbohidratos/verduras */
   --color-mint-soft: #EBF9F3;
