@@ -35,6 +35,10 @@
     vegan: 'Vegana',
     vegetarian: 'Vegetariana',
   };
+
+  function grams(value: number): string {
+    return value.toFixed(1).replace('.', ',');
+  }
 </script>
 
 <section class="bento-card nutrition-bento" aria-labelledby="nutrition-rings-heading">
@@ -53,7 +57,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Proteína: {nutrition.protein_g.toFixed(1)} gramos por persona"
+          aria-label="Proteína: {grams(nutrition.protein_g)} gramos por persona, de {nutrition.protein_ring_ref_g} de referencia"
         >
           <circle cx="42" cy="42" r={RING_RADIUS} stroke="#FFF1F4" stroke-width="8" fill="none" />
           <circle
@@ -81,7 +85,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Carbohidratos: {nutrition.carbs_g.toFixed(1)} gramos por persona"
+          aria-label="Hidratos: {grams(nutrition.carbs_g)} gramos por persona, de {nutrition.carbs_ring_ref_g} de referencia"
         >
           <circle cx="42" cy="42" r={RING_RADIUS} stroke="#EBF9F3" stroke-width="8" fill="none" />
           <circle
@@ -109,7 +113,7 @@
           height="84"
           viewBox="0 0 84 84"
           role="img"
-          aria-label="Grasas: {nutrition.fat_g.toFixed(1)} gramos por persona"
+          aria-label="Grasas: {grams(nutrition.fat_g)} gramos por persona, de {nutrition.fat_ring_ref_g} de referencia"
         >
           <circle cx="42" cy="42" r={RING_RADIUS} stroke="#FFF2EB" stroke-width="8" fill="none" />
           <circle
@@ -131,6 +135,11 @@
         <span class="ring-label">Grasas</span>
       </div>
     </div>
+
+    <p class="rings-note">
+      Un círculo completo son {nutrition.protein_ring_ref_g} g de proteína,
+      {nutrition.carbs_ring_ref_g} g de hidratos o {nutrition.fat_ring_ref_g} g de grasas por persona.
+    </p>
 
     <div class="nutri-footer">
       {#each nutrition.dietary_badges as badge}
@@ -205,6 +214,12 @@
     font-size: 0.82rem;
     font-weight: 700;
     color: var(--text-secondary);
+  }
+
+  .rings-note {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+    text-align: center;
   }
 
   .nutri-footer {

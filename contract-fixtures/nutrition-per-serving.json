@@ -10,6 +10,9 @@
   "protein_ring_fraction": 0.0933,
   "carbs_ring_fraction": 0.2118,
   "fat_ring_fraction": 0.3067,
+  "protein_ring_ref_g": 45.0,
+  "carbs_ring_ref_g": 85.0,
+  "fat_ring_ref_g": 45.0,
   "allergens": ["gluten"],
   "dietary_badges": ["vegano"],
   "confidence_coverage": 92.0

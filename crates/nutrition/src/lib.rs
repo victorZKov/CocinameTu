@@ -820,6 +820,10 @@ pub struct NutritionReport {
     pub carbs_ring_fraction: f64,
     /// Fracción normalizada `[0.0, 1.0]` respecto a `FAT_RING_REF_G`.
     pub fat_ring_fraction: f64,
+    /// Gramos por ración que llenan cada anillo, para escribirlos en pantalla.
+    pub protein_ring_ref_g: f64,
+    pub carbs_ring_ref_g: f64,
+    pub fat_ring_ref_g: f64,
     pub allergens: Vec<String>,
     pub dietary_flags: Vec<String>,
     pub resolved_ingredients: usize,
@@ -1048,6 +1052,9 @@ pub fn analyze_recipe_nutrition(
         protein_ring_fraction,
         carbs_ring_fraction,
         fat_ring_fraction,
+        protein_ring_ref_g: PROTEIN_RING_REF_G,
+        carbs_ring_ref_g: CARBS_RING_REF_G,
+        fat_ring_ref_g: FAT_RING_REF_G,
         allergens,
         dietary_flags,
         resolved_ingredients: numerator,
@@ -2180,6 +2187,9 @@ mod tests {
         assert_eq!(zero.protein_ring_fraction, 0.0);
         assert_eq!(zero.carbs_ring_fraction, 0.0);
         assert_eq!(zero.fat_ring_fraction, 0.0);
+        assert_eq!(zero.protein_ring_ref_g, PROTEIN_RING_REF_G);
+        assert_eq!(zero.carbs_ring_ref_g, CARBS_RING_REF_G);
+        assert_eq!(zero.fat_ring_ref_g, FAT_RING_REF_G);
 
         let half = analyze_recipe_nutrition(&make_doc("mezcla_mitad"), &catalog).expect("half ok");
         assert!((half.protein_ring_fraction - 0.5).abs() < 1e-9);

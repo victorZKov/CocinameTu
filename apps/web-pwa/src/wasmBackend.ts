@@ -121,6 +121,9 @@ interface RawNutritionReport {
   protein_ring_fraction: number;
   carbs_ring_fraction: number;
   fat_ring_fraction: number;
+  protein_ring_ref_g: number;
+  carbs_ring_ref_g: number;
+  fat_ring_ref_g: number;
   allergens: string[];
   dietary_flags: string[];
   confidence_coverage: number;
@@ -1043,6 +1046,9 @@ export class WasmPwaBackend implements RecetarioBackend {
       protein_ring_fraction: raw.protein_ring_fraction,
       carbs_ring_fraction: raw.carbs_ring_fraction,
       fat_ring_fraction: raw.fat_ring_fraction,
+      protein_ring_ref_g: raw.protein_ring_ref_g,
+      carbs_ring_ref_g: raw.carbs_ring_ref_g,
+      fat_ring_ref_g: raw.fat_ring_ref_g,
       allergens: raw.allergens,
       dietary_badges: badges,
       confidence_coverage: raw.confidence_coverage,

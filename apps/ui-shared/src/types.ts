@@ -217,6 +217,9 @@ export interface NutritionPerServingView {
   protein_ring_fraction: number;
   carbs_ring_fraction: number;
   fat_ring_fraction: number;
+  protein_ring_ref_g: number;
+  carbs_ring_ref_g: number;
+  fat_ring_ref_g: number;
   allergens: string[];
   dietary_badges: string[];
   confidence_coverage: number;
