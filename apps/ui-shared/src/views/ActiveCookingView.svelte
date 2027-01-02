@@ -144,9 +144,11 @@
 
 <section class="cook" aria-label="Cocinar paso a paso">
   <header>
-    <strong>
-      {#if step}Paso {index + 1} de {recipe.steps.length}{:else}{recipe.title}{/if}
-    </strong>
+    {#if step}
+      <h1 class="where">Paso {index + 1} de {recipe.steps.length}</h1>
+    {:else}
+      <strong>{recipe.title}</strong>
+    {/if}
     <button type="button" class="btn-pill btn-neutral" onclick={onExit}>Salir</button>
   </header>
 
@@ -254,6 +256,13 @@
     justify-content: space-between;
     gap: 1rem;
     font-size: 1.1rem;
+  }
+
+  /* Es el encabezado principal del paso, con el mismo aspecto que el nombre de la receta. */
+  .where {
+    font: inherit;
+    font-weight: 700;
+    letter-spacing: normal;
   }
 
   .body {
