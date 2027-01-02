@@ -30,6 +30,8 @@
   let cookedMarked = $state(false);
   /** Encabezado de la pantalla que se ve: recibe el foco al entrar y al cambiar de paso. */
   let heading = $state<HTMLElement>();
+  /** Lo que lee el lector de pantalla al cambiar de paso o añadir un minuto. */
+  let announcement = $state('');
 
   let lines = $derived(ingredients ?? recipe.ingredients.map((entry) => entry.display_text));
   let step = $derived(recipe.steps[index] ?? null);
@@ -111,6 +113,7 @@
       prepareAlarm();
       clock.endsAt += 60_000;
     }
+    announcement = `Quedan ${spokenTime(clock.left)}`;
   }
 
   function silence(): void {
@@ -133,9 +136,26 @@
   // El botón que abrió este modo ya no está: sin esto el foco queda en el documento.
   onMount(() => void focusHeading());
 
+  function spokenStep(): string {
+    if (!step) return '';
+    const heat =
+      step.temperature_celsius !== null ? ` A ${step.temperature_celsius} grados.` : '';
+    return `Paso ${index + 1} de ${recipe.steps.length}. ${step.instruction}${heat}`;
+  }
+
+  function spokenTime(seconds: number): string {
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    const parts = [];
+    if (minutes > 0) parts.push(`${minutes} ${minutes === 1 ? 'minuto' : 'minutos'}`);
+    if (rest > 0) parts.push(`${rest} ${rest === 1 ? 'segundo' : 'segundos'}`);
+    return parts.join(' y ');
+  }
+
   function goTo(next: number): void {
     index = next;
     window.scrollTo(0, 0);
+    announcement = spokenStep();
     void focusHeading();
   }
 
@@ -186,7 +206,9 @@
     </button>
   {/each}
 
-  <div class="body" aria-live="polite">
+  <p class="visually-hidden" role="status">{announcement}</p>
+
+  <div class="body">
     {#if finished}
       <span class="done"><Icon name="check" size={56} /></span>
       <h1 tabindex="-1" bind:this={heading}>¡Ya está! Que aproveche.</h1>
