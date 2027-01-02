@@ -4038,8 +4038,8 @@ mod tests {
         assert!(interior_pdf.starts_with(b"%PDF-1."));
         assert!(
             interior_pdf
-                .windows(b"/Subtype /Image".len())
-                .any(|w| w == b"/Subtype /Image"),
+                .windows(b"/Subtype/Image".len())
+                .any(|w| w == b"/Subtype/Image"),
             "el PDF interior de classic_family debe incluir el objeto de imagen"
         );
     }
