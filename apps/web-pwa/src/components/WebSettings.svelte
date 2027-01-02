@@ -84,8 +84,9 @@
       <span class="row-text">
         <strong>Ver las recetas de mi móvil</strong>
         <small>
-          Se copian aquí. Lo que cambies aquí no cambia en el móvil. Si cierras o recargas la
-          página, tendrás que conectar el móvil otra vez
+          Se copian aquí. Lo que guardes aquí llega también al móvil, que te pregunta antes de cambiar
+          una receta suya. Lo que borres aquí sigue en el móvil. Si cierras o recargas la página,
+          tendrás que conectar el móvil otra vez
         </small>
       </span>
       <span class="row-arrow"><Icon name="arrow" size={22} /></span>

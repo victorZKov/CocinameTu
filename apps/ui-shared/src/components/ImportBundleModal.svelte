@@ -572,7 +572,7 @@
         <input
           bind:this={fileInputEl}
           type="file"
-          accept=".cocina,application/vnd.cocinametu.bundle"
+          accept=".cocina,application/vnd.cocinametu.bundle,application/octet-stream"
           hidden
           onchange={(e) => void handleFilePick(e)}
         />

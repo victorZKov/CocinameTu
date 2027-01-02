@@ -152,9 +152,6 @@
           : `${res.conflicts_count} recetas con cambios por revisar`,
       );
     }
-    if (res.deleted > 0) {
-      parts.push(res.deleted === 1 ? '1 receta borrada' : `${res.deleted} recetas borradas`);
-    }
     if (res.skipped_deltas > 0) {
       const missing =
         res.skipped_deltas === 1
@@ -180,7 +177,7 @@
         const list = (await backend.listLinkedBrowsers?.()) ?? [];
         computers = list.filter(stillListed);
       }
-      if (res.saved_new > 0 || res.deleted > 0) {
+      if (res.saved_new > 0) {
         await onRestored?.();
       }
       if (res.import_previews.length > 0) {
@@ -189,7 +186,6 @@
       const hasChanges =
         res.saved_new > 0 ||
         res.conflicts_count > 0 ||
-        res.deleted > 0 ||
         res.skipped_deltas > 0;
       if (hasChanges || !silentOnEmpty) {
         syncStatus = formatSyncSummary(res);

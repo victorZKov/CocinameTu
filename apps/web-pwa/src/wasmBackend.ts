@@ -812,16 +812,13 @@ export class WasmPwaBackend implements RecetarioBackend {
     return { appliedDeltas: applied, skippedDeltas: skipped, revoked: false };
   }
 
-  private async pushSyncDeltaIfLinked(
-    upserted: RecipeDocV1[],
-    deletedIds: string[] = [],
-  ): Promise<void> {
-    if (!this.linkedChannelId || upserted.length + deletedIds.length === 0) return;
+  private async pushSyncDeltaIfLinked(upserted: RecipeDocV1[]): Promise<void> {
+    if (!this.linkedChannelId || upserted.length === 0) return;
     try {
       const deltaPayload = {
         exported_at_unix: Math.floor(Date.now() / 1000),
         upserted_recipes: upserted.map((recipe) => ({ recipe, cover_webp: null })),
-        deleted_recipe_ids: deletedIds,
+        deleted_recipe_ids: [],
       };
       const opaque = wasm_seal_active_sync_delta(JSON.stringify(deltaPayload));
       const copy = new Uint8Array(opaque.byteLength);
@@ -965,12 +962,12 @@ export class WasmPwaBackend implements RecetarioBackend {
     return card;
   }
 
+  /** Borra la receta solo de este navegador: en el móvil conectado sigue. */
   async deleteRecipe(recipeId: string): Promise<void> {
     await this.ensureOpened();
     this.recipes = this.recipes.filter((r) => r.doc.id !== recipeId);
     await this.persistIfConfigured();
     this.notifyState();
-    await this.pushSyncDeltaIfLinked([], [recipeId]);
   }
 
   async updateRecipe(recipe: RecipeDocV1): Promise<RecipeCardItem> {

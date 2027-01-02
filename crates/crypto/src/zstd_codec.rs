@@ -6,6 +6,9 @@ use crate::CryptoError;
 
 /// Límite defensivo contra bombas de descompresión (32 MiB por sobre o receta compartida).
 pub const MAX_DECOMPRESSED_SHARE_BYTES: usize = 32 * 1024 * 1024;
+/// Límite de un archivo `.cocina` descomprimido. Es mayor que el de un envío porque el archivo puede
+/// llevar el recetario entero, y cada byte de foto ocupa unos 3,6 bytes en el JSON.
+pub const MAX_DECOMPRESSED_COCINA_BYTES: usize = 256 * 1024 * 1024;
 const RFC8878_ZSTD_MAGIC_LE: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const RFC8878_MAX_BLOCK_SIZE: usize = 128 * 1024;
 

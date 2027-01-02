@@ -5,7 +5,6 @@
 //! bloqueado, soltar el bloqueo, hacer la petición HTTP y volver a bloquear para guardar el resultado.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,7 +37,7 @@ use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    collaborative_mailbox_row_from_record, cover_path, enqueue_sync_for_active_browsers,
+    collaborative_mailbox_row_from_record, enqueue_sync_for_active_browsers,
     generate_owner_token_b64, index_recipe_embedding, map_stored_to_card,
     owner_token_hash_from_b64, prepare_save_input, store_cover, CollaborativeMailboxRecord,
     CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState, BASE64_STD,
@@ -183,7 +182,6 @@ pub struct ImportResultDto {
 pub struct SyncPullResultDto {
     pub saved_new: u32,
     pub already_present: u32,
-    pub deleted: u32,
     pub conflicts_count: u32,
     pub import_previews: Vec<ImportPreviewDto>,
     pub revoked_channels: Vec<String>,
@@ -1052,8 +1050,14 @@ impl TauriCoreState {
             }
         }
 
-        let bytes = export_cocina_bundle(&bundle, passphrase, argon2_params)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let bytes =
+            export_cocina_bundle(&bundle, passphrase, argon2_params).map_err(|e| match e {
+                CryptoError::CocinaFileTooLarge { .. } => sharing_error(
+                    "cocina_file_too_large",
+                    "Tus recetas y sus fotos no caben en este archivo. En «Ajustes», «Guardar una copia», elige «Guardar copia completa».",
+                ),
+                other => TauriBoundaryError::CryptoOrBackup(other.to_string()),
+            })?;
         Ok(CocinaFileExportDto {
             filename: format!("{stem}.cocina"),
             saved_path: None,
@@ -1590,6 +1594,7 @@ impl TauriCoreState {
     /// Lista los buzones propios persistidos junto con el número de envíos pendientes en el servidor.
     pub async fn list_collaborative_mailboxes(
         &self,
+        check_pending: bool,
     ) -> Result<Vec<CollaborativeMailboxDto>, TauriBoundaryError> {
         let mut snapshots: Vec<(String, String, String, i64, zeroize::Zeroizing<String>)> = {
             let guard = self
@@ -1615,16 +1620,20 @@ impl TauriCoreState {
         let client = http_client()?;
         let mut out = Vec::with_capacity(snapshots.len());
         for (box_id, invite_url, relay_base_url, created_at_unix, owner_token_b64) in snapshots {
-            let pending_count = fetch_mailbox_items_meta(
-                &client,
-                &relay_base_url,
-                &box_id,
-                &owner_token_b64,
-                MAX_MAILBOX_LIST_BYTES,
-            )
-            .await
-            .ok()
-            .map(|items| items.len());
+            let pending_count = if check_pending {
+                fetch_mailbox_items_meta(
+                    &client,
+                    &relay_base_url,
+                    &box_id,
+                    &owner_token_b64,
+                    MAX_MAILBOX_LIST_BYTES,
+                )
+                .await
+                .ok()
+                .map(|items| items.len())
+            } else {
+                None
+            };
             out.push(CollaborativeMailboxDto {
                 box_id,
                 invite_url,
@@ -2391,27 +2400,10 @@ impl TauriCoreState {
 
                 let mut conflicts = Vec::new();
                 for delta in decrypted {
-                    for del_id in delta.deleted_recipe_ids {
-                        conflicts.push(SyncConflictChange::Drop {
-                            recipe_id: del_id.clone(),
-                        });
-                        let removed = db
-                            .soft_delete_recipe(&del_id, None)
-                            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-                        if removed {
-                            cover_images.remove(&del_id);
-                            if let Some(path) = cover_path(media_dir.as_deref(), &del_id) {
-                                let _ = fs::remove_file(path);
-                            }
-                            enqueue_sync_for_active_browsers(
-                                db,
-                                linked_browsers,
-                                &del_id,
-                                PendingSyncOp::Delete,
-                                Some(&channel_id),
-                            )?;
-                            result.deleted = result.deleted.saturating_add(1);
-                        }
+                    // Lo que se borra en un ordenador sigue en el móvil. Solo se retira el cambio de
+                    // esa receta que estuviera por revisar.
+                    for recipe_id in delta.deleted_recipe_ids {
+                        conflicts.push(SyncConflictChange::Drop { recipe_id });
                     }
 
                     for SharedRecipeBundle { recipe, cover_webp } in delta.upserted_recipes {

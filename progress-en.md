@@ -97,7 +97,7 @@ Pending after Phase 7 (details in `SHARING_SPEC.md`):
 
 Hidden because it did not work: print price and backup to a NAS.
 Collaborative family mailbox (`APP-26`): the native app persists in SQLite the private 32-byte `X-Wing` seed and the confirmation `owner_token`, protects already created mailboxes against repeated registrations or network failures, collects and decrypts paginated shares without blocking on unreadable envelopes, and confirms deletion on the server after saving or discarding each recipe.
-Two-way synchronisation with linked browsers (`/v1/sync/{channel_id}`): the phone publishes differential deltas (additions, edits, imports and deletions, with a persistent queue in SQLite in case of network outages) and downloads the changes made on the web without silently overwriting conflicts.
+Two-way synchronisation with linked browsers (`/v1/sync/{channel_id}`): the phone publishes differential deltas (additions, edits, imports and deletions, with a persistent queue in SQLite in case of network outages) and downloads the additions and edits made on the web without silently overwriting conflicts. What is deleted on the web is not deleted on the phone.
 Linked browsers, with the channel key and the revocation secret, are stored in SQLite: after closing the app they are still in the list and can be revoked. A browser is marked as revoked only when the server confirms it; until then it remains pending revocation, without synchronising, and the revocation is retried. Showing that state in the interface list is still missing.
 
 ### Phase 8: Recipe Dictation by Voice (`SPEC.md` §6.6, `UI_SPEC.md` §7)

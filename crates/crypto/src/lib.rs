@@ -56,8 +56,8 @@ pub use typed_code::{
 };
 pub use zstd_codec::{
     compress_zstd, compress_zstd_pure_rust, compress_zstd_with_level, decompress_zstd_bounded,
-    encode_rfc8878_raw_frame, DEFAULT_ZSTD_LEVEL, MAX_DECOMPRESSED_SHARE_BYTES,
-    OFFLINE_QR_ZSTD_LEVEL,
+    encode_rfc8878_raw_frame, DEFAULT_ZSTD_LEVEL, MAX_DECOMPRESSED_COCINA_BYTES,
+    MAX_DECOMPRESSED_SHARE_BYTES, OFFLINE_QR_ZSTD_LEVEL,
 };
 
 /// Tamaños canónicos de primitivas criptográficas post-cuánticas y simétricas.
@@ -152,6 +152,9 @@ pub enum CryptoError {
 
     #[error("cabecera de archivo .cocina inválida o versión no reconocida")]
     InvalidCocinaHeader,
+
+    #[error("las recetas y sus fotos ({actual} bytes) no caben en un archivo .cocina ({max_bytes} bytes)")]
+    CocinaFileTooLarge { actual: usize, max_bytes: usize },
 
     #[error("este archivo .cocina está cifrado y requiere contraseña para abrirse")]
     CocinaPassphraseRequired,

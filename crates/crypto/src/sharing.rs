@@ -13,7 +13,7 @@ use crate::{
     decrypt_backup_with_passphrase, encode_base64url, encode_qr_svg_geometry,
     encrypt_backup_with_passphrase, fill_random_bytes, open_direct_share, seal_direct_share,
     Argon2BackupParams, CryptoError, ShareSymmetricKey, SharedRecipeBundle,
-    MAX_DECOMPRESSED_SHARE_BYTES, OFFLINE_QR_ZSTD_LEVEL,
+    MAX_DECOMPRESSED_COCINA_BYTES, OFFLINE_QR_ZSTD_LEVEL,
 };
 
 /// Tipo MIME oficial para paquetes familiares offline `.cocina` (`SHARING_SPEC.md` §3).
@@ -118,11 +118,31 @@ pub fn export_cocina_bundle(
     passphrase: Option<&str>,
     argon2_params: Argon2BackupParams,
 ) -> Result<Vec<u8>, CryptoError> {
+    export_cocina_bundle_with_limit(
+        bundle,
+        passphrase,
+        argon2_params,
+        MAX_DECOMPRESSED_COCINA_BYTES,
+    )
+}
+
+fn export_cocina_bundle_with_limit(
+    bundle: &ShareBundleV1,
+    passphrase: Option<&str>,
+    argon2_params: Argon2BackupParams,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CryptoError> {
     bundle
         .validate()
         .map_err(|e| CryptoError::Serialization(e.to_string()))?;
     let mut json_bytes =
         serde_json::to_vec(bundle).map_err(|e| CryptoError::Serialization(e.to_string()))?;
+    // Lo que no se podría volver a abrir no se exporta.
+    if json_bytes.len() > max_bytes {
+        let actual = json_bytes.len();
+        json_bytes.zeroize();
+        return Err(CryptoError::CocinaFileTooLarge { actual, max_bytes });
+    }
     let mut compressed = compress_zstd(&json_bytes)?;
     json_bytes.zeroize();
 
@@ -176,7 +196,7 @@ pub fn import_cocina_bundle(
     // `Zeroizing`: el contenido descomprimido se borra también si el JSON no es válido.
     let plain = Zeroizing::new(decompress_zstd_bounded(
         &zstd_payload,
-        MAX_DECOMPRESSED_SHARE_BYTES,
+        MAX_DECOMPRESSED_COCINA_BYTES,
     )?);
     let bundle: ShareBundleV1 =
         serde_json::from_slice(&plain).map_err(|e| CryptoError::Serialization(e.to_string()))?;
@@ -687,6 +707,33 @@ mod tests {
     use super::*;
     use crate::{compress_zstd_pure_rust, seal_recipe_bundle};
 
+    /// Con fotos del tamaño máximo, más de 41 recetas ya pasan de 32 MiB de JSON.
+    #[test]
+    fn cocina_file_with_many_large_photos_opens_again() {
+        let photo = vec![0xFF_u8; recetario_domain::MAX_COVER_WEBP_BYTES];
+        let bundle = ShareBundleV1::pack(
+            Some("Copia de mis recetas".to_string()),
+            None,
+            (0..45)
+                .map(|_| recetario_domain::SharedRecipeEntry {
+                    doc: realistic_recipe(3, 2),
+                    cover_webp: Some(photo.clone()),
+                })
+                .collect(),
+            1,
+        );
+        let fast = Argon2BackupParams::interactive_fast();
+        let file = export_cocina_bundle(&bundle, None, fast).expect("export");
+        let reopened = import_cocina_bundle(&file, None).expect("import");
+        assert_eq!(reopened.recipes.len(), 45);
+        assert!(reopened == bundle);
+
+        assert!(matches!(
+            export_cocina_bundle_with_limit(&bundle, None, fast, 32 * 1024 * 1024),
+            Err(CryptoError::CocinaFileTooLarge { .. })
+        ));
+    }
+
     fn realistic_recipe(n_ing: usize, n_steps: usize) -> RecipeDocV1 {
         let ings = [
             (
@@ -880,7 +927,7 @@ mod tests {
         let plain = export_cocina_bundle(&bundle, None, fast).expect("export plain");
         assert_eq!(&plain[..8], COCINA_PLAIN_MAGIC);
         assert!(!is_cocina_bundle_encrypted(&plain));
-        let inner = decompress_zstd_bounded(&plain[8..], MAX_DECOMPRESSED_SHARE_BYTES)
+        let inner = decompress_zstd_bounded(&plain[8..], MAX_DECOMPRESSED_COCINA_BYTES)
             .expect("zstd estándar");
         assert!(inner.starts_with(b"{\"bundle_version\":1"));
         let reopened = import_cocina_bundle(&plain, None).expect("import plain");
@@ -924,7 +971,7 @@ mod tests {
             let payload: Zeroizing<Vec<u8>> =
                 decrypt_cocina_payload(&file, passphrase).expect("payload");
             let inner =
-                decompress_zstd_bounded(&payload, MAX_DECOMPRESSED_SHARE_BYTES).expect("zstd");
+                decompress_zstd_bounded(&payload, MAX_DECOMPRESSED_COCINA_BYTES).expect("zstd");
             assert!(inner.starts_with(b"{\"bundle_version\":1"));
         }
     }

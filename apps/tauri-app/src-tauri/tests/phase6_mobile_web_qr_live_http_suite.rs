@@ -155,6 +155,16 @@ async fn push_web_delta(
     seq: u64,
     recipes: Vec<RecipeDocV1>,
 ) -> PostSyncDeltaResponse {
+    push_web_delta_with_deletions(base_url, channel_id, seq, recipes, Vec::new()).await
+}
+
+async fn push_web_delta_with_deletions(
+    base_url: &str,
+    channel_id: &str,
+    seq: u64,
+    recipes: Vec<RecipeDocV1>,
+    deleted_recipe_ids: Vec<String>,
+) -> PostSyncDeltaResponse {
     let payload = SyncDeltaPayloadV1 {
         sender: SyncSender::Web,
         sequence: seq,
@@ -166,7 +176,7 @@ async fn push_web_delta(
                 cover_webp: None,
             })
             .collect(),
-        deleted_recipe_ids: Vec::new(),
+        deleted_recipe_ids,
     };
     let json = serde_json::to_string(&payload).expect("serializar delta");
     let opaque = seal_active_sync_delta_core(&json).expect("sellar delta en wasm");
@@ -584,6 +594,46 @@ async fn undecided_sync_conflicts_are_offered_again_until_decided() {
     assert!(open().pending_sync_conflicts().expect("nada").is_empty());
 
     destroy_web_session_core();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deleting_on_the_computer_keeps_the_recipe_on_the_phone() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_relay_router(RelayAppState::new_in_memory())).await;
+    });
+    let dir = std::env::temp_dir().join(format!("web-delete-{}", new_uuid_v7()));
+    let mobile =
+        TauriCoreState::open_at_path(dir.join("recetario.sqlite"), None).expect("open mobile db");
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-web-delete-01").await;
+    let recipe = sample_web_recipe(new_uuid_v7(), "Croquetas", "1 litro de leche");
+    mobile
+        .save_recipe(recipe.clone(), SourceType::Manual)
+        .expect("guardar");
+
+    push_web_delta_with_deletions(
+        &base_url,
+        &linked.channel_id,
+        1,
+        Vec::new(),
+        vec![recipe.id.clone()],
+    )
+    .await;
+    mobile.pull_linked_browsers_sync().await.expect("descargar");
+
+    assert!(mobile
+        .list_recipes()
+        .expect("listar")
+        .iter()
+        .any(|card| card.doc.id == recipe.id));
+
+    destroy_web_session_core();
+    server_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

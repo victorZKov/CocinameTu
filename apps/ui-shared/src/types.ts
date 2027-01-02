@@ -454,7 +454,6 @@ export interface LinkedBrowserView {
 export interface SyncPullResult {
   saved_new: number;
   already_present: number;
-  deleted: number;
   conflicts_count: number;
   import_previews: ImportPreview[];
   revoked_channels: string[];
@@ -588,7 +587,8 @@ export interface RecetarioBackend {
   /** Guarda las recetas elegidas. Las recetas sin decisión no se importan. */
   applyImport(importToken: string, decisions: ImportDecision[]): Promise<ImportResult>;
   createCollaborativeMailbox?(boxId: string): Promise<string>;
-  listMailboxes?(): Promise<CollaborativeMailboxView[]>;
+  /** Sin `checkPending` no usa la red: `pending_count` llega a `null`. */
+  listMailboxes?(checkPending: boolean): Promise<CollaborativeMailboxView[]>;
   pickupMailbox?(boxId: string): Promise<MailboxPickupPreview>;
   discardMailboxItems?(boxId: string, itemIds: string[]): Promise<number>;
   submitToCollaborativeMailbox?(

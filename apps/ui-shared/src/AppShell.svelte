@@ -241,7 +241,7 @@
     if (!backend.pullLinkedBrowsersSync) return;
     try {
       const res = await backend.pullLinkedBrowsersSync();
-      if (res.saved_new > 0 || res.deleted > 0) {
+      if (res.saved_new > 0) {
         await refresh();
         if (res.saved_new > 0) {
           notify(
