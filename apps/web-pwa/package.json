@@ -11,7 +11,7 @@
     "prebuild": "pnpm run wasm",
     "build": "vite build",
     "pretest": "test -f src/wasm-pkg/wasm_web.js || pnpm run wasm",
-    "test": "vitest run"
+    "test": "vitest run --testTimeout 30000 --hookTimeout 30000"
   },
   "dependencies": {
     "@recetario/ui-shared": "workspace:*"

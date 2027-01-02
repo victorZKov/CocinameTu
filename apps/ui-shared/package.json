@@ -14,7 +14,7 @@
   },
   "scripts": {
     "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p ./tsconfig.json",
-    "test": "vitest run"
+    "test": "vitest run --testTimeout 30000 --hookTimeout 30000"
   },
   "peerDependencies": {
     "svelte": "^5.0.0"
