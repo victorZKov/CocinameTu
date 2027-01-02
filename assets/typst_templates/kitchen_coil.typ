@@ -1,5 +1,6 @@
 // Plantilla Editorial: Espiral de Cocina (Alta legibilidad en encimera + Gutter ampliado para perforado)
 #let data = json("/book_data.json")
+#set document(title: data.title)
 
 #let ink = rgb("#1E1916")
 #let muted = rgb("#6B6158")

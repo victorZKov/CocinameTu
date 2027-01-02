@@ -1,5 +1,6 @@
 // Plantilla de Cubierta Desplegada (Contraportada + Lomo Dinámico + Portada + Sangrado 3 mm)
 #let cover = json("/cover_data.json")
+#set document(title: cover.title + " (tapa)")
 
 #let ink = rgb("#1E1916")
 #let muted = rgb("#6B6158")

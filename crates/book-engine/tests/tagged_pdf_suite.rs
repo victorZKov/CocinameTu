@@ -50,6 +50,7 @@ fn contains(pdf: &[u8], needle: &str) -> bool {
 fn assert_tagged(pdf: &[u8]) {
     assert!(contains(pdf, "/StructTreeRoot"));
     assert!(contains(pdf, "/Lang(es)"));
+    assert!(contains(pdf, "<dc:title>"));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 // Plantilla Editorial: Clásica Familiar (Sangrado 3 mm + Gutter dinámico + Índice por ingrediente)
 #let data = json("/book_data.json")
+#set document(title: data.title)
 
 #let ink = rgb("#1E1916")
 #let muted = rgb("#6B6158")

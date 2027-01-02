@@ -1,5 +1,6 @@
 // Plantilla Editorial: Moderna Mercado Fresco (Bento limpio para imprenta)
 #let data = json("/book_data.json")
+#set document(title: data.title)
 
 #let ink = rgb("#1E1916")
 #let muted = rgb("#6B6158")
