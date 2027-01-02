@@ -8,9 +8,9 @@
 #let card-bg = rgb("#FFFDF9")
 #let border-warm = rgb("#E6DFD5")
 #let accent = rgb("#D95D2E")
+#let accent-ink = rgb("#A8400F")
 #let saffron-bg = rgb("#FFF9E6")
 #let saffron-stroke = rgb("#FFB800")
-#let mint-ink = rgb("#1B8A5B")
 
 #set page(
   width: data.page_width_mm * 1mm,
@@ -70,7 +70,7 @@
       radius: 8pt,
       fill: card-bg,
     )[
-      #text(size: 9pt, tracking: 1.5pt, fill: accent, weight: "bold")[EDICIÓN FAMILIAR DE IMPRENTA]
+      #text(size: 9pt, tracking: 1.5pt, fill: accent-ink, weight: "bold")[EDICIÓN FAMILIAR DE IMPRENTA]
       #v(10pt)
       #text(size: 24pt, weight: "bold", fill: ink)[#data.title]
       #if data.subtitle != none [
@@ -146,7 +146,7 @@
           #image(recipe.photo_path, width: 100%, height: 48mm, fit: "cover", alt: "Foto de " + recipe.title)
         ]
         #v(5pt)
-      ] else if recipe.photo_layout == "safe_compact_frame" [
+      ] else if recipe.photo_layout == "safe_compact_frame" and recipe.photo_path != none [
         #block(
           width: 100%,
           inset: 6pt,
@@ -154,18 +154,7 @@
           fill: card-bg,
           stroke: 0.5pt + border-warm,
         )[
-          #grid(
-            columns: if recipe.photo_path != none { (42mm, 1fr) } else { (1fr,) },
-            gutter: 8pt,
-            ..if recipe.photo_path != none {
-              (image(recipe.photo_path, width: 42mm, height: 30mm, fit: "cover", alt: "Foto de " + recipe.title),)
-            } else { () },
-            align(horizon)[
-              #text(size: 8.5pt, fill: mint-ink, weight: "bold")[Maquetación segura anti-pixelado]
-              #linebreak()
-              #text(size: 8pt, fill: muted)[Recuerdo fotográfico adaptado automáticamente al tamaño físico óptimo para conservar nitidez en papel.]
-            ],
-          )
+          #align(center, image(recipe.photo_path, width: 42mm, height: 30mm, fit: "cover", alt: "Foto de " + recipe.title))
         ]
         #v(5pt)
       ]
@@ -181,7 +170,7 @@
         fill: card-bg,
         stroke: 0.5pt + border-warm,
       )[
-        #text(size: 9.5pt, weight: "bold", fill: accent)[Ingredientes]
+        #text(size: 9.5pt, weight: "bold", fill: accent-ink)[Ingredientes]
         #v(4pt)
         #set text(size: 8.8pt)
         #for ing in recipe.ingredients [
