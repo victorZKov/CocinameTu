@@ -33,6 +33,7 @@
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let titleEl: HTMLHeadingElement | undefined = $state();
+  let previousLinksEl: HTMLElement | undefined = $state();
   let pressedOutside = false;
   let wasOpen = false;
 
@@ -261,7 +262,26 @@
     }
   }
 
+  /** Enfoca el botón de una fila de envíos anteriores cuando ya está en la página. */
+  async function focusRow(action: 'revoke' | 'keep', shareId: string): Promise<void> {
+    await tick();
+    dialogEl
+      ?.querySelector<HTMLButtonElement>(`[data-${action}="${CSS.escape(shareId)}"]`)
+      ?.focus();
+  }
+
+  function askRevoke(shareId: string): void {
+    confirmRevokeId = shareId;
+    void focusRow('keep', shareId);
+  }
+
+  function cancelRevoke(shareId: string): void {
+    confirmRevokeId = null;
+    void focusRow('revoke', shareId);
+  }
+
   async function revokeLink(shareId: string): Promise<void> {
+    if (busy) return;
     const revoked = await run(
       'No se pudo anular el enlace. Inténtalo de nuevo con conexión a internet.',
       async () => {
@@ -276,6 +296,10 @@
       }
       await loadActiveLinks();
       onNotify?.('Enlace anulado: ya no funciona');
+      await tick();
+      (previousLinksEl?.isConnected ? previousLinksEl : titleEl)?.focus();
+    } else {
+      void focusRow('revoke', shareId);
     }
   }
 
@@ -422,21 +446,24 @@
 
         {#if activeLinks.length > 0}
           <details class="active-links">
-            <summary>Envíos anteriores de esta receta</summary>
+            <summary bind:this={previousLinksEl}>Envíos anteriores de esta receta</summary>
             <ul>
               {#each activeLinks as link (link.share_id)}
                 <li class="link-row">
                   <div class="link-info">
-                    <strong>{link.label}</strong>
+                    <strong id="share-label-{link.share_id}">{link.label}</strong>
                     <span>Se puede ver hasta el {formatDate(link.expires_at_unix)}</span>
                   </div>
                   {#if confirmRevokeId === link.share_id}
-                    <div class="row-actions">
-                      <span class="confirm-text">Ya no podrán verla. ¿Seguro?</span>
+                    <div class="row-actions" role="group" aria-labelledby="revoke-question-{link.share_id}">
+                      <span id="revoke-question-{link.share_id}" class="confirm-text">
+                        Ya no podrán verla. ¿Seguro?
+                      </span>
                       <button
                         type="button"
                         class="btn-pill btn-primary-berry small"
-                        disabled={busy}
+                        aria-disabled={busy}
+                        aria-describedby="share-label-{link.share_id}"
                         onclick={() => void revokeLink(link.share_id)}
                       >
                         Sí
@@ -444,9 +471,9 @@
                       <button
                         type="button"
                         class="btn-pill btn-neutral small"
-                        onclick={() => {
-                          confirmRevokeId = null;
-                        }}
+                        data-keep={link.share_id}
+                        aria-describedby="share-label-{link.share_id}"
+                        onclick={() => cancelRevoke(link.share_id)}
                       >
                         No
                       </button>
@@ -456,6 +483,7 @@
                       <button
                         type="button"
                         class="btn-pill btn-neutral small"
+                        aria-describedby="share-label-{link.share_id}"
                         onclick={() => void copyLink(link)}
                       >
                         {copiedShareId === link.share_id ? 'Copiado' : 'Copiar'}
@@ -464,9 +492,9 @@
                         <button
                           type="button"
                           class="btn-pill btn-neutral small"
-                          onclick={() => {
-                            confirmRevokeId = link.share_id;
-                          }}
+                          data-revoke={link.share_id}
+                          aria-describedby="share-label-{link.share_id}"
+                          onclick={() => askRevoke(link.share_id)}
                         >
                           Que deje de verse
                         </button>
