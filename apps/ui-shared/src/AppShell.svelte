@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import type { Snippet } from 'svelte';
   import BottomNav from './components/BottomNav.svelte';
   import ImportBundleModal from './components/ImportBundleModal.svelte';
@@ -122,6 +123,12 @@
 
   function show(next: AppView): void {
     screenFocus.screenChanges();
+    // Al salir de cocinar, el foco vuelve al botón con el que se empezó.
+    if (view.name === 'cook' && next.name === 'recipe') {
+      void tick().then(() =>
+        document.querySelector<HTMLElement>('[data-cook]')?.focus({ preventScroll: true }),
+      );
+    }
     const changed = !('id' in next) || !('id' in view) || next.id !== view.id;
     view = next;
     if ('id' in next && changed) {

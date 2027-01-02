@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     ActiveCookingView,
     CategoryIllustration,
@@ -31,6 +32,7 @@
   let cooking = $state(false);
   let saving = $state(false);
   let savedSomething = false;
+  let cookButton = $state<HTMLButtonElement>();
 
   let card = $derived<RecipeCardItem | null>(pack?.recipes[selected] ?? null);
   let lines = $derived(
@@ -95,7 +97,9 @@
   // Cocinar es una entrada del historial: el botón «atrás» del móvil vuelve a la receta.
   $effect(() => {
     const onPop = (): void => {
+      if (!cooking) return;
       cooking = false;
+      void tick().then(() => cookButton?.focus());
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -182,7 +186,12 @@
           {/if}
         </div>
 
-        <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={cook}>
+        <button
+          bind:this={cookButton}
+          type="button"
+          class="btn-pill btn-primary-tangerine main-action"
+          onclick={cook}
+        >
           Cocinar paso a paso
         </button>
         <button

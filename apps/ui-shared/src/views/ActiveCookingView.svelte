@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, tick } from 'svelte';
   import { prepareAlarm, startAlarm, stopAlarm } from '../alarm.js';
   import Icon from '../components/Icon.svelte';
   import type { RecipeDocV1 } from '../types.js';
@@ -27,6 +28,8 @@
   let ringing = $state<number | null>(null);
   let cookedBusy = $state(false);
   let cookedMarked = $state(false);
+  /** Encabezado de la pantalla que se ve: recibe el foco al entrar y al cambiar de paso. */
+  let heading = $state<HTMLElement>();
 
   let lines = $derived(ingredients ?? recipe.ingredients.map((entry) => entry.display_text));
   let step = $derived(recipe.steps[index] ?? null);
@@ -122,9 +125,18 @@
     return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
   }
 
-  function move(delta: number): void {
-    index += delta;
+  async function focusHeading(): Promise<void> {
+    await tick();
+    heading?.focus({ preventScroll: true });
+  }
+
+  // El botón que abrió este modo ya no está: sin esto el foco queda en el documento.
+  onMount(() => void focusHeading());
+
+  function goTo(next: number): void {
+    index = next;
     window.scrollTo(0, 0);
+    void focusHeading();
   }
 
   async function finishAndMarkCooked(): Promise<void> {
@@ -145,7 +157,7 @@
 <section class="cook" aria-label="Cocinar paso a paso">
   <header>
     {#if step}
-      <h1 class="where">Paso {index + 1} de {recipe.steps.length}</h1>
+      <h1 class="where" tabindex="-1" bind:this={heading}>Paso {index + 1} de {recipe.steps.length}</h1>
     {:else}
       <strong>{recipe.title}</strong>
     {/if}
@@ -167,7 +179,7 @@
       class="btn-pill btn-neutral wide"
       onclick={() => {
         const at = recipe.steps.findIndex((entry) => entry.step_number === other.number);
-        if (at >= 0) index = at;
+        if (at >= 0) goTo(at);
       }}
     >
       Paso {other.number}: quedan {show(other.left)}
@@ -177,7 +189,7 @@
   <div class="body" aria-live="polite">
     {#if finished}
       <span class="done"><Icon name="check" size={56} /></span>
-      <h1>¡Ya está! Que aproveche.</h1>
+      <h1 tabindex="-1" bind:this={heading}>¡Ya está! Que aproveche.</h1>
     {:else if step}
       <p class="instruction">{step.instruction}</p>
       {#if step.temperature_celsius !== null}
@@ -195,7 +207,7 @@
         </div>
       {/if}
     {:else}
-      <h1>Ten a mano</h1>
+      <h1 tabindex="-1" bind:this={heading}>Ten a mano</h1>
       <ul>
         {#each lines as line, i (i)}<li>{line}</li>{/each}
       </ul>
@@ -222,7 +234,7 @@
         </button>
       {/if}
     {:else}
-      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => move(1)}>
+      <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={() => goTo(index + 1)}>
         {#if index < 0}
           Empezar
         {:else if index + 1 === recipe.steps.length}
@@ -233,7 +245,7 @@
       </button>
     {/if}
     {#if index >= 0}
-      <button type="button" class="btn-pill btn-plain wide" onclick={() => move(-1)}>
+      <button type="button" class="btn-pill btn-plain wide" onclick={() => goTo(index - 1)}>
         Volver al anterior
       </button>
     {/if}

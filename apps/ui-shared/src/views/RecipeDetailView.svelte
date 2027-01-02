@@ -180,7 +180,12 @@
   </details>
 
   <div class="sticky">
-    <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onCook}>
+    <button
+      type="button"
+      class="btn-pill btn-primary-tangerine main-action"
+      data-cook
+      onclick={onCook}
+    >
       Empezar a cocinar
     </button>
   </div>
