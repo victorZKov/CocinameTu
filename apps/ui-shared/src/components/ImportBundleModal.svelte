@@ -759,10 +759,25 @@
   .modal-head {
     display: flex;
     justify-content: space-between;
-    align-items: flex-start;
+    /* Con wrap-reverse, flex-end alinea arriba. */
+    align-items: flex-end;
     /* Si el título no cabe al lado, «Cerrar» pasa a una línea encima. */
     flex-wrap: wrap-reverse;
     gap: 0.75rem;
+  }
+
+  /* Partir con guiones solo cuando la letra es grande respecto al ancho:
+     con letra normal las líneas quedan enteras. */
+  .modal-head,
+  .recipe-row {
+    container-type: inline-size;
+  }
+
+  @container (max-width: 12em) {
+    .modal-head h1,
+    .conflict-options {
+      hyphens: auto;
+    }
   }
 
   .modal-head h1:focus {
@@ -772,10 +787,9 @@
   .modal-head h1 {
     font-size: 1.35rem;
     line-height: 1.2;
-    flex: 1 1 7em;
+    flex: 1 1 6em;
     min-inline-size: 0;
     margin: 0;
-    hyphens: auto;
     overflow-wrap: anywhere;
   }
 
@@ -950,7 +964,6 @@
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
-    hyphens: auto;
   }
 
   .conflict-options legend {
