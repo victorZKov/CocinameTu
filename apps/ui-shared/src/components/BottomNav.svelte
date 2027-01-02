@@ -117,6 +117,7 @@
     nav {
       position: sticky;
       inset-block: 0 auto;
+      inset-inline: auto;
       block-size: 100dvh;
       flex-direction: column;
       flex-wrap: nowrap;

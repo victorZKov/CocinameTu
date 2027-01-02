@@ -535,15 +535,20 @@
     </main>
   {:else}
     <div class={['app-shell', { 'no-nav': tab === null }]}>
-      {#if tab !== null}
-        <BottomNav
-          active={tab}
-          showBook={backend.canMakeBook}
-          onSelect={(next) => {
-            if (next !== tab) go({ name: next });
-          }}
-        />
-      {/if}
+      <!-- Este `div` no se quita nunca y tiene que tener caja propia (sin `display: contents`). Con
+           Chrome 134 en Android, un menú añadido directamente a `.app-shell` a la vez que cambia la
+           pantalla se ve, pero no llega a los lectores de pantalla. -->
+      <div>
+        {#if tab !== null}
+          <BottomNav
+            active={tab}
+            showBook={backend.canMakeBook}
+            onSelect={(next) => {
+              if (next !== tab) go({ name: next });
+            }}
+          />
+        {/if}
+      </div>
 
       <main class={['app-main', { alone: tab === null }]}>
         {#if openFailed}
@@ -689,6 +694,7 @@
 <style>
   .no-nav {
     grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
   }
 
   .alone {

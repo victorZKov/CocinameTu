@@ -116,6 +116,8 @@ dialog.bento-dialog::backdrop {
 .app-shell {
   display: grid;
   grid-template-columns: 1fr;
+  /* La primera fila es el sitio del menú, que aquí flota y no ocupa nada. */
+  grid-template-rows: auto 1fr;
   min-block-size: 100dvh;
 }
 
@@ -153,6 +155,7 @@ dialog.bento-dialog::backdrop {
   .app-shell {
     /* Con la letra muy grande los nombres del menú necesitan una columna más ancha. */
     grid-template-columns: max(250px, 11rem) minmax(0, 1fr);
+    grid-template-rows: none;
   }
 
   .app-main {
