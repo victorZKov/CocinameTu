@@ -116,8 +116,11 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   │   └── {box_id}/
   │       ├── pubkey.bin     # Clave pública X-Wing (1.216 bytes)
   │       └── items/*.bin    # Recetas cifradas pendientes de recoger
-  └── print/
-      └── {order_id}/        # interior.pdf y cover.pdf de un pedido de imprenta, 72 horas
+  ├── print/
+  │   └── {order_id}/        # interior.pdf y cover.pdf de un pedido de imprenta, 72 horas
+  ├── spaces.sqlite          # Buzones compartidos: apuntes y cabeceras firmados, peticiones de entrada
+  └── spaces/
+      └── ab/ab83f9...bin    # Recetas cifradas de los buzones compartidos
   ```
 * **Protección del servidor propio (Anti-abuso):**
   * Límite estricto de cuerpo HTTP (`DefaultBodyLimit::max(5 * 1024 * 1024)` en `Axum`).
@@ -125,6 +128,7 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   * Límite de peticiones por IP con un limitador propio (`IpRateLimiter`, sin `tower-governor`): 120 peticiones por minuto en general y 30 subidas por minuto. La IP es la de la conexión cuando `RELAY_TRUSTED_PROXY_HOPS=0`, y en ese caso `X-Forwarded-For` se ignora porque la escribe quien hace la petición. Con `RELAY_TRUSTED_PROXY_HOPS=n` es el n-ésimo valor de `X-Forwarded-For` contando desde la derecha: cada proxy propio añade al final la dirección desde la que recibió la petición, así que solo esos `n` valores son fiables. Si la cabecera tiene menos de `n` valores o el valor no es una dirección IP, cuenta la dirección de la conexión. Las direcciones IPv6 se cuentan por su prefijo /64, porque un mismo abonado dispone de todas las direcciones de ese prefijo; una IPv4 escrita como IPv6 (`::ffff:a.b.c.d`) cuenta como esa IPv4. Cada limitador recuerda como mucho 100.000 direcciones a la vez: con el mapa lleno, una dirección nueva recibe `429` hasta que venzan ventanas, y las que ya tenían ventana siguen atendidas. Las ventanas vencidas se descartan como mucho una vez por segundo, y solo cuando llega una dirección nueva con 10.000 o más registradas.
   * El servidor HTTP (`serve_relay`, `crates/relay-server/src/server.rs`) sirve cada conexión con `hyper` en HTTP/1.1 y no deja ninguna abierta sin plazo: cierra la que no completa las cabeceras en 10 segundos, responde `408` a un cuerpo que deja de llegar durante 30 segundos o a una petición que tarda más de 120 segundos, y atiende como mucho 1.024 conexiones a la vez. Una conexión reutilizable que queda sin uso se cierra al vencer el plazo de cabeceras: con un proxy inverso delante, ese plazo es el tiempo que el proxy puede mantener abiertas sus conexiones hacia el servidor sin usarlas.
   * Los canales de sincronización con navegadores vinculados (`/v1/qr/session/{id}/approve` y `/v1/sync/{channel_id}`) viven solo en memoria y tienen límites propios: 256 MiB entre todos (`RELAY_SYNC_MAX_MEMORY_MB`; lo que no cabe recibe `507 sync_storage_full`), 16 MiB y 64 bloques por canal (se descartan los más antiguos), 10.000 canales (`507 sync_channel_limit_reached`), eliminación tras 30 días sin lecturas ni escrituras y 24 horas después de una revocación. Las dos rutas de escritura cuentan para el límite de 30 subidas por minuto. Una aprobación (`POST /v1/qr/session/{id}/approve`) solo crea el canal si la sesión QR existe, no ha caducado y no está ya aprobada; si el `channel_id` ya existe, activo o revocado, responde `409 channel_already_exists` y no modifica el canal. Lo mismo vale para la aprobación con un código escrito (`POST /v1/qr/code/{code_id}/approve`), que además exige el token de aprobación. Las sesiones de código escrito duran 600 segundos, con un máximo de 20 abiertas por dirección (`429`) y 10.000 en total (`507`). Leer o escribir en un canal (`GET` y `POST /v1/sync/{channel_id}`) exige la cabecera `X-Sync-Token` con el token que los dos extremos derivan de la clave del canal; el servidor guarda su hash, recibido en la aprobación como `sync_token_hash_b64` (obligatorio, 32 bytes), y responde `403` si falta o no coincide (`SPEC.md` §10). Las versiones de la web y de la app anteriores a este cambio no envían el token ni el hash: un navegador vinculado con ellas tiene que vincularse de nuevo.
+  * Los buzones compartidos (`/v1/spaces`, `BUZONES_SPEC.md` §5) tienen topes propios, cada uno con su código de error `507` (tabla de variables). El registro de un buzón ocupa como mucho 64 MiB, cada apunte 512 KiB y el contenido de cada receta 5 MiB. Las rutas que escriben cuentan para el límite de 30 subidas por minuto. Al cerrar un buzón se borran sus recetas en el momento, y el resto a los 30 días en la tarea periódica, que borra también las peticiones de entrada de hace 30 días y los ficheros sin fila.
   * Tarea periódica (`tokio::time::interval` cada 6 horas) que elimina de disco y de `index.sqlite` todo registro con `expires_at < now`.
   * Todas las respuestas de `/v1/*` llevan `Cache-Control: no-store` (la de los PDF de imprenta, `private, no-store`): ni el navegador ni el proxy inverso las conservan. Así un enlace anulado o caducado deja de descargarse en cuanto el servidor lo sabe, y un navegador vinculado recibe siempre la lista de cambios actual. El coste es que cada apertura de un enlace vuelve a descargar el paquete cifrado.
 * **Variables de entorno del servidor:**
@@ -135,6 +139,14 @@ Se elimina por completo `aws-sdk-s3` / Cloudflare R2. El almacenamiento se gesti
   | `MAX_STORAGE_GB` | `20` | Cuota total de disco; admite decimales |
   | `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de enlaces y sobres, de 1 a 365 días. También son los días sin actividad tras los que se borra un buzón sin sobres pendientes |
   | `RELAY_MAX_MAILBOXES` | `10000` | Buzones registrados a la vez. Con el tope alcanzado, `POST /v1/mailbox` responde `507 mailbox_limit_reached` a los nombres nuevos |
+  | `RELAY_MAX_SPACES` | `10000` | Buzones compartidos abiertos a la vez; después, `507 space_limit_reached` |
+  | `RELAY_SPACES_PER_IP_PER_DAY` | `20` | Llamadas a `POST /v1/spaces` de cada IP cada 24 horas, creen o no el buzón; después, `429 space_create_rate_limited`. La cuenta vuelve a empezar al reiniciar el servidor |
+  | `RELAY_SPACE_MAX_MEMBERS` | `50` | Miembros de cada buzón compartido, de 1 a 50; después, `507 space_members_full` |
+  | `RELAY_SPACE_MAX_RECIPES` | `500` | Recetas de cada buzón compartido, sin contar las retiradas; después, `507 space_recipes_full` |
+  | `RELAY_SPACE_MAX_MB` | `500` | MiB de cada buzón compartido entre recetas y apuntes; después, `507 space_full` |
+  | `RELAY_SPACE_MAX_REQUESTS` | `20` | Peticiones de entrada sin contestar de cada buzón compartido; después, `507 space_requests_full` |
+  | `RELAY_SPACE_MAX_EVENTS` | `4900` | Apuntes del registro de cada buzón compartido, de 1 a 4900; después, `507 space_events_full`. Las bajas, el cambio de clave y el cierre se admiten hasta 5.000 |
+  | `RELAY_SPACES_MAX_STORAGE_GB` | `10` | Disco para todos los buzones compartidos; admite decimales. Después, `507 space_storage_full`. Lo que ocupan cuenta también para `MAX_STORAGE_GB` |
   | `RELAY_BIND_ADDR` | `127.0.0.1:8787` | Dirección de escucha |
   | `RELAY_STATIC_DIR` | — | Carpeta con la web compilada (`apps/web-pwa/dist`) |
   | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |

@@ -15,6 +15,10 @@ pub const GENERIC_SHARE_OG_TITLE: &str = "Te han enviado una receta";
 /// Descripción OpenGraph genérica; nunca contiene datos de la receta.
 pub const GENERIC_SHARE_OG_DESCRIPTION: &str =
     "Ábrela para verla y cocinarla paso a paso. Solo puede leerla quien tiene este enlace.";
+/// Vista previa de un enlace de invitación a un buzón compartido. Es la misma para todos.
+pub const SPACE_OG_TITLE: &str = "Te han invitado a un buzón de recetas";
+pub const SPACE_OG_DESCRIPTION: &str =
+    "Abre el enlace en CocinameTu para pedir la entrada y ver las recetas del buzón.";
 /// Valor de `og:site_name`.
 pub const SHARE_OG_SITE_NAME: &str = "CocinameTu";
 
@@ -203,6 +207,44 @@ pub async fn handle_share_landing(
     };
 
     let tags = build_open_graph_tags(hint_title.as_deref().unwrap_or(GENERIC_SHARE_OG_TITLE));
+    landing_page(
+        &state,
+        status,
+        &tags,
+        "Abre este enlace completo en CocinameTu para ver la receta.",
+    )
+    .await
+}
+
+/// `GET /b/{id}` — Página de un enlace de invitación a un buzón compartido.
+///
+/// No consulta el buzón: la página es igual exista o no, y el secreto del enlace va detrás de `#`,
+/// que el navegador no envía.
+pub async fn handle_space_landing(
+    State(state): State<RelayAppState>,
+    space_path: Result<AxumPath<String>, PathRejection>,
+) -> Response {
+    let status = if space_path.is_ok() {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    landing_page(
+        &state,
+        status,
+        &open_graph_tags(SPACE_OG_TITLE, SPACE_OG_DESCRIPTION),
+        "Abre este enlace completo en CocinameTu para pedir la entrada en el buzón.",
+    )
+    .await
+}
+
+/// `index.html` de la web con `tags` en `<head>`, o una página mínima si no hay web compilada.
+async fn landing_page(
+    state: &RelayAppState,
+    status: StatusCode,
+    tags: &str,
+    fallback_text: &str,
+) -> Response {
     let index_html = match state.static_dir {
         Some(ref root_dir) => tokio::fs::read_to_string(root_dir.join("index.html"))
             .await
@@ -210,8 +252,8 @@ pub async fn handle_share_landing(
         None => None,
     };
     let html = match index_html {
-        Some(index) => inject_into_head(&index, &tags),
-        None => minimal_share_landing_html(&tags),
+        Some(index) => inject_into_head(&index, tags),
+        None => minimal_landing_html(tags, fallback_text),
     };
 
     (
@@ -227,6 +269,10 @@ pub async fn handle_share_landing(
 
 /// Construye las etiquetas OpenGraph de un enlace compartido con el título ya escapado para HTML.
 pub fn build_open_graph_tags(og_title: &str) -> String {
+    open_graph_tags(og_title, GENERIC_SHARE_OG_DESCRIPTION)
+}
+
+fn open_graph_tags(og_title: &str, og_description: &str) -> String {
     format!(
         concat!(
             "<meta property=\"og:type\" content=\"website\">",
@@ -237,7 +283,7 @@ pub fn build_open_graph_tags(og_title: &str) -> String {
         ),
         site = escape_html_attribute(SHARE_OG_SITE_NAME),
         title = escape_html_attribute(og_title),
-        description = escape_html_attribute(GENERIC_SHARE_OG_DESCRIPTION),
+        description = escape_html_attribute(og_description),
     )
 }
 
@@ -286,20 +332,21 @@ fn inject_into_head(html: &str, tags: &str) -> String {
     out
 }
 
-fn minimal_share_landing_html(tags: &str) -> String {
+fn minimal_landing_html(tags: &str, text: &str) -> String {
     format!(
         concat!(
             "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<title>CocinameTu</title>{tags}</head>",
-            "<body><p>Abre este enlace completo en CocinameTu para ver la receta.</p></body></html>",
+            "<body><p>{text}</p></body></html>",
         ),
-        tags = tags
+        tags = tags,
+        text = text
     )
 }
 
 /// Sirve el bundle estático de `apps/web-pwa/dist` (si `static_dir` está configurado) con fallback SPA seguro
-/// para `/`, `/app` y `/m/{box_id}` (`/s/{id}` lo atiende [`handle_share_landing`]).
+/// para `/`, `/app` y `/m/{box_id}` (`/s/{id}` y `/b/{id}` tienen su propia página).
 pub async fn handle_static_or_spa_fallback(
     State(state): State<RelayAppState>,
     request: Request,

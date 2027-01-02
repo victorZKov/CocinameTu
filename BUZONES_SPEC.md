@@ -128,7 +128,7 @@ Rutas nuevas bajo `/v1/spaces/{id}`, separadas de `/v1/mailbox`. Los mensajes es
 - El servidor guarda solo la huella de cada token. Al sacar a alguien, su token solo vale para leer los apuntes hasta su baja.
 - Solo se guarda la última versión del contenido de cada receta. De las retiradas queda la cabecera.
 - Al cerrar un buzón se borran los contenidos en el momento y el resto a los 30 días.
-- Topes iniciales: 50 miembros, 500 recetas y 500 MiB por buzón; 20 peticiones pendientes, que caducan a los 30 días; 5.000 apuntes; 10.000 buzones; y un tope global de disco configurable. Cada uno tiene su propio código de error.
+- Topes iniciales: 50 miembros, 500 recetas y 500 MiB por buzón; 20 peticiones pendientes, que caducan a los 30 días; 5.000 apuntes, de los que los 100 últimos quedan para bajas, cambios de clave y el cierre; 10.000 buzones; y un tope global de disco configurable. Cada uno tiene su propio código de error.
 
 ## 6. Enlaces que abren la app
 

@@ -145,7 +145,7 @@ RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BI
 docker compose up --build -d
 ```
 
-El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su propio disco (`RELAY_DATA_DIR`, con `index.sqlite`) y no usa Cloudflare R2, S3 ni ningún otro almacenamiento externo. Sin `RELAY_DATA_DIR` guarda todo en memoria y lo pierde al parar. Variables principales:
+El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su propio disco (`RELAY_DATA_DIR`, con `index.sqlite` y `spaces.sqlite`) y no usa Cloudflare R2, S3 ni ningún otro almacenamiento externo. Sin `RELAY_DATA_DIR` guarda todo en memoria y lo pierde al parar. Variables principales:
 
 | Variable | Por defecto | Efecto |
 |---|---|---|
@@ -153,6 +153,14 @@ El servidor es 100 % autoalojado: guarda los enlaces y buzones cifrados en su pr
 | `MAX_STORAGE_GB` | `20` | Cuota total de disco; al agotarse las subidas reciben `507` |
 | `SHARE_TTL_DAYS` | `90` | Caducidad por defecto y máxima de los enlaces (1 a 365 días). También, días sin actividad tras los que se borra un buzón vacío |
 | `RELAY_MAX_MAILBOXES` | `10000` | Buzones registrados a la vez; después, los registros nuevos reciben `507` |
+| `RELAY_MAX_SPACES` | `10000` | Buzones compartidos abiertos a la vez; después, `507 space_limit_reached` |
+| `RELAY_SPACES_PER_IP_PER_DAY` | `20` | Llamadas a `POST /v1/spaces` de cada IP cada 24 horas, creen o no el buzón; después, `429 space_create_rate_limited`. La cuenta vuelve a empezar al reiniciar el servidor |
+| `RELAY_SPACE_MAX_MEMBERS` | `50` | Miembros de cada buzón compartido, de 1 a 50; después, `507 space_members_full` |
+| `RELAY_SPACE_MAX_RECIPES` | `500` | Recetas de cada buzón compartido, sin contar las retiradas; después, `507 space_recipes_full` |
+| `RELAY_SPACE_MAX_MB` | `500` | MiB de cada buzón compartido entre recetas y apuntes; después, `507 space_full` |
+| `RELAY_SPACE_MAX_REQUESTS` | `20` | Peticiones de entrada sin contestar de cada buzón compartido; después, `507 space_requests_full` |
+| `RELAY_SPACE_MAX_EVENTS` | `4900` | Apuntes del registro de cada buzón compartido, de 1 a 4900; después, `507 space_events_full`. Las bajas, el cambio de clave y el cierre se admiten hasta 5.000 |
+| `RELAY_SPACES_MAX_STORAGE_GB` | `10` | Disco para todos los buzones compartidos; admite decimales. Después, `507 space_storage_full`. Lo que ocupan cuenta también para `MAX_STORAGE_GB` |
 | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Origen público de las URL temporales de PDF |
 | `PRINT_CHECKOUT_BASE_URL` | — | Activa el checkout alojado de imprenta |
 | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Número de proxies inversos propios delante del servidor (ver abajo) |

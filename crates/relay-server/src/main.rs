@@ -15,12 +15,13 @@ use recetario_relay_server::{
     build_relay_router, serve_relay, spawn_periodic_purge, spawn_periodic_sync_purge,
     validate_static_dir, BlindStorage, FilesystemBlindStorage, HostedCheckoutPrintProvider,
     HstsPolicy, InMemoryBlindStorage, IpRateLimiter, LocalEstimatorPrintProvider, MailboxRetention,
-    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, ServerLimits, SyncLimits,
-    DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_CONCURRENT_PRINT_UPLOADS, DEFAULT_HEADER_READ_TIMEOUT,
-    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_MAILBOXES, DEFAULT_PRINT_FILE_MAX_BYTES,
-    DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS, DEFAULT_REQUEST_TIMEOUT,
-    DEFAULT_SYNC_MAX_TOTAL_BYTES, DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES,
-    MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL, SYNC_PURGE_INTERVAL,
+    PrintProvider, PrintProviderError, QrSyncHub, RelayAppState, ServerLimits, SpaceLimits,
+    SyncLimits, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_CONCURRENT_PRINT_UPLOADS,
+    DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_MAILBOXES,
+    DEFAULT_PRINT_FILE_MAX_BYTES, DEFAULT_PRINT_UPLOAD_TIMEOUT, DEFAULT_QR_SESSION_TTL_SECONDS,
+    DEFAULT_REQUEST_TIMEOUT, DEFAULT_SPACES_PER_IP_PER_DAY, DEFAULT_SYNC_MAX_TOTAL_BYTES,
+    DEFAULT_UPLOADS_PER_MINUTE, MAX_ENCRYPTED_BLOB_BYTES, MAX_SHARE_TTL_SECONDS, PURGE_INTERVAL,
+    SPACE_CREATION_WINDOW, SYNC_PURGE_INTERVAL,
 };
 
 const DEFAULT_MAX_STORAGE_GB: f64 = 20.0;
@@ -40,6 +41,8 @@ struct RelayConfig {
     max_storage_bytes: u64,
     share_ttl_seconds: i64,
     max_mailboxes: u64,
+    space_limits: SpaceLimits,
+    spaces_per_ip_per_day: u32,
     print_file_max_bytes: usize,
     print_checkout_base_url: Option<String>,
     print_checkout_merchant_id: Option<String>,
@@ -99,6 +102,51 @@ fn parse_seconds_env(name: &str, default: Duration) -> Result<Duration, String> 
     }
 }
 
+/// Lee un tope entero. Sin valor vale `default`; `0` y lo que pase de `max` son un error.
+fn parse_limit_env(name: &str, default: u64, max: u64) -> Result<u64, String> {
+    match parse_env::<u64>(name)? {
+        None => Ok(default),
+        Some(value) if (1..=max).contains(&value) => Ok(value),
+        Some(_) if max == u64::MAX => Err(format!("{name} debe ser mayor que 0")),
+        Some(value) => Err(format!(
+            "{name} debe estar entre 1 y {max} (recibido {value})"
+        )),
+    }
+}
+
+/// Topes de los buzones compartidos. Los de miembros y apuntes no pueden pasar de los del formato.
+fn load_space_limits() -> Result<SpaceLimits, String> {
+    let default = SpaceLimits::default();
+    let max_members = u64::try_from(default.max_members).unwrap_or(u64::MAX);
+    let max_members = parse_limit_env("RELAY_SPACE_MAX_MEMBERS", max_members, max_members)?;
+    let max_total_bytes = match parse_env::<f64>("RELAY_SPACES_MAX_STORAGE_GB")? {
+        None => default.max_total_bytes,
+        Some(gb) if gb.is_finite() && gb > 0.0 => (gb * BYTES_PER_GIB) as u64,
+        Some(gb) => {
+            return Err(format!(
+                "RELAY_SPACES_MAX_STORAGE_GB debe ser un número positivo (recibido {gb})"
+            ));
+        }
+    };
+    Ok(SpaceLimits {
+        max_spaces: parse_limit_env("RELAY_MAX_SPACES", default.max_spaces, u64::MAX)?,
+        max_members: usize::try_from(max_members).unwrap_or(default.max_members),
+        max_recipes: parse_limit_env("RELAY_SPACE_MAX_RECIPES", default.max_recipes, u64::MAX)?,
+        max_space_bytes: match parse_env::<u64>("RELAY_SPACE_MAX_MB")? {
+            None => default.max_space_bytes,
+            Some(0) => return Err("RELAY_SPACE_MAX_MB debe ser mayor que 0".to_string()),
+            Some(megabytes) => megabytes.saturating_mul(1024 * 1024),
+        },
+        max_requests: parse_limit_env("RELAY_SPACE_MAX_REQUESTS", default.max_requests, u64::MAX)?,
+        max_events: parse_limit_env(
+            "RELAY_SPACE_MAX_EVENTS",
+            default.max_events,
+            default.max_events,
+        )?,
+        max_total_bytes,
+    })
+}
+
 fn load_config() -> Result<RelayConfig, String> {
     let bind_addr = parse_env::<SocketAddr>("RELAY_BIND_ADDR")?
         .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787)));
@@ -128,6 +176,12 @@ fn load_config() -> Result<RelayConfig, String> {
     let max_mailboxes = match parse_env::<u64>("RELAY_MAX_MAILBOXES")? {
         None => DEFAULT_MAX_MAILBOXES,
         Some(0) => return Err("RELAY_MAX_MAILBOXES debe ser mayor que 0".to_string()),
+        Some(count) => count,
+    };
+
+    let spaces_per_ip_per_day = match parse_env::<u32>("RELAY_SPACES_PER_IP_PER_DAY")? {
+        None => DEFAULT_SPACES_PER_IP_PER_DAY,
+        Some(0) => return Err("RELAY_SPACES_PER_IP_PER_DAY debe ser mayor que 0".to_string()),
         Some(count) => count,
     };
 
@@ -189,6 +243,8 @@ fn load_config() -> Result<RelayConfig, String> {
         max_storage_bytes,
         share_ttl_seconds,
         max_mailboxes,
+        space_limits: load_space_limits()?,
+        spaces_per_ip_per_day,
         print_file_max_bytes,
         print_checkout_base_url: non_empty_env("PRINT_CHECKOUT_BASE_URL"),
         print_checkout_merchant_id: non_empty_env("PRINT_CHECKOUT_MERCHANT_ID"),
@@ -260,7 +316,11 @@ async fn main() -> ExitCode {
                         data_dir.display(),
                         config.max_storage_bytes
                     );
-                    Arc::new(fs_store.with_mailbox_retention(mailbox_retention))
+                    Arc::new(
+                        fs_store
+                            .with_mailbox_retention(mailbox_retention)
+                            .with_space_limits(config.space_limits),
+                    )
                 }
                 Err(err) => {
                     eprintln!(
@@ -275,7 +335,11 @@ async fn main() -> ExitCode {
             println!(
                 "Sin RELAY_DATA_DIR/DATA_DIR: almacén en memoria (los datos se pierden al reiniciar)"
             );
-            Arc::new(InMemoryBlindStorage::new().with_mailbox_retention(mailbox_retention))
+            Arc::new(
+                InMemoryBlindStorage::new()
+                    .with_mailbox_retention(mailbox_retention)
+                    .with_space_limits(config.space_limits),
+            )
         }
     };
 
@@ -337,6 +401,10 @@ async fn main() -> ExitCode {
             DEFAULT_UPLOADS_PER_MINUTE,
             Duration::from_secs(60),
         )),
+        space_creation_limiter: Arc::new(IpRateLimiter::new(
+            config.spaces_per_ip_per_day,
+            SPACE_CREATION_WINDOW,
+        )),
         print_file_max_bytes: config.print_file_max_bytes,
         trusted_proxy_hops: config.trusted_proxy_hops,
         print_upload_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -367,6 +435,12 @@ async fn main() -> ExitCode {
         "Buzones: máximo {} registrados; un buzón sin sobres se borra tras {} días sin actividad",
         config.max_mailboxes,
         config.share_ttl_seconds / 86_400
+    );
+    println!(
+        "Buzones compartidos: máximo {} abiertos y {} bytes entre todos; cada IP puede crear {} al día",
+        config.space_limits.max_spaces,
+        config.space_limits.max_total_bytes,
+        config.spaces_per_ip_per_day
     );
     if config.trusted_proxy_hops == 0 {
         println!(

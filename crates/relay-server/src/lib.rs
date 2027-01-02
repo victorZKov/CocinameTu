@@ -6,6 +6,8 @@
 pub mod print;
 pub mod qr_sync;
 pub mod server;
+pub mod spaces;
+pub mod spaces_storage;
 pub mod storage;
 pub mod web_static;
 
@@ -57,6 +59,11 @@ pub use server::{
     serve_relay, ServerLimits, DEFAULT_BODY_IDLE_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_REQUEST_TIMEOUT,
 };
+pub use spaces_storage::{
+    SpaceLimits, SpaceStorage, DEFAULT_MAX_SPACES, DEFAULT_SPACES_MAX_TOTAL_BYTES,
+    DEFAULT_SPACE_MAX_BYTES, DEFAULT_SPACE_MAX_EVENTS, DEFAULT_SPACE_MAX_RECIPES,
+    DEFAULT_SPACE_MAX_REQUESTS,
+};
 pub use storage::{
     current_unix_seconds, generate_opaque_id, BlindStorage, DeleteOutcome, FilesystemBlindStorage,
     InMemoryBlindStorage, LegacyFilesReport, MailboxAccess, MailboxItemMeta, MailboxItemPage,
@@ -85,6 +92,10 @@ pub const DEFAULT_PRINT_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
 pub const PURGE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 /// Subidas (enlaces, buzones, sobres y PDF) permitidas por IP y minuto con la configuración por defecto.
 pub const DEFAULT_UPLOADS_PER_MINUTE: u32 = 30;
+/// Buzones compartidos que puede crear una IP cada [`SPACE_CREATION_WINDOW`]. Un buzón no caduca, así
+/// que el límite de subidas por minuto no basta para que una sola IP no agote los del servidor.
+pub const DEFAULT_SPACES_PER_IP_PER_DAY: u32 = 20;
+pub const SPACE_CREATION_WINDOW: Duration = Duration::from_secs(86_400);
 /// PDF de imprenta que el servidor recibe a la vez. Cada uno ocupa en memoria hasta
 /// `print_file_max_bytes` mientras se comprueba su SHA-256.
 pub const DEFAULT_CONCURRENT_PRINT_UPLOADS: usize = 2;
@@ -223,6 +234,8 @@ pub struct RelayAppState {
     pub share_ttl_seconds: i64,
     /// Límite más estricto que `rate_limiter`, aplicado solo a las peticiones que escriben en el almacén.
     pub upload_rate_limiter: Arc<IpRateLimiter>,
+    /// Límite de `POST /v1/spaces`, además del de subidas. Cuenta también los intentos fallidos.
+    pub space_creation_limiter: Arc<IpRateLimiter>,
     /// Tamaño máximo de cada PDF de imprenta temporal.
     pub print_file_max_bytes: usize,
     /// Número de proxies inversos de confianza que hay delante del servidor
@@ -260,6 +273,10 @@ impl RelayAppState {
             upload_rate_limiter: Arc::new(IpRateLimiter::new(
                 DEFAULT_UPLOADS_PER_MINUTE,
                 Duration::from_secs(60),
+            )),
+            space_creation_limiter: Arc::new(IpRateLimiter::new(
+                DEFAULT_SPACES_PER_IP_PER_DAY,
+                SPACE_CREATION_WINDOW,
             )),
             print_file_max_bytes: DEFAULT_PRINT_FILE_MAX_BYTES,
             trusted_proxy_hops: 0,
@@ -308,6 +325,8 @@ pub fn build_relay_router(state: RelayAppState) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/s/{id}", get(web_static::handle_share_landing))
+        .route("/b/{id}", get(web_static::handle_space_landing))
+        .merge(spaces::routes(&state, upload_limit.clone()))
         .route("/v1/web/logout", post(web_static::handle_web_logout))
         .route(
             "/v1/share",
@@ -451,11 +470,13 @@ pub fn spawn_periodic_purge(
                 Ok(Ok(report)) => {
                     if report.removed_anything() || report.failed_removals > 0 {
                         println!(
-                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} buzones sin actividad, {} pedidos de imprenta, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
+                            "Purga de caducados: {} enlaces, {} sobres de buzón, {} buzones sin actividad, {} pedidos de imprenta, {} buzones compartidos cerrados, {} peticiones de entrada, {} temporales, {} huérfanos ({} bytes huérfanos), {} bytes liberados, {} borrados fallidos",
                             report.shares_removed,
                             report.mailbox_items_removed,
                             report.mailboxes_removed,
                             report.print_orders_removed,
+                            report.spaces_removed,
+                            report.space_requests_removed,
                             report.stale_temp_files_removed,
                             report.orphan_files_removed,
                             report.orphan_bytes_freed,
@@ -514,7 +535,7 @@ where
 
 /// Traduce un error del almacén a respuesta HTTP. Los errores internos se registran en stderr y se
 /// devuelven con un detalle genérico para no exponer rutas del servidor.
-fn storage_error_response(err: &StorageError) -> Response {
+pub(crate) fn storage_error_response(err: &StorageError) -> Response {
     match err {
         StorageError::QuotaExceeded { .. } => json_error(
             StatusCode::INSUFFICIENT_STORAGE,
@@ -613,7 +634,7 @@ fn upload_rate_limited(state: &RelayAppState, client_ip: ClientIp) -> Option<Res
 }
 
 /// Decodifica `base64url(BLAKE3(secreto))` y comprueba que mide 32 bytes.
-fn parse_secret_hash(raw_b64: &str) -> Option<SecretHash> {
+pub(crate) fn parse_secret_hash(raw_b64: &str) -> Option<SecretHash> {
     let raw = decode_base64url(raw_b64).ok()?;
     if raw.len() != BLAKE3_HASH_BYTES {
         return None;
@@ -693,16 +714,13 @@ async fn rate_limit_middleware(
     next.run(request).await
 }
 
-/// Capa de las rutas de escritura: devuelve `429` antes de leer el cuerpo si la dirección ha
-/// agotado sus subidas del minuto.
-async fn upload_rate_limit_middleware(
-    State(state): State<RelayAppState>,
-    request: axum::extract::Request,
-    next: Next,
-) -> Response {
-    // `rate_limit_middleware` ya dejó la dirección en las extensiones; se recalcula solo si el
-    // router se montara sin esa capa.
-    let client_ip = request
+/// Dirección del cliente que dejó [`rate_limit_middleware`]. Se recalcula solo si el router se montara
+/// sin esa capa.
+pub(crate) fn request_client_ip(
+    state: &RelayAppState,
+    request: &axum::extract::Request,
+) -> ClientIp {
+    request
         .extensions()
         .get::<ClientIp>()
         .copied()
@@ -716,7 +734,17 @@ async fn upload_rate_limit_middleware(
                 request.headers(),
                 state.trusted_proxy_hops,
             ))
-        });
+        })
+}
+
+/// Capa de las rutas de escritura: devuelve `429` antes de leer el cuerpo si la dirección ha
+/// agotado sus subidas del minuto.
+async fn upload_rate_limit_middleware(
+    State(state): State<RelayAppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let client_ip = request_client_ip(&state, &request);
     if let Some(limited) = upload_rate_limited(&state, client_ip) {
         return limited;
     }

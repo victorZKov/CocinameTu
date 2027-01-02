@@ -118,8 +118,11 @@ pub struct SharedRecipeEntry {
   │   └── {box_id}/
   │       ├── pubkey.bin     # X-Wing public key (1,216 bytes)
   │       └── items/*.bin    # Encrypted recipes waiting to be collected
-  └── print/
-      └── {order_id}/        # interior.pdf and cover.pdf of a print order, 72 hours
+  ├── print/
+  │   └── {order_id}/        # interior.pdf and cover.pdf of a print order, 72 hours
+  ├── spaces.sqlite          # Shared mailboxes: signed log entries and headers, join requests
+  └── spaces/
+      └── ab/ab83f9...bin    # Encrypted recipes of the shared mailboxes
   ```
 * **Protection of our own server (anti-abuse):**
   * Strict HTTP body limit (`DefaultBodyLimit::max(5 * 1024 * 1024)` in `Axum`).
@@ -127,6 +130,7 @@ pub struct SharedRecipeEntry {
   * Per-IP request limit with our own limiter (`IpRateLimiter`, without `tower-governor`): 120 requests per minute in general and 30 uploads per minute. The IP is that of the connection when `RELAY_TRUSTED_PROXY_HOPS=0`, and in that case `X-Forwarded-For` is ignored because it is written by whoever makes the request. With `RELAY_TRUSTED_PROXY_HOPS=n` it is the n-th value of `X-Forwarded-For` counting from the right: each of our own proxies appends the address from which it received the request, so only those `n` values are reliable. If the header has fewer than `n` values or the value is not an IP address, the connection address counts. IPv6 addresses are counted by their /64 prefix, because a single subscriber has all the addresses in that prefix; an IPv4 written as IPv6 (`::ffff:a.b.c.d`) counts as that IPv4. Each limiter remembers at most 100,000 addresses at a time: with the map full, a new address receives `429` until windows expire, and those that already had a window are still served. Expired windows are discarded at most once per second, and only when a new address arrives with 10,000 or more recorded.
   * The HTTP server (`serve_relay`, `crates/relay-server/src/server.rs`) serves each connection with `hyper` over HTTP/1.1 and leaves none open without a deadline: it closes a connection that does not complete its headers within 10 seconds, responds `408` to a body that stops arriving for 30 seconds or to a request that takes more than 120 seconds, and serves at most 1,024 connections at a time. A reusable connection that is left unused is closed when the header deadline expires: with a reverse proxy in front, that deadline is the time the proxy may keep its connections to the server open without using them.
   * The synchronisation channels with linked browsers (`/v1/qr/session/{id}/approve` and `/v1/sync/{channel_id}`) live only in memory and have their own limits: 256 MiB across all of them (`RELAY_SYNC_MAX_MEMORY_MB`; what does not fit receives `507 sync_storage_full`), 16 MiB and 64 blocks per channel (the oldest are discarded), 10,000 channels (`507 sync_channel_limit_reached`), removal after 30 days without reads or writes and 24 hours after a revocation. The two write routes count towards the limit of 30 uploads per minute. An approval (`POST /v1/qr/session/{id}/approve`) only creates the channel if the QR session exists, has not expired and is not already approved; if the `channel_id` already exists, active or revoked, it responds `409 channel_already_exists` and does not modify the channel. The same applies to approval with a typed code (`POST /v1/qr/code/{code_id}/approve`), which also requires the approval token. Typed-code sessions last 600 seconds, with a maximum of 20 open per address (`429`) and 10,000 in total (`507`). Reading or writing on a channel (`GET` and `POST /v1/sync/{channel_id}`) requires the `X-Sync-Token` header with the token that both ends derive from the channel key; the server stores its hash, received at approval as `sync_token_hash_b64` (mandatory, 32 bytes), and responds `403` if it is missing or does not match (`SPEC.md` §10). Versions of the web app and of the app earlier than this change send neither the token nor the hash: a browser linked with them has to be linked again.
+  * Shared mailboxes (`/v1/spaces`, `BUZONES_SPEC.md` §5) have their own limits, each with its own `507` error code (variables table). The log of a mailbox takes at most 64 MiB, each entry 512 KiB and the content of each recipe 5 MiB. The routes that write count towards the limit of 30 uploads per minute. Closing a mailbox deletes its recipes at once, and the rest after 30 days in the periodic task, which also deletes join requests from 30 days ago and files without a row.
   * Periodic task (`tokio::time::interval` every 6 hours) that removes from disk and from `index.sqlite` every record with `expires_at < now`.
   * All `/v1/*` responses carry `Cache-Control: no-store` (the print PDF response, `private, no-store`): neither the browser nor the reverse proxy keeps them. This way a revoked or expired link stops downloading as soon as the server knows about it, and a linked browser always receives the current list of changes. The cost is that each opening of a link downloads the encrypted bundle again.
 * **Server environment variables:**
@@ -137,6 +141,14 @@ pub struct SharedRecipeEntry {
   | `MAX_STORAGE_GB` | `20` | Total disk quota; accepts decimals |
   | `SHARE_TTL_DAYS` | `90` | Default and maximum expiry of links and envelopes, from 1 to 365 days. It is also the number of days without activity after which a mailbox with no pending envelopes is deleted |
   | `RELAY_MAX_MAILBOXES` | `10000` | Mailboxes registered at a time. Once the limit is reached, `POST /v1/mailbox` responds `507 mailbox_limit_reached` to new names |
+  | `RELAY_MAX_SPACES` | `10000` | Shared mailboxes open at the same time; beyond that, `507 space_limit_reached` |
+  | `RELAY_SPACES_PER_IP_PER_DAY` | `20` | Calls to `POST /v1/spaces` from each IP every 24 hours, whether or not they create the mailbox; beyond that, `429 space_create_rate_limited`. The count starts again when the server restarts |
+  | `RELAY_SPACE_MAX_MEMBERS` | `50` | Members of each shared mailbox, from 1 to 50; beyond that, `507 space_members_full` |
+  | `RELAY_SPACE_MAX_RECIPES` | `500` | Recipes in each shared mailbox, not counting withdrawn ones; beyond that, `507 space_recipes_full` |
+  | `RELAY_SPACE_MAX_MB` | `500` | MiB of each shared mailbox, counting recipes and log entries; beyond that, `507 space_full` |
+  | `RELAY_SPACE_MAX_REQUESTS` | `20` | Unanswered join requests of each shared mailbox; beyond that, `507 space_requests_full` |
+  | `RELAY_SPACE_MAX_EVENTS` | `4900` | Entries in the log of each shared mailbox, from 1 to 4900; beyond that, `507 space_events_full`. Removals, key changes and closing are accepted up to 5,000 |
+  | `RELAY_SPACES_MAX_STORAGE_GB` | `10` | Disk for all shared mailboxes; accepts decimals. Beyond that, `507 space_storage_full`. What they use also counts towards `MAX_STORAGE_GB` |
   | `RELAY_BIND_ADDR` | `127.0.0.1:8787` | Listening address |
   | `RELAY_STATIC_DIR` | — | Folder with the built web app (`apps/web-pwa/dist`) |
   | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Public origin of the temporary PDF URLs |

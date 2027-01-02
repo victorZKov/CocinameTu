@@ -144,7 +144,7 @@ RELAY_STATIC_DIR=apps/web-pwa/dist RELAY_DATA_DIR=/tmp/cocinametu-relay RELAY_BI
 docker compose up --build -d
 ```
 
-The server is 100% self-hosted: it stores the encrypted links and mailboxes on its own disk (`RELAY_DATA_DIR`, with `index.sqlite`) and does not use Cloudflare R2, S3 or any other external storage. Without `RELAY_DATA_DIR` it keeps everything in memory and loses it when it stops. Main variables:
+The server is 100% self-hosted: it stores the encrypted links and mailboxes on its own disk (`RELAY_DATA_DIR`, with `index.sqlite` and `spaces.sqlite`) and does not use Cloudflare R2, S3 or any other external storage. Without `RELAY_DATA_DIR` it keeps everything in memory and loses it when it stops. Main variables:
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -152,6 +152,14 @@ The server is 100% self-hosted: it stores the encrypted links and mailboxes on i
 | `MAX_STORAGE_GB` | `20` | Total disk quota; once it is used up, uploads receive `507` |
 | `SHARE_TTL_DAYS` | `90` | Default and maximum expiry of links (1 to 365 days). Also the days without activity after which an empty mailbox is deleted |
 | `RELAY_MAX_MAILBOXES` | `10000` | Mailboxes registered at the same time; beyond that, new registrations receive `507` |
+| `RELAY_MAX_SPACES` | `10000` | Shared mailboxes open at the same time; beyond that, `507 space_limit_reached` |
+| `RELAY_SPACES_PER_IP_PER_DAY` | `20` | Calls to `POST /v1/spaces` from each IP every 24 hours, whether or not they create the mailbox; beyond that, `429 space_create_rate_limited`. The count starts again when the server restarts |
+| `RELAY_SPACE_MAX_MEMBERS` | `50` | Members of each shared mailbox, from 1 to 50; beyond that, `507 space_members_full` |
+| `RELAY_SPACE_MAX_RECIPES` | `500` | Recipes in each shared mailbox, not counting withdrawn ones; beyond that, `507 space_recipes_full` |
+| `RELAY_SPACE_MAX_MB` | `500` | MiB of each shared mailbox, counting recipes and log entries; beyond that, `507 space_full` |
+| `RELAY_SPACE_MAX_REQUESTS` | `20` | Unanswered join requests of each shared mailbox; beyond that, `507 space_requests_full` |
+| `RELAY_SPACE_MAX_EVENTS` | `4900` | Entries in the log of each shared mailbox, from 1 to 4900; beyond that, `507 space_events_full`. Removals, key changes and closing are accepted up to 5,000 |
+| `RELAY_SPACES_MAX_STORAGE_GB` | `10` | Disk for all shared mailboxes; accepts decimals. Beyond that, `507 space_storage_full`. What they use also counts towards `MAX_STORAGE_GB` |
 | `RELAY_PUBLIC_BASE_URL` | `https://cocinametu.es` | Public origin of the temporary PDF URLs |
 | `PRINT_CHECKOUT_BASE_URL` | — | Enables the hosted print checkout |
 | `RELAY_TRUSTED_PROXY_HOPS` | `0` | Number of your own reverse proxies in front of the server (see below) |

@@ -27,6 +27,12 @@ services:
       # Buzones registrados a la vez (valor por defecto). Un buzón sin sobres pendientes se borra
       # tras SHARE_TTL_DAYS días sin registros ni envíos.
       # RELAY_MAX_MAILBOXES: "10000"
+      # Buzones compartidos abiertos a la vez, los que puede crear cada IP en 24 horas y disco para
+      # todos ellos (valores por defecto). Ese disco cuenta también para MAX_STORAGE_GB. Los demás
+      # topes están en SHARING_SPEC.md §4.
+      # RELAY_MAX_SPACES: "10000"
+      # RELAY_SPACES_PER_IP_PER_DAY: "20"
+      # RELAY_SPACES_MAX_STORAGE_GB: "10"
       # Plazos del servidor HTTP, en segundos, y conexiones simultáneas (valores por defecto).
       # Con un proxy inverso delante, RELAY_HEADER_READ_TIMEOUT_SECS es también el tiempo que el
       # proxy puede mantener sin uso sus conexiones hacia el servidor antes de que se cierren.

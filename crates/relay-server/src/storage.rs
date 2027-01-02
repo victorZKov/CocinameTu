@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::is_safe_identifier;
+use crate::spaces_storage::{SpaceLimits, SpaceStorage};
 
 /// Cuota total de disco por defecto del almacén autoalojado (`MAX_STORAGE_GB=20`, `SHARING_SPEC.md` §4).
 pub const DEFAULT_MAX_STORAGE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
@@ -79,6 +80,9 @@ pub enum StorageError {
 
     #[error("no se pudieron obtener bytes aleatorios del sistema: {0}")]
     Entropy(String),
+
+    #[error("dato ilegible en el almacén: {0}")]
+    Corrupt(String),
 
     #[error("error de bloqueo interno: {0}")]
     Lock(String),
@@ -273,6 +277,12 @@ pub struct PurgeReport {
     #[serde(default)]
     pub mailboxes_removed: u64,
     pub print_orders_removed: u64,
+    /// Buzones compartidos borrados 30 días después de cerrarse.
+    #[serde(default)]
+    pub spaces_removed: u64,
+    /// Peticiones de entrada caducadas o rechazadas hace 30 días.
+    #[serde(default)]
+    pub space_requests_removed: u64,
     pub stale_temp_files_removed: u64,
     #[serde(default)]
     pub orphan_files_removed: u64,
@@ -289,6 +299,8 @@ impl PurgeReport {
             || self.mailbox_items_removed > 0
             || self.mailboxes_removed > 0
             || self.print_orders_removed > 0
+            || self.spaces_removed > 0
+            || self.space_requests_removed > 0
             || self.stale_temp_files_removed > 0
             || self.orphan_files_removed > 0
     }
@@ -413,11 +425,17 @@ pub trait BlindStorage: Send + Sync {
 
     /// Borra todo lo caducado (`expires_at <= now_unix`): enlaces, sobres de buzón y pedidos de
     /// imprenta. Después borra los buzones sin sobres pendientes que llevan sin actividad más
-    /// tiempo del configurado en [`MailboxRetention`].
+    /// tiempo del configurado en [`MailboxRetention`], y lo que toca de los buzones compartidos.
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError>;
 
     /// Bytes ocupados que cuentan para la cuota.
     fn used_bytes(&self) -> Result<u64, StorageError>;
+
+    /// Comprueba que caben `incoming_bytes` en la cuota, después de borrar lo caducado si hace falta.
+    fn ensure_room(&self, incoming_bytes: u64, now_unix: i64) -> Result<(), StorageError>;
+
+    /// Almacén de los buzones compartidos. Lo que ocupa cuenta para la cuota.
+    fn spaces(&self) -> &SpaceStorage;
 }
 
 /// Genera un identificador opaco de 128 bits aleatorios en hexadecimal minúscula (32 caracteres).
@@ -449,7 +467,7 @@ fn mailbox_access(owner_secret: Option<&[u8]>, expected: Option<&SecretHash>) ->
 }
 
 /// Compara en tiempo constante `BLAKE3(secret)` con el hash guardado.
-fn secret_matches(secret: &[u8], expected: &SecretHash) -> bool {
+pub(crate) fn secret_matches(secret: &[u8], expected: &SecretHash) -> bool {
     blake3::hash(secret) == blake3::Hash::from_bytes(*expected)
 }
 
@@ -461,19 +479,19 @@ fn ensure_safe_id(id: &str) -> Result<(), StorageError> {
     }
 }
 
-fn len_u64(bytes: &[u8]) -> u64 {
+pub(crate) fn len_u64(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
-fn count_u64(count: usize) -> u64 {
+pub(crate) fn count_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-fn to_i64(value: u64) -> i64 {
+pub(crate) fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn to_u64(value: i64) -> u64 {
+pub(crate) fn to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
@@ -571,15 +589,17 @@ impl MemoryInner {
     fn ensure_capacity(
         &mut self,
         incoming_bytes: u64,
+        space_bytes: u64,
         max_bytes: u64,
         retention: MailboxRetention,
         now_unix: i64,
     ) -> Result<(), StorageError> {
-        if self.used_bytes().saturating_add(incoming_bytes) <= max_bytes {
+        let used_bytes = self.used_bytes().saturating_add(space_bytes);
+        if used_bytes.saturating_add(incoming_bytes) <= max_bytes {
             return Ok(());
         }
         self.purge_expired(now_unix, retention);
-        let used_bytes = self.used_bytes();
+        let used_bytes = self.used_bytes().saturating_add(space_bytes);
         if used_bytes.saturating_add(incoming_bytes) <= max_bytes {
             Ok(())
         } else {
@@ -597,6 +617,7 @@ pub struct InMemoryBlindStorage {
     max_total_bytes: u64,
     mailbox_limits: MailboxLimits,
     mailbox_retention: MailboxRetention,
+    spaces: SpaceStorage,
 }
 
 impl Default for InMemoryBlindStorage {
@@ -616,6 +637,7 @@ impl InMemoryBlindStorage {
             max_total_bytes,
             mailbox_limits: MailboxLimits::default(),
             mailbox_retention: MailboxRetention::default(),
+            spaces: SpaceStorage::in_memory(),
         }
     }
 
@@ -628,6 +650,12 @@ impl InMemoryBlindStorage {
     /// Cambia el máximo de buzones y el tiempo sin actividad tras el que se borra un buzón vacío.
     pub fn with_mailbox_retention(mut self, retention: MailboxRetention) -> Self {
         self.mailbox_retention = retention;
+        self
+    }
+
+    /// Cambia los topes de los buzones compartidos.
+    pub fn with_space_limits(mut self, limits: SpaceLimits) -> Self {
+        self.spaces.set_limits(limits);
         self
     }
 
@@ -675,6 +703,7 @@ impl BlindStorage for InMemoryBlindStorage {
         let mut guard = self.lock()?;
         guard.ensure_capacity(
             len_u64(&blob.ciphertext),
+            self.spaces.used_bytes(),
             self.max_total_bytes,
             self.mailbox_retention,
             now_unix,
@@ -760,6 +789,7 @@ impl BlindStorage for InMemoryBlindStorage {
         }
         guard.ensure_capacity(
             len_u64(&xwing_pubkey),
+            self.spaces.used_bytes(),
             self.max_total_bytes,
             self.mailbox_retention,
             now_unix,
@@ -821,6 +851,7 @@ impl BlindStorage for InMemoryBlindStorage {
             .check(items, bytes, len_u64(&item.sealed_envelope))?;
         guard.ensure_capacity(
             len_u64(&item.sealed_envelope),
+            self.spaces.used_bytes(),
             self.max_total_bytes,
             self.mailbox_retention,
             now_unix,
@@ -947,6 +978,7 @@ impl BlindStorage for InMemoryBlindStorage {
         };
         guard.ensure_capacity(
             len_u64(&bytes).saturating_sub(previous_bytes),
+            self.spaces.used_bytes(),
             self.max_total_bytes,
             self.mailbox_retention,
             now_unix,
@@ -975,12 +1007,30 @@ impl BlindStorage for InMemoryBlindStorage {
     }
 
     fn purge_expired(&self, now_unix: i64) -> Result<PurgeReport, StorageError> {
-        let mut guard = self.lock()?;
-        Ok(guard.purge_expired(now_unix, self.mailbox_retention))
+        let mut report = self.lock()?.purge_expired(now_unix, self.mailbox_retention);
+        self.spaces.purge(now_unix, &mut report)?;
+        Ok(report)
     }
 
     fn used_bytes(&self) -> Result<u64, StorageError> {
-        Ok(self.lock()?.used_bytes())
+        Ok(self
+            .lock()?
+            .used_bytes()
+            .saturating_add(self.spaces.used_bytes()))
+    }
+
+    fn ensure_room(&self, incoming_bytes: u64, now_unix: i64) -> Result<(), StorageError> {
+        self.lock()?.ensure_capacity(
+            incoming_bytes,
+            self.spaces.used_bytes(),
+            self.max_total_bytes,
+            self.mailbox_retention,
+            now_unix,
+        )
+    }
+
+    fn spaces(&self) -> &SpaceStorage {
+        &self.spaces
     }
 }
 
@@ -1089,7 +1139,9 @@ fn backfill_mailbox_activity(conn: &Connection) -> Result<(), StorageError> {
 /// ├── mailboxes/{box_id}/
 /// │   ├── pubkey.bin            # clave pública X-Wing (1.216 bytes)
 /// │   └── items/{item_id}.bin   # sobres cifrados pendientes de recoger
-/// └── print/{order_id}/         # interior.pdf y cover.pdf temporales (72 h)
+/// ├── print/{order_id}/         # interior.pdf y cover.pdf temporales (72 h)
+/// ├── spaces.sqlite             # buzones compartidos: apuntes y cabeceras firmados, peticiones
+/// └── spaces/ab/ab83f9….bin     # recetas cifradas de los buzones compartidos
 /// ```
 ///
 /// Cada fichero se escribe en un temporal del mismo directorio, se sincroniza a disco y se renombra,
@@ -1101,6 +1153,7 @@ pub struct FilesystemBlindStorage {
     max_total_bytes: u64,
     mailbox_limits: MailboxLimits,
     mailbox_retention: MailboxRetention,
+    spaces: SpaceStorage,
 }
 
 impl FilesystemBlindStorage {
@@ -1126,12 +1179,14 @@ impl FilesystemBlindStorage {
         backfill_mailbox_activity(&conn)?;
         conn.execute_batch(MAILBOX_ACTIVITY_INDEX_SQL)?;
 
+        let spaces = SpaceStorage::on_disk(&base)?;
         let store = Self {
             root: base,
             index: Mutex::new(conn),
             max_total_bytes,
             mailbox_limits: MailboxLimits::default(),
             mailbox_retention: MailboxRetention::default(),
+            spaces,
         };
         let legacy = store.scan_legacy_files();
         if legacy.file_count > 0 {
@@ -1210,13 +1265,19 @@ impl FilesystemBlindStorage {
         self
     }
 
+    /// Cambia los topes de los buzones compartidos.
+    pub fn with_space_limits(mut self, limits: SpaceLimits) -> Self {
+        self.spaces.set_limits(limits);
+        self
+    }
+
     fn lock_index(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.index
             .lock()
             .map_err(|e| StorageError::Lock(e.to_string()))
     }
 
-    fn used_bytes_locked(conn: &Connection) -> Result<u64, StorageError> {
+    fn used_bytes_locked(&self, conn: &Connection) -> Result<u64, StorageError> {
         let total: i64 = conn.query_row(
             "SELECT
                 (SELECT COALESCE(SUM(size_bytes), 0) FROM shares)
@@ -1226,7 +1287,7 @@ impl FilesystemBlindStorage {
             [],
             |row| row.get(0),
         )?;
-        Ok(to_u64(total))
+        Ok(to_u64(total).saturating_add(self.spaces.used_bytes()))
     }
 
     /// `true` si el índice tiene alguna fila caducada o algún buzón vacío sin actividad reciente.
@@ -1270,13 +1331,13 @@ impl FilesystemBlindStorage {
         incoming_bytes: u64,
         now_unix: i64,
     ) -> Result<(), StorageError> {
-        let mut used_bytes = Self::used_bytes_locked(conn)?;
+        let mut used_bytes = self.used_bytes_locked(conn)?;
         if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
             return Ok(());
         }
         if self.has_expired_rows_locked(conn, now_unix)? {
             self.purge_expired_rows_locked(conn, now_unix)?;
-            used_bytes = Self::used_bytes_locked(conn)?;
+            used_bytes = self.used_bytes_locked(conn)?;
             if used_bytes.saturating_add(incoming_bytes) <= self.max_total_bytes {
                 return Ok(());
             }
@@ -2097,18 +2158,31 @@ impl BlindStorage for FilesystemBlindStorage {
         let mut report = self.purge_expired_rows_locked(&conn, now_unix)?;
         self.sweep_stale_temp_files_in_tree(now_unix, &mut report);
         self.reconcile_orphan_blobs_locked(&conn, now_unix, &mut report)?;
+        // Una escritura en un buzón compartido consulta la cuota con su base bloqueada: aquí hay que
+        // soltar antes el índice.
+        drop(conn);
+        self.spaces.purge(now_unix, &mut report)?;
         Ok(report)
     }
 
     fn used_bytes(&self) -> Result<u64, StorageError> {
         let conn = self.lock_index()?;
-        Self::used_bytes_locked(&conn)
+        self.used_bytes_locked(&conn)
+    }
+
+    fn ensure_room(&self, incoming_bytes: u64, now_unix: i64) -> Result<(), StorageError> {
+        let conn = self.lock_index()?;
+        self.ensure_capacity(&conn, incoming_bytes, now_unix)
+    }
+
+    fn spaces(&self) -> &SpaceStorage {
+        &self.spaces
     }
 }
 
 /// Escribe `bytes` en `dest` de forma atómica: fichero temporal en el mismo directorio, `sync_all` y `rename`.
 /// Si algo falla, el temporal se borra y `dest` queda como estaba.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+pub(crate) fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     let (Some(parent), Some(file_name)) = (dest.parent(), dest.file_name()) else {
         return Err(StorageError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2145,7 +2219,7 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn remove_file_if_exists(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_file_if_exists(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2161,7 +2235,7 @@ fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
-fn is_temp_file_name(name: &str) -> bool {
+pub(crate) fn is_temp_file_name(name: &str) -> bool {
     name.starts_with('.') && name.ends_with(".tmp")
 }
 
@@ -2183,7 +2257,7 @@ fn is_older_than_stale_threshold(mtime_unix: i64, now_unix: i64) -> bool {
     mtime_unix.saturating_add(STALE_TEMP_FILE_SECONDS) <= now_unix
 }
 
-fn try_remove_stale_orphan(path: &Path, now_unix: i64, report: &mut PurgeReport) {
+pub(crate) fn try_remove_stale_orphan(path: &Path, now_unix: i64, report: &mut PurgeReport) {
     let Some((mtime_unix, size_bytes)) = file_mtime_and_size(path) else {
         return;
     };
@@ -2341,7 +2415,7 @@ fn scan_legacy_print(dir: &Path, report: &mut LegacyFilesReport) {
 
 /// Borra los temporales `.nombre.<aleatorio>.tmp` que quedaron de una escritura interrumpida hace más
 /// de una hora. Recorre como mucho `max_depth` niveles de subdirectorios.
-fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mut u64) {
+pub(crate) fn sweep_stale_temp_files(dir: &Path, max_depth: u8, now_unix: i64, removed: &mut u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
