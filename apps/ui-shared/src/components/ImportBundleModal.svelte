@@ -15,6 +15,8 @@
   interface Props {
     backend: RecetarioBackend;
     open: boolean;
+    /** La aplicación está cerrada: la cámara no puede seguir encendida debajo. */
+    locked?: boolean;
     /** Enlace ya conocido (por ejemplo, el de la página abierta): se abre directamente. */
     initialText?: string | null;
     /** Vista previa ya abierta (por ejemplo, cambios en conflicto llegados desde otro dispositivo). */
@@ -23,7 +25,7 @@
     onImported: (result: ImportResult) => void;
   }
 
-  let { backend, open, initialText = null, initialPreview = null, onClose, onImported }: Props = $props();
+  let { backend, open, locked = false, initialText = null, initialPreview = null, onClose, onImported }: Props = $props();
 
   type Step = 'source' | 'passphrase' | 'review' | 'done';
 
@@ -120,6 +122,11 @@
     } else if (!open && dialogEl.open) {
       dialogEl.close();
     }
+  });
+
+  $effect(() => {
+    // La ventana sigue abierta; al identificarse se puede volver a pulsar «Leer un código».
+    if (locked) stopScanning();
   });
 
   function resetModal(): void {
@@ -219,7 +226,7 @@
 
   async function startScanning(): Promise<void> {
     const Detector = qrDetectorConstructor();
-    if (!Detector || !open || !mounted) return;
+    if (!Detector || !open || !mounted || locked) return;
     errorText = null;
     let stream: MediaStream;
     try {
@@ -232,7 +239,7 @@
       }
       return;
     }
-    if (!mounted || !open) {
+    if (!mounted || !open || locked) {
       for (const track of stream.getTracks()) {
         track.stop();
       }
@@ -242,7 +249,7 @@
     cameraStream = stream;
     scanning = true;
     await tick();
-    if (!mounted || !open || !videoEl) {
+    if (!mounted || !open || locked || !videoEl) {
       stopScanning();
       return;
     }

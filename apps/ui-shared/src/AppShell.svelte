@@ -582,6 +582,7 @@
 <ImportBundleModal
   {backend}
   open={importOpen}
+  locked={setup?.locked ?? false}
   initialPreview={activeSyncPreview}
   onClose={() => {
     if (activeSyncPreview !== null) {
