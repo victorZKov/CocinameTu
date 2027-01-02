@@ -4,6 +4,7 @@
   import ImportBundleModal from './components/ImportBundleModal.svelte';
   import ShareSheetBento from './components/ShareSheetBento.svelte';
   import { photoToJpeg } from './photo.js';
+  import { createScreenFocus } from './screenFocus.js';
   import { applyLargeText, readLargeText } from './textSize.js';
   import type {
     AddWay,
@@ -101,7 +102,12 @@
     return target.name === 'add' || target.name === 'edit';
   }
 
+  const screenFocus = createScreenFocus();
+  let screenEl: HTMLDivElement;
+  $effect(() => screenFocus.watch(screenEl));
+
   function show(next: AppView): void {
+    screenFocus.screenChanges();
     const changed = !('id' in next) || !('id' in view) || next.id !== view.id;
     view = next;
     if ('id' in next && changed) {
@@ -128,6 +134,7 @@
     formOpen = false;
     const next: AppView = { name: 'recipe', id };
     history.replaceState({ view: next, n: entry }, '');
+    screenFocus.screenChanges();
     view = next;
     void loadRecipe(id);
     window.scrollTo(0, 0);
@@ -459,7 +466,7 @@
   <LockView way={setup.way} onUnlock={unlock} />
 {/if}
 
-<div inert={setup?.locked}>
+<div bind:this={screenEl} inert={setup?.locked}>
   {#if view.name === 'cook' && cookingDoc}
     <main class="app-main alone">
       <ActiveCookingView

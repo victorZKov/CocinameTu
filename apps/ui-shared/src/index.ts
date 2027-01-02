@@ -11,6 +11,7 @@ export { default as PrivacyText } from './components/PrivacyText.svelte';
 export { COMPANY, SHARE_DAYS } from './legal.js';
 export { readSenderName, saveSenderName } from './senderName.js';
 export { userMessage } from './userMessage.js';
+export { focusContent } from './screenFocus.js';
 export { prepareCoverForSharing } from './sharePhoto.js';
 
 export type * from './types.js';
