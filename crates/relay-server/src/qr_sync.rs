@@ -844,9 +844,11 @@ fn accept_approval(
         Instant::now(),
     )?;
     entry.xwing_pubkey = None;
-    let _ = entry
+    // `send` descarta el aviso si en ese momento no hay nadie escuchando: un navegador que está
+    // volviendo a conectar se quedaría esperando hasta que la sesión caducara.
+    entry
         .tx
-        .send(QrSessionLifecycle::Paired(QrPairedNotification {
+        .send_replace(QrSessionLifecycle::Paired(QrPairedNotification {
             session_id: session_id.to_string(),
             channel_id: approval.channel_id,
             sealed_handshake_b64: approval.sealed_handshake_b64,

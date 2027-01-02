@@ -346,6 +346,28 @@ async fn expired_code_is_rejected() {
     assert_eq!(hub.sync_channel_count(), 0);
 }
 
+/// Un corte de red cierra la espera del navegador, que vuelve a conectar por su cuenta. Si la
+/// aprobación llega en ese rato, no se puede perder.
+#[tokio::test]
+async fn approval_reaches_a_browser_that_connects_again_later() {
+    let (app, _) = relay(TypedCodeLimits {
+        ttl: Duration::from_secs(20),
+        ..TypedCodeLimits::default()
+    });
+    let browser = Browser::ready(&app).await;
+    let (_, public_key) = call(&app, "GET", &browser.pubkey_uri(), None).await;
+    let request = approval(&browser.shown_code(), &public_key, "ch-codigo-04");
+    let (status, _) = call(&app, "POST", &browser.approve_uri(), json(&request)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let uri = format!("/v1/qr/session/{}/stream", browser.created.session_id);
+    let events = tokio::time::timeout(Duration::from_secs(5), call(&app, "GET", &uri, None))
+        .await
+        .expect("el aviso llega en cuanto el navegador vuelve a conectar")
+        .1;
+    assert!(String::from_utf8_lossy(&events).contains("event: paired"));
+}
+
 #[tokio::test]
 async fn live_sessions_are_capped_per_client_and_in_total() {
     let (app, _) = relay(TypedCodeLimits {
