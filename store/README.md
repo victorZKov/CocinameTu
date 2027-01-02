@@ -73,7 +73,7 @@ Respuesta propuesta: **no se recopilan datos**.
 La app usa cifrado propio del programa, además del que trae el sistema: XChaCha20-Poly1305, X25519 con ML-KEM-768 (X-Wing), Ed25519 y ML-DSA-65. Son algoritmos publicados, no inventados por nosotros.
 
 - ¿Usa cifrado? **Sí.** ¿Solo el del sistema operativo? **No.**
-- Apple pide la declaración francesa (ANSSI) para vender en Francia una app así. **Propuesta: publicar primero sin Francia.**
+- Apple pide la declaración francesa (ANSSI) para vender en Francia una app así. **Decidido (Victor, 2027-01-02): se publica primero sin Francia**, en Apple y en Google Play. Hay que quitarla de la lista de países en las dos tiendas.
 - No se ha puesto `ITSAppUsesNonExemptEncryption` hasta que Kovimatic confirme la respuesta: es una declaración legal de la empresa.
 
 ### Clasificación por edades
@@ -121,6 +121,8 @@ Google firma lo que se descarga de Play. Al crear la aplicación hay que **elegi
 
 - Android: `pnpm tauri android build --aab --ci --target aarch64 armv7` en `apps/tauri-app`, y firmarlo con `jarsigner`.
 - iPhone: `pnpm tauri ios build --ci --export-method app-store-connect` en `apps/tauri-app`.
+
+El identificador `es.cocinametu.app` está registrado en la cuenta de Apple de Kovimatic. La ficha de la app se crea a mano en App Store Connect, porque Apple no permite crearla con la clave de la API. La cuenta de Google Play es la de empresa de Kovimatic, la misma de goDomus, goPrevina y Mislata AI.
 
 Cada envío a una tienda necesita un número de versión mayor en `tauri.conf.json`.
 
