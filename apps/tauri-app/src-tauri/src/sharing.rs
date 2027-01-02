@@ -297,8 +297,15 @@ pub(crate) fn sharing_error(code: &str, message: &str) -> TauriBoundaryError {
     }
 }
 
-fn offline_error() -> TauriBoundaryError {
+pub(crate) fn offline_error() -> TauriBoundaryError {
     sharing_error("offline", MSG_OFFLINE)
+}
+
+pub(crate) fn invalid_server_error() -> TauriBoundaryError {
+    sharing_error(
+        "invalid_server",
+        "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
+    )
 }
 
 pub(crate) fn http_client() -> Result<reqwest::Client, TauriBoundaryError> {

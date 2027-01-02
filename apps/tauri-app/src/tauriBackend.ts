@@ -346,6 +346,10 @@ export class TauriIpcBackend implements RecetarioBackend {
     return { box_id, sealed_bytes };
   }
 
+  async resolvePairingCode(relayBaseUrl: string, code: string): Promise<string> {
+    return invoke<string>('cmd_resolve_pairing_code', { relayBaseUrl, code });
+  }
+
   async requestWebPairing(qrUri: string): Promise<string | null> {
     return invoke<string | null>('cmd_request_web_pairing', { qrUri });
   }

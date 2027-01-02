@@ -5,6 +5,7 @@
 
 pub mod dictation;
 pub mod sharing;
+mod typed_code;
 
 use std::collections::HashMap;
 use std::fs;
@@ -26,8 +27,8 @@ use recetario_book_engine::{
 use recetario_crypto::{
     approve_qr_session_from_mobile, blake3_256, decode_base64url, encode_base64url,
     fill_random_bytes, parse_qr_pairing_uri, seal_sync_delta, verify_and_seal_for_mailbox,
-    Argon2BackupParams, CryptoError, HybridSigningKeypair, MailboxKeypair, SharedRecipeBundle,
-    SyncChannelKey, SyncDeltaPayloadV1, SyncSender, XWING_SECRET_SEED_BYTES,
+    Argon2BackupParams, CryptoError, HybridSigningKeypair, MailboxKeypair, ParsedQrPairingUri,
+    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender, XWING_SECRET_SEED_BYTES,
 };
 use recetario_db::{
     CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput,
@@ -295,20 +296,92 @@ pub struct PrintQuoteDto {
     pub shipping_note: Option<String>,
 }
 
-fn pairing_not_confirmed() -> TauriBoundaryError {
+fn pairing_not_confirmed(qr_uri: &str) -> TauriBoundaryError {
     sharing::sharing_error(
         "pairing_not_confirmed",
-        "No se ha conectado el ordenador porque falta tu confirmación. Vuelve a hacer la foto.",
+        if typed_code::is_reference(qr_uri) {
+            "No se ha conectado el ordenador porque falta tu confirmación. Escribe el código otra vez."
+        } else {
+            "No se ha conectado el ordenador porque falta tu confirmación. Vuelve a hacer la foto."
+        },
     )
 }
 
-/// Borra la confirmación de vinculación al salir del intento.
+/// Ordenador que se va a vincular: el del QR fotografiado o el del código escrito.
+enum PairingTarget {
+    Qr(ParsedQrPairingUri),
+    TypedCode(typed_code::ResolvedTypedCode),
+}
+
+impl PairingTarget {
+    fn pairing(&self) -> &ParsedQrPairingUri {
+        match self {
+            Self::Qr(parsed) => parsed,
+            Self::TypedCode(resolved) => &resolved.pairing,
+        }
+    }
+}
+
+async fn fetch_qr_public_key(
+    client: &reqwest::Client,
+    base: &str,
+    parsed: &ParsedQrPairingUri,
+) -> Result<Vec<u8>, TauriBoundaryError> {
+    let response = client
+        .get(format!("{base}/v1/qr/session/{}/pubkey", parsed.session_id))
+        .send()
+        .await
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(TauriBoundaryError::CryptoOrBackup(format!(
+            "sesión QR expirada o inexistente en relay ({})",
+            response.status()
+        )));
+    }
+    sharing::read_body_bounded(response, recetario_crypto::XWING_PUBLIC_KEY_BYTES).await
+}
+
+/// Devuelve la respuesta solo si el servidor ha aceptado la aprobación.
+async fn send_qr_approval(
+    client: &reqwest::Client,
+    base: &str,
+    parsed: &ParsedQrPairingUri,
+    req: &ApproveQrSessionRequest,
+) -> Result<reqwest::Response, TauriBoundaryError> {
+    let response = client
+        .post(format!(
+            "{base}/v1/qr/session/{}/approve",
+            parsed.session_id
+        ))
+        .json(req)
+        .send()
+        .await
+        .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        return Err(TauriBoundaryError::CryptoOrBackup(format!(
+            "el relay rechazó la aprobación QR ({status})"
+        )));
+    }
+    Ok(response)
+}
+
+/// Aprobación lista para enviar y el navegador que se apuntará si el servidor la acepta.
+struct PreparedWebApproval {
+    req: ApproveQrSessionRequest,
+    record: LinkedBrowserRecord,
+    /// Solo con un código escrito.
+    relay_approval_token_b64: Option<zeroize::Zeroizing<String>>,
+}
+
+/// Borra la confirmación de vinculación y el código escrito al salir del intento.
 struct SpendPairingConfirmation<'a>(&'a TauriCoreState);
 
 impl Drop for SpendPairingConfirmation<'_> {
     fn drop(&mut self) {
         // Si el estado está envenenado no se puede vincular nada de todos modos.
         let _ = self.0.forget_web_pairing_confirmation();
+        let _ = self.0.set_resolved_typed_code(None);
     }
 }
 
@@ -567,8 +640,10 @@ pub(crate) struct CoreInner {
     wake_lock_active: bool,
     /// Aviso de pantalla pendiente de respuesta: `(ticket, qr_uri)`.
     pending_screen_pairing: Option<(String, String)>,
-    /// Código QR cuya vinculación se acaba de confirmar. Sirve para una sola vinculación.
+    /// Código QR, o referencia del código escrito, cuya vinculación se acaba de confirmar. Sirve
+    /// para una sola vinculación.
     confirmed_pairing: Option<String>,
+    resolved_typed_code: Option<typed_code::ResolvedTypedCode>,
     device_signing_kp: HybridSigningKeypair,
     pub(crate) linked_browsers: Vec<LinkedBrowserRecord>,
     last_backup_iso: Option<String>,
@@ -703,6 +778,7 @@ impl TauriCoreState {
                 wake_lock_active: false,
                 pending_screen_pairing: None,
                 confirmed_pairing: None,
+                resolved_typed_code: None,
                 device_signing_kp,
                 linked_browsers,
                 last_backup_iso,
@@ -1783,6 +1859,26 @@ impl TauriCoreState {
         Ok((box_id.to_string(), envelope.len()))
     }
 
+    /// `qr_uri` es la URI del QR o la referencia que devuelve [`Self::resolve_typed_pairing_code`].
+    fn pairing_target(&self, qr_uri: &str) -> Result<PairingTarget, TauriBoundaryError> {
+        let resolved = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?
+            .resolved_typed_code
+            .clone();
+        if let Some(resolved) = resolved.filter(|resolved| resolved.reference == qr_uri) {
+            return Ok(PairingTarget::TypedCode(resolved));
+        }
+        // Una referencia ya gastada o sustituida por otro código.
+        if typed_code::is_reference(qr_uri) {
+            return Err(pairing_not_confirmed(qr_uri));
+        }
+        parse_qr_pairing_uri(qr_uri)
+            .map(PairingTarget::Qr)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))
+    }
+
     /// Pide al móvil la cara, la huella o el código antes de vincular el navegador de `qr_uri`.
     /// `confirm` es `confirm_biometric` del plugin; bloquea hasta que la persona responde.
     pub fn confirm_web_pairing_with_device(
@@ -1791,8 +1887,7 @@ impl TauriCoreState {
         confirm: impl FnOnce(&BiometricPromptRequest) -> Result<(), MobileSecurityError>,
     ) -> Result<(), TauriBoundaryError> {
         self.forget_web_pairing_confirmation()?;
-        parse_qr_pairing_uri(qr_uri)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        self.pairing_target(qr_uri)?;
         // El candado del estado no se retiene mientras la persona responde.
         confirm(&BiometricPromptRequest::new(
             "Conectar un ordenador",
@@ -1817,8 +1912,7 @@ impl TauriCoreState {
         &self,
         qr_uri: &str,
     ) -> Result<String, TauriBoundaryError> {
-        parse_qr_pairing_uri(qr_uri)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        self.pairing_target(qr_uri)?;
         let ticket = new_uuid_v7();
         let mut guard = self
             .inner
@@ -1845,7 +1939,7 @@ impl TauriCoreState {
                 guard.confirmed_pairing = Some(uri);
                 Ok(())
             }
-            _ => Err(pairing_not_confirmed()),
+            _ => Err(pairing_not_confirmed(qr_uri)),
         }
     }
 
@@ -1868,6 +1962,8 @@ impl TauriCoreState {
     where
         F: FnOnce(&BiometricPromptRequest) -> Result<(), MobileSecurityError> + Send + 'static,
     {
+        // También si la persona no confirma: el código escrito no se queda guardado.
+        let _spend = SpendPairingConfirmation(self);
         let core = self.clone();
         let uri = qr_uri.to_string();
         tauri::async_runtime::spawn_blocking(move || {
@@ -1893,35 +1989,40 @@ impl TauriCoreState {
         relay_base_url: &str,
         device_label: &str,
     ) -> Result<(String, ApproveQrSessionRequest, LinkedBrowserDto), TauriBoundaryError> {
-        let (session_id, req, record) =
-            self.build_web_qr_approval(qr_uri, fetched_pk_web, relay_base_url, device_label)?;
+        let parsed = parse_qr_pairing_uri(qr_uri)
+            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let PreparedWebApproval { req, record, .. } = self.build_web_approval(
+            qr_uri,
+            &parsed,
+            fetched_pk_web,
+            relay_base_url,
+            device_label,
+        )?;
         let dto = record.info.clone();
         self.inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?
             .linked_browsers
             .push(record);
-        Ok((session_id, req, dto))
+        Ok((parsed.session_id, req, dto))
     }
 
     /// Primer paso del emparejamiento: construye la aprobación y el registro del navegador, sin
     /// añadirlo todavía a la lista.
-    fn build_web_qr_approval(
+    fn build_web_approval(
         &self,
         qr_uri: &str,
+        parsed: &ParsedQrPairingUri,
         fetched_pk_web: &[u8],
         relay_base_url: &str,
         device_label: &str,
-    ) -> Result<(String, ApproveQrSessionRequest, LinkedBrowserRecord), TauriBoundaryError> {
-        let parsed = parse_qr_pairing_uri(qr_uri)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-
+    ) -> Result<PreparedWebApproval, TauriBoundaryError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
         if guard.confirmed_pairing.take().as_deref() != Some(qr_uri) {
-            return Err(pairing_not_confirmed());
+            return Err(pairing_not_confirmed(qr_uri));
         }
 
         let channel_id = format!("ch-{}", new_uuid_v7());
@@ -1932,7 +2033,7 @@ impl TauriCoreState {
         };
 
         let approval = approve_qr_session_from_mobile(
-            &parsed,
+            parsed,
             fetched_pk_web,
             &guard.device_signing_kp,
             &channel_id,
@@ -1987,7 +2088,11 @@ impl TauriCoreState {
             last_pulled_seq: 0,
         };
 
-        Ok((parsed.session_id, req, record))
+        Ok(PreparedWebApproval {
+            req,
+            record,
+            relay_approval_token_b64: approval.relay_approval_token_b64,
+        })
     }
 
     /// Segundo paso del emparejamiento, cuando el servidor ha aceptado la aprobación: añade el
@@ -2198,14 +2303,13 @@ impl TauriCoreState {
     ) -> Result<LinkedBrowserDto, TauriBoundaryError> {
         // La confirmación no sobrevive a este intento, termine como termine.
         let _spend = SpendPairingConfirmation(self);
-        let parsed = parse_qr_pairing_uri(qr_uri)
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
+        let target = self.pairing_target(qr_uri)?;
         let base = relay_base_url.trim_end_matches('/');
         if !sharing::is_allowed_server_origin(base) {
-            return Err(sharing::sharing_error(
-                "invalid_server",
-                "La dirección del servidor debe empezar por https:// (o http:// si es esta misma máquina).",
-            ));
+            return Err(sharing::invalid_server_error());
+        }
+        if let PairingTarget::TypedCode(resolved) = &target {
+            resolved.check_server(base)?;
         }
         // Sin confirmación para este código no se hace ninguna petición.
         if self
@@ -2216,41 +2320,32 @@ impl TauriCoreState {
             .as_deref()
             != Some(qr_uri)
         {
-            return Err(pairing_not_confirmed());
+            return Err(pairing_not_confirmed(qr_uri));
         }
         // Ya que se va a hablar con el servidor, se reintentan las anulaciones pendientes.
         self.retry_pending_revocations_with_timeout(timeout).await?;
         let client = sharing::http_client_with_timeout(timeout)?;
 
-        let pk_resp = client
-            .get(format!("{base}/v1/qr/session/{}/pubkey", parsed.session_id))
-            .send()
-            .await
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        if !pk_resp.status().is_success() {
-            return Err(TauriBoundaryError::CryptoOrBackup(format!(
-                "sesión QR expirada o inexistente en relay ({})",
-                pk_resp.status()
-            )));
-        }
-        let fetched_pk =
-            sharing::read_body_bounded(pk_resp, recetario_crypto::XWING_PUBLIC_KEY_BYTES).await?;
+        let fetched_pk = match &target {
+            PairingTarget::Qr(parsed) => fetch_qr_public_key(&client, base, parsed).await?,
+            // Se pidió al comprobar el código, y el secreto derivado depende de ella.
+            PairingTarget::TypedCode(resolved) => resolved.public_key.clone(),
+        };
 
-        let (session_id, approve_req, mut record) =
-            self.build_web_qr_approval(qr_uri, &fetched_pk, base, device_label)?;
+        let PreparedWebApproval {
+            req,
+            mut record,
+            relay_approval_token_b64,
+        } = self.build_web_approval(qr_uri, target.pairing(), &fetched_pk, base, device_label)?;
 
-        let app_resp = client
-            .post(format!("{base}/v1/qr/session/{session_id}/approve"))
-            .json(&approve_req)
-            .send()
-            .await
-            .map_err(|e| TauriBoundaryError::CryptoOrBackup(e.to_string()))?;
-        if !app_resp.status().is_success() {
-            let status = app_resp.status();
-            return Err(TauriBoundaryError::CryptoOrBackup(format!(
-                "el relay rechazó la aprobación QR ({status})"
-            )));
-        }
+        let app_resp = match &target {
+            PairingTarget::Qr(parsed) => send_qr_approval(&client, base, parsed, &req).await?,
+            PairingTarget::TypedCode(resolved) => {
+                resolved
+                    .send_approval(&client, relay_approval_token_b64, req)
+                    .await?
+            }
+        };
 
         record.last_pulled_seq = app_resp
             .json::<ApproveQrSessionResponse>()

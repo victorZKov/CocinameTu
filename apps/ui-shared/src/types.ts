@@ -595,6 +595,11 @@ export interface RecetarioBackend {
     inviteUrl: string,
     recipe: RecipeDocV1,
   ): Promise<{ box_id: string; sealed_bytes: number }>;
+  /**
+   * Comprueba el código escrito. Devuelve la referencia que se usa como `qrUri` en
+   * `requestWebPairing` y `pairWebQrSession`.
+   */
+  resolvePairingCode?(relayBaseUrl: string, code: string): Promise<string>;
   /** Devuelve un ticket si antes de vincular hay que preguntar en pantalla; `null` si no. */
   requestWebPairing?(qrUri: string): Promise<string | null>;
   pairWebQrSession?(

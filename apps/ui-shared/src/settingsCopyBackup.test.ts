@@ -812,6 +812,61 @@ describe('SettingsView «Guardar una copia» and .cocina/.tar.zst delegation', (
     svelteClient.unmount(instance);
   });
 
+  it('connects a computer with a typed code and keeps the code when it is rejected', async () => {
+    const resolvePairingCode = vi
+      .fn()
+      .mockRejectedValueOnce({
+        kind: 'sharing',
+        detail: { code: 'pairing_code_mismatch', message: 'El código no coincide.' },
+      })
+      .mockResolvedValue('typed-code:1');
+    const requestWebPairing = vi.fn().mockResolvedValue(null);
+    const pairWebQrSession = vi.fn().mockResolvedValue(computer);
+    const { svelteClient, target, instance } = await openComputers({
+      resolvePairingCode,
+      requestWebPairing,
+      pairWebQrSession,
+    });
+    const button = (text: string) =>
+      findElements(target, 'button').find((btn) => btn.textContent.includes(text));
+    const settle = async () => {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      svelteClient.flushSync();
+    };
+
+    button('Escribir el código')!.click();
+    await settle();
+    expect(target.textContent).not.toContain('Hacer la foto');
+
+    const field = findElements(target, 'input').find(
+      (el) => el.getAttribute('id') === 'pairing-code',
+    )!;
+    field.value = '7k3m-9qwe-rt5a-ypas';
+    field.dispatchEvent('input');
+    findElements(target, 'form')[0]!.dispatchEvent('submit');
+    await settle();
+    expect(target.textContent).toContain('El código no coincide.');
+    expect(field.value).toBe('7k3m-9qwe-rt5a-ypas');
+    expect(pairWebQrSession).not.toHaveBeenCalled();
+
+    findElements(target, 'form')[0]!.dispatchEvent('submit');
+    await settle();
+    expect(resolvePairingCode).toHaveBeenLastCalledWith(
+      'https://cocinametu.es',
+      '7k3m-9qwe-rt5a-ypas',
+    );
+    expect(requestWebPairing).toHaveBeenCalledWith('typed-code:1');
+    expect(pairWebQrSession).toHaveBeenCalledWith(
+      'https://cocinametu.es',
+      'typed-code:1',
+      'Ordenador',
+      null,
+    );
+    expect(target.textContent).toContain('Hacer la foto');
+    svelteClient.unmount(instance);
+  });
+
   it('(9) no .ts or .svelte file under apps/ (excluding *.test.ts and wasm-pkg/) manually constructs .cocina or .tar.zst binary content or headers', async () => {
     const fsSpec = 'node:fs';
     const pathSpec = 'node:path';

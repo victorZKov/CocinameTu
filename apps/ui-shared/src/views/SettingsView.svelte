@@ -6,6 +6,7 @@
   import FamilyMailboxPanel from '../components/FamilyMailboxPanel.svelte';
   import Icon from '../components/Icon.svelte';
   import PrivacyText from '../components/PrivacyText.svelte';
+  import TypePairingCode from '../components/TypePairingCode.svelte';
   import { photoToLuma } from '../photo.js';
   import { prepareCoverForSharing } from '../sharePhoto.js';
   import { focusHeading } from '../focusHeading.js';
@@ -383,6 +384,10 @@
 
   async function pair(code: string, ticket: string | null): Promise<void> {
     await backend.pairWebQrSession?.('https://cocinametu.es', code, 'Ordenador', ticket);
+    await computerConnected();
+  }
+
+  async function computerConnected(): Promise<void> {
     await loadComputers();
     onNotify('Listo. Mira la pantalla del ordenador.');
   }
@@ -542,26 +547,33 @@
   {:else if panel === 'computer'}
     <BackHeader {onBack} />
     <h1>Ver las recetas en el ordenador</h1>
-    <ol class="how">
-      <li>En el ordenador, entra en <strong>cocinametu.es</strong></li>
-      <li>Pulsa <strong>«Ver las recetas de mi móvil»</strong></li>
-      <li>Haz una foto al dibujo de cuadritos que sale</li>
-    </ol>
-    <label class="btn-pill btn-primary-tangerine main-action photo-button">
-      <Icon name="camera" />
-      {busy ? 'Conectando…' : 'Hacer la foto'}
-      <input
-        bind:this={photoInput}
-        type="file"
-        accept="image/*"
-        capture="environment"
-        aria-disabled={busy}
-        onclick={(event) => {
-          if (busy) event.preventDefault();
-        }}
-        onchange={connect}
-      />
-    </label>
+    <TypePairingCode
+      {backend}
+      relayUrl="https://cocinametu.es"
+      onOpen={() => (error = '')}
+      onConnected={computerConnected}
+    >
+      <ol class="how">
+        <li>En el ordenador, entra en <strong>cocinametu.es</strong></li>
+        <li>Pulsa <strong>«Ver las recetas de mi móvil»</strong></li>
+        <li>Haz una foto al dibujo de cuadritos que sale</li>
+      </ol>
+      <label class="btn-pill btn-primary-tangerine main-action photo-button">
+        <Icon name="camera" />
+        {busy ? 'Conectando…' : 'Hacer la foto'}
+        <input
+          bind:this={photoInput}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          aria-disabled={busy}
+          onclick={(event) => {
+            if (busy) event.preventDefault();
+          }}
+          onchange={connect}
+        />
+      </label>
+    </TypePairingCode>
     <p role="status" class={{ 'visually-hidden': !syncStatus }}>{syncStatus}</p>
     {#if computers.length > 0}
       <h2 bind:this={computersTitle} tabindex="-1">Ordenadores conectados</h2>
@@ -676,7 +688,7 @@
             <span class="row-icon"><Icon name="computer" /></span>
             <span class="row-text">
               <strong>Ver las recetas en el ordenador</strong>
-              <small>Con una foto a la pantalla</small>
+              <small>Con una foto o con un código</small>
             </span>
             <span class="row-arrow"><Icon name="arrow" size={22} /></span>
           </button>

@@ -241,6 +241,20 @@ fn cmd_read_qr_photo(
         .ok_or_else(not_found)
 }
 
+/// Comprueba el código que la persona ha escrito. Devuelve la referencia que después se entrega como
+/// `qr_uri` a `cmd_request_web_pairing` y `cmd_pair_web_qr`.
+#[tauri::command]
+async fn cmd_resolve_pairing_code(
+    state: State<'_, TauriCoreState>,
+    relay_base_url: String,
+    code: String,
+) -> Result<String, TauriBoundaryError> {
+    let code = zeroize::Zeroizing::new(code);
+    state
+        .resolve_typed_pairing_code(&relay_base_url, &code)
+        .await
+}
+
 /// Se llama antes de vincular. En el ordenador devuelve el ticket del aviso de pantalla; en el móvil
 /// no devuelve nada, porque la confirmación la pide el sistema dentro de `cmd_pair_web_qr`.
 #[tauri::command(async)]
@@ -477,6 +491,7 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_pickup_mailbox,
             commands::cmd_discard_mailbox_items,
             commands::cmd_submit_to_mailbox,
+            cmd_resolve_pairing_code,
             cmd_request_web_pairing,
             cmd_pair_web_qr,
             commands::cmd_list_linked_browsers,
