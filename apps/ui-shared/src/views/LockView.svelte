@@ -29,23 +29,78 @@
     }
   }
 
-  // Se pide nada más abrir. Si se cancela, queda el botón.
-  onMount(() => void open());
+  // La pantalla de cierre es un `<dialog>` modal: así queda por encima de las demás ventanas, que
+  // siguen abiertas debajo y no se pueden leer ni usar hasta identificarse.
+  let dialogEl: HTMLDialogElement;
+  let buttonEl: HTMLButtonElement;
+  /** Dónde estaba la persona, para devolverle allí el foco al abrir. */
+  let previous = document.activeElement;
+
+  /** Abre el cierre por encima de todo. Si ya estaba abierto, lo vuelve a poner el primero. */
+  function raise(): void {
+    if (!dialogEl.isConnected) return;
+    if (dialogEl.open) dialogEl.close();
+    // Si otra ventana se ha abierto después, al identificarse el foco vuelve a esa ventana.
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialogEl.contains(active)) previous = active;
+    dialogEl.showModal();
+    buttonEl.focus();
+  }
+
+  onMount(() => {
+    raise();
+    // Otra ventana abierta con la aplicación ya cerrada quedaría encima del cierre.
+    const observer = new MutationObserver((changes) => {
+      const another = changes.some(
+        ({ target }) => target !== dialogEl && target instanceof HTMLDialogElement && target.open,
+      );
+      if (another) raise();
+    });
+    observer.observe(document.body, { subtree: true, attributeFilter: ['open'] });
+    // Se pide nada más abrir. Si se cancela, queda el botón.
+    void open();
+
+    return () => {
+      observer.disconnect();
+      // Se espera a que la pantalla de debajo deje de estar `inert`.
+      queueMicrotask(() => {
+        if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      });
+    };
+  });
+
+  /** Escape no cierra el cierre. */
+  function keepOpen(event: Event): void {
+    if (!(event instanceof KeyboardEvent) || event.key === 'Escape') event.preventDefault();
+  }
 </script>
 
-<div class="lock">
+<svelte:window onkeydown={keepOpen} />
+
+<dialog
+  bind:this={dialogEl}
+  class="lock"
+  aria-labelledby="lock-title"
+  oncancel={keepOpen}
+  onclose={() => {
+    // El navegador puede cerrarlo aunque se anule `cancel`.
+    if (!dialogEl.open) raise();
+  }}
+>
   <p class="logo">CocinameTu</p>
-  <h1>Hola{name ? `, ${name}` : ''}</h1>
+  <h1 id="lock-title">Hola{name ? `, ${name}` : ''}</h1>
+  <!-- `aria-disabled` y no `disabled`: un botón desactivado pierde el foco. -->
   <button
+    bind:this={buttonEl}
     type="button"
     class="btn-pill btn-primary-tangerine main-action"
-    disabled={busy}
+    aria-disabled={busy}
     onclick={() => void open()}
   >
     {way ? `Abrir con ${unlockWith[way]}` : 'Abrir mis recetas'}
   </button>
   {#if error}<p class="error-text" role="alert">{error}</p>{/if}
-</div>
+</dialog>
 
 <style>
   .lock {
@@ -56,9 +111,27 @@
     flex-direction: column;
     justify-content: center;
     gap: 1.4rem;
+    /* Se quitan el tamaño, el borde y el margen que el navegador pone a un `<dialog>`. */
+    box-sizing: border-box;
+    inline-size: 100%;
+    block-size: 100%;
+    max-inline-size: none;
+    max-block-size: none;
+    margin: 0;
+    border: 0;
     padding: 1.5rem max(1.5rem, calc((100vw - 28rem) / 2));
     background: var(--bg-canvas);
+    color: inherit;
     text-align: center;
+  }
+
+  .lock::backdrop {
+    background: var(--bg-canvas);
+  }
+
+  button[aria-disabled='true'] {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   h1 {
