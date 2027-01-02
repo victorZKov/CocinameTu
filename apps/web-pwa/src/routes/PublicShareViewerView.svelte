@@ -24,6 +24,7 @@
   let { backend, shareId, fragmentHash, onGo }: Props = $props();
 
   let loading = $state(true);
+  let announcement = $state('');
   let errorMessage = $state<string | null>(null);
   let scaleError = $state<string | null>(null);
   let pack = $state.raw<SharedPackCards | null>(null);
@@ -74,6 +75,7 @@
     loading = true;
     errorMessage = null;
     pack = null;
+    announcement = 'Abriendo la receta…';
     try {
       const key = fragmentHash.replace(/^#/, '').trim();
       if (!key) {
@@ -81,7 +83,10 @@
       }
       pack = await backend.decryptPublicShareRoute(shareId, key);
       choose(0);
+      announcement = `Receta abierta: ${pack.recipes[0]?.doc.title ?? ''}`;
     } catch (err) {
+      // El fallo ya lo dice su propio aviso.
+      announcement = '';
       errorMessage = userMessage(err, 'No se ha podido abrir. Pide que te lo envíen otra vez.');
     } finally {
       loading = false;
@@ -130,6 +135,7 @@
   <div class="received">
     <SiteHeader {onGo} />
     <main class="page">
+      <p class="visually-hidden" role="status">{announcement}</p>
       {#if loading}
         <h1>Abriendo la receta…</h1>
       {:else if errorMessage}
