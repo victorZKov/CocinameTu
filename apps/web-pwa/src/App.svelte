@@ -71,7 +71,8 @@
   let ephemeralActionError = $state('');
   let vaultRecoveryBusy = $state(false);
   let vaultRecoveryError = $state('');
-  /** Resultado del botón que acaba de quitar un aviso. */
+  const SAVED_HERE = 'Tus recetas se guardan en este equipo.';
+  /** Resultado de lo que se acaba de hacer. */
   let done = $state('');
 
   /** La dirección sin `#`, para distinguir otra página de un salto dentro de la misma. */
@@ -91,6 +92,13 @@
     const main = document.querySelector('main');
     // Sin desplazar: la página ya está donde tiene que estar.
     if (main) focusContent(main, { preventScroll: true });
+  }
+
+  /** Al volver a montar la aplicación se pierden la ventana y el foco: hay que decir qué ha pasado. */
+  async function showPhoneRecipes(): Promise<void> {
+    loads += 1;
+    window.scrollTo(0, 0);
+    await confirmDone('Han llegado las recetas de tu móvil.');
   }
 
   function go(path: string): void {
@@ -170,7 +178,7 @@
     ephemeralActionError = '';
     try {
       await backend.setPersistenceMode('remember_encrypted');
-      await confirmDone('Tus recetas se guardan en este equipo.');
+      await confirmDone(SAVED_HERE);
     } catch (err) {
       ephemeralActionError = userMessage(
         err,
@@ -229,7 +237,7 @@
     vaultState = backend.getVaultState();
     return backend.subscribeState((next) => {
       // Si después se elige no guardar, la confirmación anterior deja de ser cierta.
-      if (next.persistenceMode === 'ephemeral_ram') done = '';
+      if (next.persistenceMode === 'ephemeral_ram' && done === SAVED_HERE) done = '';
       vaultState = next;
     });
   });
@@ -305,7 +313,7 @@
   {#key loads}
     <AppShell {backend}>
       {#snippet extraSettings()}
-        <WebSettings {backend} onReload={() => (loads += 1)} onGoHome={() => go('/')} />
+        <WebSettings {backend} onReload={() => void showPhoneRecipes()} onGoHome={() => go('/')} />
       {/snippet}
     </AppShell>
   {/key}
