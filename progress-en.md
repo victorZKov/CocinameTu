@@ -108,3 +108,12 @@ Linked browsers, with the channel key and the revocation secret, are stored in S
 - [x] `DictateRecipe.svelte` (guided, continuous and review) and `VoiceButton.svelte` in the writing and correcting fields
 - [x] Help to complete the recipe (`heuristic-nlp::review`, `RecipeHelp.svelte`): usual quantities, times and temperatures, ordering of the text and notices, on mobile and web (`SPEC.md` §6.7, `UI_SPEC.md` §8)
 - [ ] Test in aeroplane mode on a real iPhone and Android
+
+### Phase 9: Shared Mailboxes (`BUZONES_SPEC.md`)
+- [x] `crates/crypto`: signed membership log, epoch keys, invitation, request and signed recipes
+- [x] `crates/relay-server`: `/v1/spaces` routes, limits and permissions
+- [x] `crates/db` and `apps/tauri-app`: tables, synchronisation, offline work and read-only recipes from other people
+- [x] `apps/ui-shared`: mailboxes, people, invitation, mark and filter in the list, and Notices
+- [x] `/b/{id}` page and links that open the app on Android and iPhone
+- [x] Picking up what was still waiting in the Phase 7 mailboxes, and privacy text
+- [ ] Test between a real iPhone and a real Android phone

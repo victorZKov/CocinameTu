@@ -453,6 +453,9 @@ No AI endpoints, no OpenAI/Google/Anthropic keys, no user accounts and no readin
 * **Phase 8 — Recipe Dictation by Voice (`tauri-plugin-local-speech`, `heuristic-nlp`, `domain`, `db`, `ui-shared`):**
   * On-device transcription, dictated text normaliser, guided capture with three questions, recoverable draft and review before saving (§6.6). Help to complete the recipe with quantities, times and notices (§6.7).
   * *Verification:* Suite of at least 15 realistic transcriptions in Spanish, contract tests of the simulated plugin and a test in aeroplane mode on a real iPhone and a real Android.
+* **Phase 9 — Shared Mailboxes (`crypto`, `relay-server`, `db`, `tauri-app`, `ui-shared`, `web-pwa`):**
+  * A common place of recipes for several people: an invitation link that opens the app, acceptance by a person in charge, recipes with an author, a mark in the list, notices inside the app and offline use. Signed membership log and keys per epoch. It replaces the mailbox of Phase 7. Specified in [`BUZONES_SPEC-en.md`](./BUZONES_SPEC-en.md).
+  * *Verification:* suites `spaces_suite` (server) and `phase9_spaces_live_http_suite` (several phones against the server on a local port), and a test between a real iPhone and a real Android phone.
 
 ---
 

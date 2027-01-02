@@ -11,11 +11,13 @@
   interface Props {
     backend: RecetarioBackend;
     refreshTick?: number;
+    /** Solo recoger lo que ya llegó: sin crear buzones ni invitar. */
+    pickupOnly?: boolean;
     onNotify: (message: string) => void;
     onPickupPreview?: (previews: ImportPreview[]) => void;
   }
 
-  let { backend, refreshTick = 0, onNotify, onPickupPreview }: Props = $props();
+  let { backend, refreshTick = 0, pickupOnly = false, onNotify, onPickupPreview }: Props = $props();
 
   let boxName = $state('');
   let busy = $state(false);
@@ -149,35 +151,37 @@
   }
 </script>
 
-<form class="mailbox-form" onsubmit={(e) => void createMailbox(e)}>
-  <div class="field">
-    <label for="family-mailbox-name">Nombre del buzón (ej. libro-abuela)</label>
-    <small id="family-mailbox-hint" class="lead">Escribe al menos 3 letras</small>
-    <input
-      id="family-mailbox-name"
-      aria-describedby="family-mailbox-hint"
-      type="text"
-      autocomplete="off"
-      autocapitalize="off"
-      spellcheck="false"
-      bind:value={boxName}
-    />
-  </div>
-  <button
-    type="submit"
-    class="btn-pill btn-primary-tangerine main-action"
-    aria-disabled={busy || boxName.trim().length < 3}
-  >
-    {creating ? 'Creando…' : 'Crear buzón'}
-  </button>
-</form>
+{#if !pickupOnly}
+  <form class="mailbox-form" onsubmit={(e) => void createMailbox(e)}>
+    <div class="field">
+      <label for="family-mailbox-name">Nombre del buzón (ej. libro-abuela)</label>
+      <small id="family-mailbox-hint" class="lead">Escribe al menos 3 letras</small>
+      <input
+        id="family-mailbox-name"
+        aria-describedby="family-mailbox-hint"
+        type="text"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        bind:value={boxName}
+      />
+    </div>
+    <button
+      type="submit"
+      class="btn-pill btn-primary-tangerine main-action"
+      aria-disabled={busy || boxName.trim().length < 3}
+    >
+      {creating ? 'Creando…' : 'Crear buzón'}
+    </button>
+  </form>
+{/if}
 
 <!-- Siempre presente: una región que nace con su texto no se lee. Las esperas no se ven aquí
      porque ya las dice el botón. -->
 <p role="status" class={{ 'visually-hidden': waiting || !emptyBoxNotice }}>{waiting || emptyBoxNotice}</p>
 
 {#if mailboxes.length > 0}
-  <h2>Tus buzones familiares</h2>
+  <h2>{pickupOnly ? 'Buzones anteriores' : 'Tus buzones familiares'}</h2>
   <ul class="rows">
     {#each mailboxes as box, i (box.box_id)}
       <li class="mailbox-card">
@@ -185,7 +189,9 @@
           <h3 id="mailbox-name-{i}">{box.box_id}</h3>
           <small>{pendingLabel(box.pending_count)}</small>
         </div>
-        <p class="path-text">{box.invite_url}</p>
+        {#if !pickupOnly}
+          <p class="path-text">{box.invite_url}</p>
+        {/if}
         <div class="mailbox-actions">
           <button
             type="button"
@@ -197,14 +203,16 @@
           >
             {pickingBoxId === box.box_id ? 'Recogiendo…' : 'Recoger recetas'}
           </button>
-          <button
-            type="button"
-            class="btn-pill btn-neutral"
-            aria-describedby="mailbox-name-{i}"
-            onclick={() => void copyInvite(box.invite_url)}
-          >
-            Compartir invitación
-          </button>
+          {#if !pickupOnly}
+            <button
+              type="button"
+              class="btn-pill btn-neutral"
+              aria-describedby="mailbox-name-{i}"
+              onclick={() => void copyInvite(box.invite_url)}
+            >
+              Compartir invitación
+            </button>
+          {/if}
         </div>
         {#if (unreadableByBox[box.box_id]?.length ?? 0) > 0}
           <div class="unreadable-note" role="alert">

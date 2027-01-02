@@ -451,6 +451,9 @@ Sin endpoints de IA, sin claves de OpenAI/Google/Anthropic, sin cuentas de usuar
 * **Fase 8 — Dictado de Recetas por Voz (`tauri-plugin-local-speech`, `heuristic-nlp`, `domain`, `db`, `ui-shared`):**
   * Transcripción en el dispositivo, normalizador de texto dictado, captura guiada de tres preguntas, borrador recuperable y revisión antes de guardar (§6.6). Ayuda para completar la receta con cantidades, tiempos y avisos (§6.7).
   * *Verificación:* Suite de al menos 15 transcripciones realistas en español, tests de contrato del plugin simulado y prueba en modo avión en iPhone y Android reales.
+* **Fase 9 — Buzones Compartidos (`crypto`, `relay-server`, `db`, `tauri-app`, `ui-shared`, `web-pwa`):**
+  * Lugar común de recetas para varias personas: invitación por enlace que abre la app, aceptación por una persona encargada, recetas con autor, marca en la lista, avisos dentro de la app y uso sin conexión. Registro de miembros firmado y claves por época. Sustituye al buzón de la Fase 7. Especificada en [`BUZONES_SPEC.md`](./BUZONES_SPEC.md).
+  * *Verificación:* suites `spaces_suite` (servidor) y `phase9_spaces_live_http_suite` (varios móviles contra el servidor en un puerto local), y prueba entre un iPhone y un Android reales.
 
 ---
 

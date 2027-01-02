@@ -37,6 +37,7 @@ CocinameTu/
 ├── SPEC.md                     # Especificación arquitectónica Local-First & Zero-Cloud-AI
 ├── UI_SPEC.md                  # Sistema de diseño visual "Mercado Fresco Pop" (Bento Grid)
 ├── SHARING_SPEC.md             # Especificación de compartición autoalojada y offline (Fase 7)
+├── BUZONES_SPEC.md             # Especificación de los buzones compartidos (Fase 9)
 ├── AGENTS.md                   # Guardarraíles de ingeniería y calidad
 ├── progress.md                 # Estado actualizado del roadmap por fases
 ├── *-en.md                     # Traducción al inglés de los documentos anteriores
@@ -190,6 +191,7 @@ Consulta el desglose detallado en [`progress.md`](./progress.md):
 - [x] **Fase 6:** Plataforma web `cocinametu.es` — web pública (landing, visor E2EE `/s/{id}#key` y buzón familiar `/m/{box_id}#pk_hash`) + área privada Desktop Bento (`/app`) con login QR post-cuántico (`X-Wing` + `Ed25519 + ML-DSA-65`), sincronización diferencial cifrada y despliegue Docker.
 - [x] **Fase 7:** Compartición familiar 100 % autoalojada sin S3/Cloudflare (`DATA_DIR` + `index.sqlite`), paquetes unificados `ShareBundleV1`, archivos offline `.cocina` y transferencia QR directa de pantalla a pantalla (`COCINA1:`).
 - [ ] **Fase 8:** Dictado de recetas por voz con transcripción en el dispositivo y ordenación con el motor local, pensado para personas mayores. Incluye una ayuda que propone las cantidades y los tiempos que faltan y avisa de lo que no cuadra. Implementado; falta la prueba con voz en un iPhone y un Android reales, en modo avión.
+- [ ] **Fase 9:** Buzones compartidos: recetas comunes de la familia, con invitación por enlace, personas encargadas, avisos y uso sin conexión (`BUZONES_SPEC.md`). Implementado; falta la prueba entre un iPhone y un Android reales.
 
 ---
 

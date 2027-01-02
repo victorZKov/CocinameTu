@@ -106,3 +106,12 @@ Los navegadores vinculados, con la clave del canal y el secreto de revocación, 
 - [x] `DictateRecipe.svelte` (guiado, de corrido y revisión) y `VoiceButton.svelte` en las casillas de escribir y corregir
 - [x] Ayuda para completar la receta (`heuristic-nlp::review`, `RecipeHelp.svelte`): cantidades, tiempos y temperaturas habituales, orden del texto y avisos, en móvil y web (`SPEC.md` §6.7, `UI_SPEC.md` §8)
 - [ ] Prueba en modo avión en iPhone y Android reales
+
+### Fase 9: Buzones Compartidos (`BUZONES_SPEC.md`)
+- [x] `crates/crypto`: registro de miembros firmado, claves de época, invitación, petición y recetas firmadas
+- [x] `crates/relay-server`: rutas `/v1/spaces`, topes y permisos
+- [x] `crates/db` y `apps/tauri-app`: tablas, sincronización, trabajo sin conexión y recetas ajenas de solo lectura
+- [x] `apps/ui-shared`: buzones, personas, invitación, marca y filtro en la lista, y Avisos
+- [x] Página `/b/{id}` y enlaces que abren la app en Android y iPhone
+- [x] Recoger los envíos pendientes de los buzones de la Fase 7 y texto de privacidad
+- [ ] Prueba entre un iPhone y un Android reales

@@ -5,7 +5,7 @@
 <!-- El mismo texto en la web (/privacidad) y en los ajustes de la aplicación. Cada dato sale de
      SHARING_SPEC.md y de crates/relay-server: si cambia el servidor, cambia este texto. -->
 <div class="legal-text">
-  <p>Última revisión: 1 de enero de 2027.</p>
+  <p>Última revisión: 2 de enero de 2027.</p>
 
   <h2>Lo más importante</h2>
   <ul>
@@ -54,6 +54,15 @@
       de verse».
     </li>
     <li>
+      <strong>Cuando compartes un buzón.</strong> Guardamos sus recetas, el nombre del buzón y el de
+      cada persona cerrados con una clave que solo tienen los móviles de sus miembros. Sí podemos ver
+      cuántas personas y cuántas recetas hay, cuánto ocupan y cuándo se cambian. Las recetas se quedan
+      hasta que alguien las quita o hasta que se cierra el buzón. Quien está en el buzón ve todas sus
+      recetas, también las que se pusieron antes de entrar. Si alguien sale, deja de recibirlas, pero
+      conserva las copias que guardó, y las recetas que puso siguen en el buzón hasta que una persona
+      encargada las quite.
+    </li>
+    <li>
       <strong>Cuando ves tus recetas en el ordenador.</strong> Pasa por el servidor una copia cerrada
       con clave, que no podemos leer. Se queda en su memoria hasta que pulsas «Desconectar» en el
       móvil o hasta que el servidor se reinicia.
@@ -86,7 +95,7 @@
 
   <h2>Por qué podemos usar estos datos</h2>
   <p>
-    Las recetas que envías y la copia para el ordenador, porque tú lo pides y hace falta para darte
+    Las recetas que envías, los buzones y la copia para el ordenador, porque tú lo pides y hace falta para darte
     ese servicio (artículo 6.1.b del Reglamento General de Protección de Datos). La dirección IP,
     porque tenemos interés legítimo en que la web funcione y esté protegida (artículo 6.1.f).
   </p>

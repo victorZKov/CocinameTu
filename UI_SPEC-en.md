@@ -104,6 +104,9 @@ Modern native CSS with Custom Properties is used (compatible with lightweight ut
    * On the computer, the window «Ver las recetas de mi móvil» (See the recipes on my phone) (`PhoneCodeDialog.svelte`) shows the code picture and the button «No puedo hacer la foto» (I cannot take the photo), which replaces it with the code in large text and in groups of four. It says how long it lasts and, if it changes, says so in text. A screen reader reads it character by character.
 8. **Send (`ShareSheetBento`)**: button «Enviar por WhatsApp o correo» (Send by WhatsApp or email), which opens the phone's menu. Below it, pass it on with a code and save it to a file.
 
+9. **Mailboxes (`SpacesView`, `SpaceDetailView`, `SpacePeopleView`, `SpaceInviteView`, `SpaceAddRecipesView`, `PutInSpaceView`, `JoinSpaceView`)**: opened from Settings, from the filter in the list or with an invitation link. Recipes that are in a mailbox carry its name in the list and on the recipe page (`SpaceMark`). Rules and texts in `BUZONES_SPEC.md` §1 and §2.
+10. **Notices (`NoticesView`)**: a button with a bell on Home, with the number of unseen notices. At the top, the people asking to join a mailbox, with «Aceptar» and «No aceptar».
+
 ---
 
 ## 5. UI Acceptance Criteria for the Agent (Phase 5)

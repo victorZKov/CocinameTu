@@ -36,6 +36,7 @@ CocinameTu/
 ├── SPEC.md                     # Local-First & Zero-Cloud-AI architecture specification
 ├── UI_SPEC.md                  # "Mercado Fresco Pop" visual design system (Bento Grid)
 ├── SHARING_SPEC.md             # Self-hosted and offline sharing specification (Phase 7)
+├── BUZONES_SPEC.md             # Shared mailboxes specification (Phase 9)
 ├── AGENTS.md                   # Engineering and quality guardrails
 ├── progress.md                 # Current status of the roadmap by phase
 ├── *-en.md                     # English translations of the documents above
@@ -189,6 +190,7 @@ See the detailed breakdown in [`progress.md`](./progress-en.md):
 - [x] **Phase 6:** `cocinametu.es` web platform — public website (landing page, E2EE viewer `/s/{id}#key` and family mailbox `/m/{box_id}#pk_hash`) + Desktop Bento private area (`/app`) with post-quantum QR login (`X-Wing` + `Ed25519 + ML-DSA-65`), encrypted differential sync and Docker deployment.
 - [x] **Phase 7:** 100% self-hosted family sharing without S3/Cloudflare (`DATA_DIR` + `index.sqlite`), unified `ShareBundleV1` packages, offline `.cocina` files and direct screen-to-screen QR transfer (`COCINA1:`).
 - [ ] **Phase 8:** Recipe dictation by voice with on-device transcription, organised by the local engine and designed for older people. It includes help that suggests missing quantities and times and warns about anything inconsistent. Implemented; still to do: the voice test on a real iPhone and a real Android phone, in aeroplane mode.
+- [ ] **Phase 9:** Shared mailboxes: recipes the family has in common, with invitation links, people in charge, notices and offline use (`BUZONES_SPEC-en.md`). Implemented; still to do: the test between a real iPhone and a real Android phone.
 
 ---
 

@@ -102,6 +102,9 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
    * En el ordenador, la ventana «Ver las recetas de mi móvil» (`PhoneCodeDialog.svelte`) enseña el dibujo y el botón «No puedo hacer la foto», que lo cambia por el código en letra grande y en grupos de cuatro. Dice cuánto dura y, si cambia, lo avisa con texto. Un lector de pantalla lo lee carácter a carácter.
 8. **Enviar (`ShareSheetBento`)**: botón «Enviar por WhatsApp o correo», que abre el menú del móvil. Debajo, pasarla con un código y guardarla en un archivo.
 
+9. **Buzones (`SpacesView`, `SpaceDetailView`, `SpacePeopleView`, `SpaceInviteView`, `SpaceAddRecipesView`, `PutInSpaceView`, `JoinSpaceView`)**: se entra por Ajustes, por el filtro de la lista o con un enlace de invitación. Las recetas que están en un buzón llevan su nombre en la lista y en la ficha (`SpaceMark`). Reglas y textos en `BUZONES_SPEC.md` §1 y §2.
+10. **Avisos (`NoticesView`)**: botón con campana en Inicio, con el número de avisos sin ver. Arriba, las personas que piden entrar en un buzón, con «Aceptar» y «No aceptar».
+
 ---
 
 ## 5. Criterios de Aceptación de UI para el Agente (Fase 5)

@@ -93,6 +93,8 @@
   );
   let canRestore = $derived(Boolean(backend.restoreBackup));
   let canManageMailboxes = $derived(Boolean(backend.listMailboxes && backend.pickupMailbox));
+  /** Envíos sin recoger de los buzones de la versión 1.0.3, que ya no se crean. */
+  let oldMailboxPending = $state(0);
   /** La misma espera que dice el botón pulsado, para quien no ve la pantalla. */
   let waiting = $derived.by(() => {
     if (panel === 'copy') return busy ? 'Guardando…' : '';
@@ -124,6 +126,21 @@
     syncStatus = '';
     if (panel === 'computer') void loadComputers(true);
   });
+
+  $effect(() => {
+    void mailboxRefreshTick;
+    if (!panel && onSpaces && canManageMailboxes) void countOldMailboxPending();
+  });
+
+  async function countOldMailboxPending(): Promise<void> {
+    try {
+      if ((await backend.listMailboxes?.(false))?.length === 0) return;
+      const boxes = (await backend.listMailboxes?.(true)) ?? [];
+      oldMailboxPending = boxes.reduce((sum, box) => sum + (box.pending_count ?? 0), 0);
+    } catch {
+      // Sin conexión no se sabe si hay envíos: se pregunta la próxima vez que se abra Ajustes.
+    }
+  }
 
   function stillListed(entry: LinkedBrowserView): boolean {
     return !entry.revoked || entry.revocation_pending;
@@ -619,12 +636,18 @@
     {/if}
   {:else if panel === 'mailbox' && canManageMailboxes}
     <BackHeader {onBack} />
-    <h1>Recibir recetas de la familia</h1>
-    <p class="lead">
-      Crea un punto de entrega privado para tu libro y recoge aquí las recetas que te envíen.
-    </p>
+    {#if onSpaces}
+      <h1>Recetas por recoger</h1>
+      <p class="lead">Te las enviaron a un buzón de la versión anterior.</p>
+    {:else}
+      <h1>Recibir recetas de la familia</h1>
+      <p class="lead">
+        Crea un punto de entrega privado para tu libro y recoge aquí las recetas que te envíen.
+      </p>
+    {/if}
     <FamilyMailboxPanel
       {backend}
+      pickupOnly={Boolean(onSpaces)}
       refreshTick={mailboxRefreshTick}
       {onNotify}
       onPickupPreview={onSyncConflicts}
@@ -706,6 +729,18 @@
             <span class="row-arrow"><Icon name="arrow" size={22} /></span>
           </button>
         </li>
+        {#if oldMailboxPending > 0}
+          <li>
+            <button type="button" class="row" onclick={() => onGo('mailbox')}>
+              <span class="row-icon"><Icon name="inbox" /></span>
+              <span class="row-text">
+                <strong>Recetas por recoger</strong>
+                <small>Te las enviaron a un buzón de la versión anterior</small>
+              </span>
+              <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+            </button>
+          </li>
+        {/if}
       {:else if canManageMailboxes}
         <li>
           <button type="button" class="row" onclick={() => onGo('mailbox')}>

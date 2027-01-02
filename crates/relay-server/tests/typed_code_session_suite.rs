@@ -325,7 +325,8 @@ async fn lifetime_is_ten_minutes_whatever_the_client_asks() {
 #[tokio::test]
 async fn expired_code_is_rejected() {
     let (app, hub) = relay(TypedCodeLimits {
-        ttl: Duration::from_millis(1500),
+        // Con menos margen, en un equipo cargado el código caducaba antes de la primera consulta.
+        ttl: Duration::from_secs(6),
         ..TypedCodeLimits::default()
     });
     let browser = Browser::ready(&app).await;

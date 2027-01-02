@@ -134,16 +134,17 @@ Rutas nuevas bajo `/v1/spaces/{id}`, separadas de `/v1/mailbox`. Los mensajes es
 
 - Android: `assetlinks.json` en la web e `intent-filter` con `autoVerify`. La firma es la misma en Play y en el APK de la web.
 - iPhone: `apple-app-site-association` y el permiso «Associated Domains», que hay que activar en el identificador de la app y en el perfil de firma.
-- Se aplican a `/b/` y a `/s/` (recetas sueltas), que hoy tampoco abren la app.
+- Se aplican solo a `/b/`. Las recetas sueltas (`/s/`) se siguen abriendo en el navegador.
+- La página también usa `cocinametu://b/{id}#{secreto}`, que abre la app sin depender de la comprobación de la web.
 - Si el enlace se abre en el navegador, la página ofrece «Abrir CocinameTu» y las tiendas.
 
 ## 7. Ordenador conectado
 
-Las recetas de los buzones se ven con su marca y son de solo lectura. Los buzones se gestionan en el móvil.
+En el ordenador conectado salen las recetas propias, también las que están en un buzón. Las de otras personas no se envían al ordenador: se ven en el móvil, igual que la gestión de los buzones.
 
 ## 8. Buzones antiguos
 
-La pantalla antigua desaparece. Si alguien tiene envíos sin recoger, la app los recoge antes de retirarla. `/v1/mailbox` y `/m/` siguen atendiendo a la versión 1.0.3 hasta que no queden buzones antiguos, y después se borran.
+Ya no se crean. Si alguien tiene envíos sin recoger, en Ajustes sale «Recetas por recoger» hasta que los recoge. `/v1/mailbox` y `/m/` siguen atendiendo a la versión 1.0.3 hasta que no queden buzones antiguos, y después se borran.
 
 ## 9. Textos legales y tiendas
 
