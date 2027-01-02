@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { deliverFile } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
   import Icon from '../components/Icon.svelte';
@@ -79,12 +80,25 @@
     }
   }
 
-  function moveUp(position: number): void {
+  /** Posición nueva de la última parte movida, para quien no ve la lista. */
+  let movedNotice = $state('');
+  let chapterList = $state<HTMLOListElement>();
+  $effect(() => {
+    void panel;
+    movedNotice = '';
+  });
+
+  async function moveUp(position: number): Promise<void> {
     const next = [...book.chapters];
     const [moved] = next.splice(position, 1);
     if (!moved) return;
     next.splice(position - 1, 0, moved);
     book.chapters = next;
+    movedNotice = `${moved.title}, ahora en la posición ${position}`;
+    // Al reordenar se pierde el foco. La primera parte no tiene botón: el foco va a su fila.
+    await tick();
+    const row = chapterList?.children[position - 1] as HTMLElement | undefined;
+    (row?.querySelector('button') ?? row)?.focus();
   }
 
   async function make(): Promise<void> {
@@ -185,9 +199,9 @@
   {:else if panel === 'chapters'}
     <BackHeader {onBack} />
     <h1>Orden de las partes</h1>
-    <ol class="rows">
+    <ol class="rows" bind:this={chapterList}>
       {#each book.chapters as chapter, i (chapter.title)}
-        <li class="row">
+        <li class="row chapter" tabindex="-1">
           <span class="row-text">
             <strong>{i + 1}. {chapter.title}</strong>
             <small>
@@ -199,7 +213,7 @@
               type="button"
               class="btn-pill btn-neutral"
               aria-label="Poner antes «{chapter.title}»"
-              onclick={() => moveUp(i)}
+              onclick={() => void moveUp(i)}
             >
               Poner antes
             </button>
@@ -207,6 +221,7 @@
         </li>
       {/each}
     </ol>
+    <p class="visually-hidden" role="status">{movedNotice}</p>
     <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
       Listo
     </button>
@@ -315,6 +330,11 @@
 
   .book span {
     font-size: 0.85rem;
+  }
+
+  .chapter:focus-visible {
+    outline: 3px solid var(--color-tangerine);
+    outline-offset: 3px;
   }
 
   .center {
