@@ -88,6 +88,20 @@
       : 0,
   );
 
+  let statusText = $derived.by(() => {
+    if (busy) return step === 'review' ? 'Guardando…' : 'Abriendo…';
+    return step === 'done' && result ? resultLines(result).join(' ') : '';
+  });
+  let announced = $state('');
+
+  // El texto se escribe un momento después, cuando la región ya está en la ventana abierta: si
+  // llega a la vez que la ventana, los lectores de pantalla no lo leen.
+  $effect(() => {
+    const text = statusText;
+    const timer = setTimeout(() => (announced = text), 100);
+    return () => clearTimeout(timer);
+  });
+
   function loadReadyPreview(nextPreview: ImportPreview): void {
     preview = nextPreview;
     const initial: Record<number, ImportChoice> = {};
@@ -457,7 +471,7 @@
           Apagar la cámara
         </button>
       {:else if busy}
-        <p class="lead" role="status">Abriendo…</p>
+        <p class="lead">Abriendo…</p>
       {:else}
         <p class="lead">
           Mantén el dedo sobre el enlace del mensaje, elige «Copiar» y pégalo aquí.
@@ -665,6 +679,8 @@
         </button>
       </div>
     {/if}
+
+    <p class="visually-hidden" role="status">{announced}</p>
 
     {#if errorText}
       <p class="error-text" role="alert">{errorText}</p>
