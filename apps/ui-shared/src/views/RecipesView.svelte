@@ -54,8 +54,12 @@
   // Nombra el filtro para que el aviso cambie, y se vuelva a leer, al pasar de uno a otro.
   let result = $derived.by(() => {
     if (!found) return '';
-    if (found.length === 0) return 'No hemos encontrado ninguna receta así.';
     const filter = kinds.find((option) => option.query === kind);
+    if (found.length === 0) {
+      return filter
+        ? `No hemos encontrado ninguna receta así en «${filter.label}».`
+        : 'No hemos encontrado ninguna receta así.';
+    }
     const count = found.length === 1 ? '1 receta encontrada' : `${found.length} recetas encontradas`;
     return filter ? `${count} en «${filter.label}»` : count;
   });
