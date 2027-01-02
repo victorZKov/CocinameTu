@@ -56,6 +56,7 @@
   let scaled = $state.raw<ScaledRecipe | null>(null);
   let nutrition = $state.raw<NutritionPerServingView | null>(null);
   let goal = $state<SubstitutionGoal | null>(null);
+  let answeredGoal = $state<SubstitutionGoal | null>(null);
   let suggestions = $state.raw<VariantSuggestionItem[]>([]);
   let savingVariant = $state(false);
   let sending = $state(false);
@@ -351,6 +352,7 @@
     scaled = null;
     nutrition = null;
     goal = null;
+    answeredGoal = null;
     suggestions = [];
     const item = recipes.find((entry) => entry.doc.id === id);
     if (!item) return;
@@ -418,7 +420,14 @@
     if (!item) return;
     void attempt('No se ha podido mirar esa opción.', async () => {
       goal = next;
-      suggestions = await backend.suggestVariants(item.doc, next);
+      answeredGoal = null;
+      suggestions = [];
+      const loadReq = recipeLoadSeq;
+      const found = await backend.suggestVariants(item.doc, next);
+      // Puede haberse elegido otra opción u otra receta mientras respondía.
+      if (loadReq !== recipeLoadSeq || goal !== next) return;
+      suggestions = found;
+      answeredGoal = next;
     });
   }
 
@@ -611,6 +620,7 @@
             {scaled}
             {nutrition}
             selectedGoal={goal}
+            {answeredGoal}
             {suggestions}
             {savingVariant}
             onBack={back}

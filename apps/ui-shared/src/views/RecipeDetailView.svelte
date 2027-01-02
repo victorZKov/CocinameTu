@@ -18,6 +18,7 @@
     scaled: ScaledRecipe | null;
     nutrition: NutritionPerServingView | null;
     selectedGoal: SubstitutionGoal | null;
+    answeredGoal?: SubstitutionGoal | null;
     suggestions: VariantSuggestionItem[];
     savingVariant?: boolean;
     onBack: () => void;
@@ -37,6 +38,7 @@
     scaled,
     nutrition,
     selectedGoal,
+    answeredGoal = null,
     suggestions,
     savingVariant = false,
     onBack,
@@ -173,6 +175,7 @@
     <summary>Hacerla sin gluten, con menos grasa…</summary>
     <VariantSuggestionDrawer
       {selectedGoal}
+      {answeredGoal}
       {suggestions}
       {savingVariant}
       {onSelectGoal}

@@ -3,6 +3,8 @@
 
   interface Props {
     selectedGoal: SubstitutionGoal | null;
+    /** Opción a la que corresponden las sugerencias; `null` mientras no hay respuesta. */
+    answeredGoal?: SubstitutionGoal | null;
     suggestions: VariantSuggestionItem[];
     savingVariant?: boolean;
     onSelectGoal: (goal: SubstitutionGoal) => void;
@@ -11,6 +13,7 @@
 
   let {
     selectedGoal,
+    answeredGoal = null,
     suggestions,
     savingVariant = false,
     onSelectGoal,
@@ -24,6 +27,15 @@
     { id: 'boost_umami', emoji: '🍄', label: 'Con más sabor' },
     { id: 'reduce_sugar', emoji: '🍯', label: 'Con menos azúcar' },
   ];
+
+  let answered = $derived(selectedGoal !== null && answeredGoal === selectedGoal);
+  let summary = $derived.by(() => {
+    if (!answered) return '';
+    const name = goals.find((g) => g.id === selectedGoal)?.label;
+    const count = suggestions.length;
+    if (count === 0) return `${name}: no hemos encontrado ningún cambio`;
+    return `${name}: ${count} ${count === 1 ? 'cambio propuesto' : 'cambios propuestos'}`;
+  });
 </script>
 
 <section class="bento-card variant-card" aria-labelledby="variant-drawer-title">
@@ -49,7 +61,9 @@
     {/each}
   </div>
 
-  {#if selectedGoal}
+  <p class="visually-hidden" role="status">{summary}</p>
+
+  {#if answered}
     {#if suggestions.length === 0}
       <div class="suggestion-box bento-mint">
         <strong>No hemos encontrado ningún cambio para esta receta.</strong>
