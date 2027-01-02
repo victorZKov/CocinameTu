@@ -53,6 +53,7 @@
   }
 
   button {
+    position: relative;
     flex: 1;
     display: flex;
     flex-direction: column;
@@ -73,6 +74,23 @@
   button[aria-current='page'] {
     background: var(--color-tangerine-soft);
     color: var(--color-action);
+  }
+
+  /* Una raya además del color, para distinguir la sección sin ver colores. Es un borde y no un
+     fondo para que se conserve con colores forzados. */
+  button[aria-current='page']::after {
+    content: '';
+    position: absolute;
+    inset-block-end: 0.15rem;
+    inset-inline: 30%;
+    border-block-start: 4px solid var(--color-action);
+    border-radius: 4px;
+  }
+
+  @media (forced-colors: active) {
+    button[aria-current='page']::after {
+      border-color: HighlightText;
+    }
   }
 
   @media (min-width: 768px) {
@@ -102,6 +120,19 @@
       gap: 0.8rem;
       padding-inline: 0.9rem;
       font-size: 1rem;
+    }
+
+    button[aria-current='page']::after {
+      inset-block: 20%;
+      inset-inline: 0.15rem auto;
+      border-block-start: 0;
+      border-inline-start: 4px solid var(--color-action);
+    }
+  }
+
+  @media (min-width: 768px) and (forced-colors: active) {
+    button[aria-current='page']::after {
+      border-color: HighlightText;
     }
   }
 </style>
