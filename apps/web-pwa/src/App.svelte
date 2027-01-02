@@ -104,7 +104,23 @@
   async function showPhoneRecipes(): Promise<void> {
     loads += 1;
     window.scrollTo(0, 0);
-    await confirmDone('Han llegado las recetas de tu móvil.');
+    done = 'Han llegado las recetas de tu móvil.';
+    await tick();
+    focusTitle();
+  }
+
+  /** La aplicación recién montada pinta el título cuando ha leído las recetas: se espera a que salga. */
+  function focusTitle(): void {
+    const focus = (): boolean => {
+      const title = document.querySelector<HTMLElement>('main h1');
+      if (title) focusContent(title, { preventScroll: true });
+      return title !== null;
+    };
+    if (focus()) return;
+    const observer = new MutationObserver(() => {
+      if (focus()) observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
   }
 
   function go(path: string): void {

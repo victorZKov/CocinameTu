@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ConfirmDialog, Icon, userMessage } from '@recetario/ui-shared';
+  import { tick } from 'svelte';
   import type { WasmPwaBackend } from '../wasmBackend.js';
   import { visitorDevice } from '../appLinks.js';
   import PhoneCodeDialog from './PhoneCodeDialog.svelte';
@@ -38,6 +39,14 @@
         error = userMessage(err, 'No se ha podido cambiar cómo se guardan tus recetas aquí.');
       }
     })();
+  }
+
+  async function showPhone(): Promise<void> {
+    connecting = false;
+    // La ventana se cierra antes de volver a montar la aplicación: WebKit no deja mover el foco si
+    // se quita estando abierta.
+    await tick();
+    onReload();
   }
 
   async function wipe(): Promise<void> {
@@ -108,7 +117,7 @@
   {backend}
   open={connecting}
   onClose={() => (connecting = false)}
-  onConnected={onReload}
+  onConnected={() => void showPhone()}
 />
 
 <ConfirmDialog
