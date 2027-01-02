@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { focusContent } from '../screenFocus.js';
   import { readSenderName } from '../senderName.js';
   import type { UnlockWay } from '../types.js';
   import { unlockWith } from '../unlockWay.js';
@@ -64,10 +65,40 @@
       observer.disconnect();
       // Se espera a que la pantalla de debajo deje de estar `inert`.
       queueMicrotask(() => {
-        if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+        if (previous instanceof HTMLElement && previous !== document.body && previous.isConnected) {
+          previous.focus();
+        } else {
+          focusTitle();
+        }
       });
     };
   });
+
+  /**
+   * Si antes del cierre no había nada enfocado, el foco va al título de la pantalla. Al abrir por
+   * primera vez el título aún no está pintado: se espera a que salga.
+   */
+  function focusTitle(): void {
+    const observer = new MutationObserver(attempt);
+    function attempt(): void {
+      // Si se ha vuelto a cerrar o la persona ya está en otra cosa, no se toca el foco.
+      const taken = document.activeElement && document.activeElement !== document.body;
+      const heading = document.querySelector<HTMLElement>('main h1');
+      if (!taken && !document.querySelector('dialog.lock')) {
+        if (!heading) return;
+        // Sin contorno: el navegador lo pinta aunque nadie use el teclado, y el título no se pulsa.
+        heading.style.outline = 'none';
+        heading.addEventListener('blur', () => heading.style.removeProperty('outline'), {
+          once: true,
+        });
+        // Sin desplazar, para que quien estaba a media receta no vuelva arriba.
+        focusContent(heading, { preventScroll: true });
+      }
+      observer.disconnect();
+    }
+    observer.observe(document.body, { subtree: true, childList: true });
+    attempt();
+  }
 
   /** Escape no cierra el cierre. */
   function keepOpen(event: Event): void {
