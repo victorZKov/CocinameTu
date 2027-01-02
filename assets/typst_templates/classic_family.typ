@@ -143,7 +143,7 @@
 
       #if recipe.photo_path != none and recipe.photo_layout == "full_bleed_hero" [
         #block(width: 100%, radius: 6pt, clip: true)[
-          #image(recipe.photo_path, width: 100%, height: 48mm, fit: "cover")
+          #image(recipe.photo_path, width: 100%, height: 48mm, fit: "cover", alt: "Foto de " + recipe.title)
         ]
         #v(5pt)
       ] else if recipe.photo_layout == "safe_compact_frame" [
@@ -158,7 +158,7 @@
             columns: if recipe.photo_path != none { (42mm, 1fr) } else { (1fr,) },
             gutter: 8pt,
             ..if recipe.photo_path != none {
-              (image(recipe.photo_path, width: 42mm, height: 30mm, fit: "cover"),)
+              (image(recipe.photo_path, width: 42mm, height: 30mm, fit: "cover", alt: "Foto de " + recipe.title),)
             } else { () },
             align(horizon)[
               #text(size: 8.5pt, fill: mint-ink, weight: "bold")[Maquetación segura anti-pixelado]

@@ -1,5 +1,5 @@
 use recetario_book_engine::{
-    compile_book_pdfs, BookProjectSpec, BookTemplateStyle, CuratableRecipe,
+    compile_book_pdfs, BookPhotoAsset, BookProjectSpec, BookTemplateStyle, CuratableRecipe,
 };
 use recetario_domain::{
     new_uuid_v7, Difficulty, DishCategory, FlavorProfile, IngredientItem, RecipeDocV1, ScalingMode,
@@ -43,6 +43,28 @@ fn recipe(title: &str) -> CuratableRecipe {
     }
 }
 
+/// PNG de 1x1 píxeles.
+const TINY_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F,
+    0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59, 0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+fn recipe_with_photo(title: &str) -> CuratableRecipe {
+    let mut recipe = recipe(title);
+    recipe.cover_photo = Some(BookPhotoAsset {
+        media_id: "foto".to_string(),
+        recipe_id: recipe.doc.id.clone(),
+        width_px: 2200,
+        height_px: 900,
+        image_bytes: Some(TINY_PNG.to_vec()),
+        format_ext: "png".to_string(),
+    });
+    recipe
+}
+
 fn contains(pdf: &[u8], needle: &str) -> bool {
     pdf.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
@@ -70,6 +92,14 @@ fn the_three_templates_export_tagged_pdfs() {
                 compile_book_pdfs(&project, &[recipe(title)], None).expect("compile tagged book");
             assert_tagged(&bundle.interior_pdf);
             assert_tagged(&bundle.cover_pdf);
+        }
+        // Con datos corrientes la exportación PDF/UA-1 tiene que pasar sin recurrir a la otra.
+        let bundle = compile_book_pdfs(&project, &[recipe_with_photo("Tortilla")], None)
+            .expect("compile book with photo");
+        assert!(contains(&bundle.interior_pdf, "pdfuaid"));
+        assert!(contains(&bundle.cover_pdf, "pdfuaid"));
+        if template_style == BookTemplateStyle::ClassicFamily {
+            assert!(contains(&bundle.interior_pdf, "Foto de Tortilla"));
         }
     }
 }
