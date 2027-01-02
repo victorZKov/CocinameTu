@@ -13,7 +13,8 @@ use recetario_crypto::{
     open_direct_share, open_recipe_bundle, render_qr_code_svg, seal_direct_share_with_key,
     seal_recipe_bundle, seal_sync_delta, verify_and_seal_for_mailbox, CryptoError, HybridSignature,
     HybridVerifyingKey, MailboxKeypair, QrWebEphemeralSession, ShareSymmetricKey,
-    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender,
+    SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender, TypedCodeWebSession,
+    TypedCodeWebSetup, VerifiedWebSyncChannel,
 };
 use recetario_domain::{
     extract_explicit_filters, normalize_search_text, recipe_matches_filters, CulinarySubstitution,
@@ -632,7 +633,25 @@ struct ActiveWasmSyncState {
     accepted_counter: u64,
 }
 
-static PENDING_QR_SESSION: Mutex<Option<QrWebEphemeralSession>> = Mutex::new(None);
+/// Sesión que espera la aprobación del móvil. Solo hay una: abrir otra, de cualquiera de las dos
+/// vías, destruye la anterior.
+enum PendingWebSession {
+    Qr(Box<QrWebEphemeralSession>),
+    TypedCode(Box<TypedCodeWebSession>),
+}
+
+impl PendingWebSession {
+    fn complete_handshake(&self, sealed: &[u8]) -> Result<VerifiedWebSyncChannel, CryptoError> {
+        match self {
+            Self::Qr(session) => session.complete_handshake(sealed),
+            Self::TypedCode(session) => session.complete_handshake(sealed),
+        }
+    }
+}
+
+static PENDING_QR_SESSION: Mutex<Option<PendingWebSession>> = Mutex::new(None);
+/// Código escrito a medio preparar: falta el identificador que asigna el servidor.
+static STARTING_TYPED_CODE: Mutex<Option<TypedCodeWebSetup>> = Mutex::new(None);
 static ACTIVE_SYNC_SESSION: Mutex<Option<ActiveWasmSyncState>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,6 +663,24 @@ pub struct WasmQrSessionStarted {
     pub qr_path_d: String,
     pub xwing_pubkey_b64: String,
     pub pk_hash_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WasmTypedCodeStarted {
+    pub xwing_pubkey_b64: String,
+    /// Identifica esta preparación al llamar a [`show_typed_code_core`].
+    pub pk_hash_b64: String,
+}
+
+/// Código para mostrar en pantalla. `groups` y `spoken` contienen el secreto: no se envían ni se
+/// registran.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WasmTypedCodeReady {
+    pub groups: Vec<String>,
+    /// El código separado carácter a carácter, para el lector de pantalla.
+    pub spoken: String,
+    /// Lo único de esta respuesta que se envía al servidor.
+    pub approval_token_hash_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,14 +756,57 @@ pub fn begin_qr_web_session_core(session_id: &str) -> Result<String, WasmWebErro
         pk_hash_b64: eph.public_key_hash_b64().to_string(),
     };
     if let Ok(mut slot) = PENDING_QR_SESSION.lock() {
-        *slot = Some(eph);
+        *slot = Some(PendingWebSession::Qr(Box::new(eph)));
+    }
+    // Un código escrito a medio preparar sustituiría a esta sesión al terminar.
+    if let Ok(mut starting) = STARTING_TYPED_CODE.lock() {
+        *starting = None;
     }
     Ok(serde_json::to_string(&out)?)
 }
 
-/// Completa el emparejamiento QR: decapsula `X-Wing`, descifra la aprobación con la clave derivada
-/// del secreto del QR (una aprobación creada sin haber leído el QR se rechaza) y verifica la firma
-/// híbrida `Ed25519 + ML-DSA-65`.
+/// Conexión con código escrito, primer paso: genera las claves. El código no existe todavía, porque
+/// empieza por el identificador que asigna el servidor.
+pub fn begin_typed_code_session_core() -> Result<String, WasmWebError> {
+    let setup = TypedCodeWebSetup::generate()?;
+    let out = WasmTypedCodeStarted {
+        xwing_pubkey_b64: setup.public_key_b64(),
+        pk_hash_b64: setup.public_key_hash_b64(),
+    };
+    if let Ok(mut slot) = STARTING_TYPED_CODE.lock() {
+        *slot = Some(setup);
+    }
+    Ok(serde_json::to_string(&out)?)
+}
+
+/// Segundo paso: forma el código con el identificador del servidor y deriva el secreto con
+/// `Argon2id`. `pk_hash_b64` es el del primer paso: si entretanto se ha empezado otra preparación,
+/// devuelve un error y no toca la nueva.
+pub fn show_typed_code_core(pk_hash_b64: &str, code_id: &str) -> Result<String, WasmWebError> {
+    let setup = STARTING_TYPED_CODE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take_if(|setup| setup.public_key_hash_b64() == pk_hash_b64))
+        .ok_or_else(|| {
+            WasmWebError::Crypto(CryptoError::InvalidQrPairingUri(
+                "no hay ningún código en preparación con esa clave".to_string(),
+            ))
+        })?;
+    let session = setup.into_session(code_id)?;
+    let out = WasmTypedCodeReady {
+        groups: session.code().groups().to_vec(),
+        spoken: session.code().spoken().to_string(),
+        approval_token_hash_b64: session.approval_token_hash_b64(),
+    };
+    if let Ok(mut slot) = PENDING_QR_SESSION.lock() {
+        *slot = Some(PendingWebSession::TypedCode(Box::new(session)));
+    }
+    Ok(serde_json::to_string(&out)?)
+}
+
+/// Completa el emparejamiento, sea por QR o con código escrito: decapsula `X-Wing`, descifra la
+/// aprobación con la clave derivada del secreto (una aprobación creada sin haber leído el QR o el
+/// código se rechaza) y verifica la firma híbrida `Ed25519 + ML-DSA-65`.
 pub fn complete_qr_web_session_core(sealed_handshake: &[u8]) -> Result<String, WasmWebError> {
     let pending = PENDING_QR_SESSION
         .lock()
@@ -882,6 +962,9 @@ fn device_vault_key(device_token: &str) -> ShareSymmetricKey {
 pub fn destroy_web_session_core() {
     if let Ok(mut pending) = PENDING_QR_SESSION.lock() {
         *pending = None;
+    }
+    if let Ok(mut starting) = STARTING_TYPED_CODE.lock() {
+        *starting = None;
     }
     if let Ok(mut active) = ACTIVE_SYNC_SESSION.lock() {
         *active = None;
@@ -1066,6 +1149,16 @@ pub fn wasm_render_qr_svg(payload: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn wasm_begin_qr_web_session(session_id: &str) -> Result<String, JsValue> {
     begin_qr_web_session_core(session_id).map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_begin_typed_code_session() -> Result<String, JsValue> {
+    begin_typed_code_session_core().map_err(|e| to_js_error(&e))
+}
+
+#[wasm_bindgen]
+pub fn wasm_show_typed_code(pk_hash_b64: &str, code_id: &str) -> Result<String, JsValue> {
+    show_typed_code_core(pk_hash_b64, code_id).map_err(|e| to_js_error(&e))
 }
 
 #[wasm_bindgen]

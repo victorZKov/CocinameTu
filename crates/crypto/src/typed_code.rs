@@ -29,8 +29,10 @@ const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Memoria de `Argon2id`, en KiB (64 MiB).
 pub const TYPED_CODE_ARGON2_M_COST_KIB: u32 = 65_536;
-/// Pasadas de `Argon2id`.
-pub const TYPED_CODE_ARGON2_T_COST: u32 = 3;
+/// Pasadas de `Argon2id`: 0,14 s en Wasm en un ordenador rápido y 0,9 s en uno seis veces más lento.
+/// Los dos extremos tienen que usar el mismo valor: cambiarlo deja sin conexión con código a las
+/// versiones anteriores de la aplicación.
+pub const TYPED_CODE_ARGON2_T_COST: u32 = 4;
 /// Hilos de `Argon2id`. Wasm no tiene hilos en el navegador.
 pub const TYPED_CODE_ARGON2_P_COST: u32 = 1;
 /// Prefijo de la sal: separa esta derivación de la de las copias con contraseña.
@@ -299,14 +301,14 @@ mod tests {
     use super::*;
 
     /// Valor calculado con otra implementación:
-    /// `openssl kdf -keylen 16 -kdfopt memcost:65536 -kdfopt iter:3 -kdfopt lanes:1 … ARGON2ID`.
+    /// `openssl kdf -keylen 16 -kdfopt memcost:65536 -kdfopt iter:4 -kdfopt lanes:1 … ARGON2ID`.
     #[test]
     fn typed_code_secret_matches_an_independent_argon2id() {
         let code = TypedPairingCode::parse("7K3M-9QWE-4RTY-6ZXC").expect("código");
         let secret = code.derive_pairing_secret(&[0x11; 32]).expect("derivar");
         let expected: [u8; 16] = [
-            0xb4, 0x75, 0xa4, 0x32, 0xe7, 0xb7, 0xaa, 0x76, 0x4b, 0x63, 0xdf, 0xb1, 0xac, 0xb0,
-            0xa1, 0x18,
+            0xc1, 0x73, 0x5f, 0x73, 0x3c, 0xe6, 0x09, 0x29, 0xa3, 0x5c, 0xf6, 0x64, 0x6c, 0x9c,
+            0xcf, 0xc2,
         ];
         assert_eq!(secret.to_base64url(), encode_base64url(&expected));
     }

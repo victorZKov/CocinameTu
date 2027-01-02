@@ -51,6 +51,7 @@ import initWasm, {
   wasm_analyze_nutrition,
   wasm_apply_import,
   wasm_begin_qr_web_session,
+  wasm_begin_typed_code_session,
   wasm_build_recipe_card_json,
   wasm_build_variant_recipe,
   wasm_apply_suggestions,
@@ -81,6 +82,7 @@ import initWasm, {
   wasm_seal_share_link,
   wasm_set_family_rating,
   wasm_share_pack_cards,
+  wasm_show_typed_code,
   wasm_suggest_variants,
   wasm_written_recipe_fields,
 } from './wasm-pkg/wasm_web.js';
@@ -105,6 +107,20 @@ export interface QrVisualSession {
   pathD: string;
   ttlSeconds: number;
   relayOnline: boolean;
+}
+
+/** Código para conectar el móvil sin hacer la foto. No se envía a ningún sitio: solo se muestra. */
+export interface TypedCodeView {
+  groups: string[];
+  /** El código separado carácter a carácter, para el lector de pantalla. */
+  spoken: string;
+  ttlSeconds: number;
+}
+
+export interface PairedInfo {
+  channelId: string;
+  deviceLabel: string;
+  skippedDeltas: number;
 }
 
 interface RawNutritionReport {
@@ -567,7 +583,7 @@ export class WasmPwaBackend implements RecetarioBackend {
   }
 
   async startQrWebSession(
-    onPaired: (info: { channelId: string; deviceLabel: string; skippedDeltas: number }) => void,
+    onPaired: (info: PairedInfo) => void,
     onExpired?: () => void,
   ): Promise<{ session: QrVisualSession; stopStream: () => void }> {
     await ensureWasmReady();
@@ -582,7 +598,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
     let relayOnline = false;
     let ttlSeconds = 120;
-    let eventSource: EventSource | null = null;
+    let stopStream = (): void => undefined;
 
     try {
       const resp = await fetch('/v1/qr/session', {
@@ -597,45 +613,7 @@ export class WasmPwaBackend implements RecetarioBackend {
         const reg = (await resp.json()) as { session_id: string; ttl_seconds: number };
         ttlSeconds = reg.ttl_seconds;
         relayOnline = true;
-
-        eventSource = new EventSource(
-          `/v1/qr/session/${encodeURIComponent(started.session_id)}/stream`,
-        );
-        eventSource.addEventListener('paired', (ev) => {
-          eventSource?.close();
-          void (async () => {
-            try {
-              const data = JSON.parse((ev as MessageEvent<string>).data) as {
-                channel_id: string;
-                sealed_handshake_b64: string;
-              };
-              const rawHandshake = wasm_decode_base64url(data.sealed_handshake_b64);
-              const paired = JSON.parse(
-                wasm_complete_qr_web_session(rawHandshake),
-              ) as { channel_id: string; device_label: string };
-              this.linkedChannelId = paired.channel_id;
-              this.linkedDeviceLabel = paired.device_label;
-              this.lastSyncedSeq = 0;
-              await this.ensureOpened();
-              const pulled = await this.pullEncryptedSyncDeltas();
-              await this.persistIfConfigured();
-              // Quien conecta su móvil ya contestó allí al asistente.
-              saveSetupDone();
-              onPaired({
-                channelId: paired.channel_id,
-                deviceLabel: paired.device_label,
-                skippedDeltas: pulled.skippedDeltas,
-              });
-            } catch {
-              onExpired?.();
-            }
-          })();
-        });
-
-        eventSource.addEventListener('expired', () => {
-          eventSource?.close();
-          onExpired?.();
-        });
+        stopStream = this.waitForPhone(started.session_id, onPaired, onExpired);
       }
     } catch {
       // Modo demo / offline sin relay en segundo plano: muestra igualmente el QR post-cuántico X-Wing real
@@ -650,10 +628,105 @@ export class WasmPwaBackend implements RecetarioBackend {
         ttlSeconds,
         relayOnline,
       },
-      stopStream: () => {
-        eventSource?.close();
-      },
+      stopStream,
     };
+  }
+
+  /**
+   * Abre una sesión para conectar el móvil escribiendo un código. El código lo forma Wasm cuando el
+   * servidor asigna su principio, y solo se devuelve si el servidor lo acepta: `code` es `null` si
+   * no se puede usar.
+   */
+  async startTypedCodeSession(
+    onPaired: (info: PairedInfo) => void,
+    onExpired?: () => void,
+  ): Promise<{ code: TypedCodeView | null; stopStream: () => void }> {
+    const unavailable = { code: null, stopStream: (): void => undefined };
+    await ensureWasmReady();
+    const started = JSON.parse(wasm_begin_typed_code_session()) as {
+      xwing_pubkey_b64: string;
+      pk_hash_b64: string;
+    };
+    try {
+      const created = await fetch('/v1/qr/code', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ xwing_pubkey_b64: started.xwing_pubkey_b64 }),
+      });
+      if (!created.ok) return unavailable;
+      const session = (await created.json()) as {
+        session_id: string;
+        code_id: string;
+        ttl_seconds: number;
+      };
+      const ready = JSON.parse(wasm_show_typed_code(started.pk_hash_b64, session.code_id)) as {
+        groups: string[];
+        spoken: string;
+        approval_token_hash_b64: string;
+      };
+      const registered = await fetch(
+        `/v1/qr/session/${encodeURIComponent(session.session_id)}/approval-token`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ approval_token_hash_b64: ready.approval_token_hash_b64 }),
+        },
+      );
+      if (!registered.ok) return unavailable;
+      return {
+        code: { groups: ready.groups, spoken: ready.spoken, ttlSeconds: session.ttl_seconds },
+        stopStream: this.waitForPhone(session.session_id, onPaired, onExpired),
+      };
+    } catch {
+      return unavailable;
+    }
+  }
+
+  /** Espera la aprobación del móvil. Devuelve la función que deja de esperar. */
+  private waitForPhone(
+    sessionId: string,
+    onPaired: (info: PairedInfo) => void,
+    onExpired?: () => void,
+  ): () => void {
+    const eventSource = new EventSource(
+      `/v1/qr/session/${encodeURIComponent(sessionId)}/stream`,
+    );
+    eventSource.addEventListener('paired', (ev) => {
+      eventSource.close();
+      void (async () => {
+        try {
+          const data = JSON.parse((ev as MessageEvent<string>).data) as {
+            channel_id: string;
+            sealed_handshake_b64: string;
+          };
+          const rawHandshake = wasm_decode_base64url(data.sealed_handshake_b64);
+          const paired = JSON.parse(
+            wasm_complete_qr_web_session(rawHandshake),
+          ) as { channel_id: string; device_label: string };
+          this.linkedChannelId = paired.channel_id;
+          this.linkedDeviceLabel = paired.device_label;
+          this.lastSyncedSeq = 0;
+          await this.ensureOpened();
+          const pulled = await this.pullEncryptedSyncDeltas();
+          await this.persistIfConfigured();
+          // Quien conecta su móvil ya contestó allí al asistente.
+          saveSetupDone();
+          onPaired({
+            channelId: paired.channel_id,
+            deviceLabel: paired.device_label,
+            skippedDeltas: pulled.skippedDeltas,
+          });
+        } catch {
+          onExpired?.();
+        }
+      })();
+    });
+
+    eventSource.addEventListener('expired', () => {
+      eventSource.close();
+      onExpired?.();
+    });
+    return () => eventSource.close();
   }
 
   async pullEncryptedSyncDeltas(): Promise<{ appliedDeltas: number; skippedDeltas: number; revoked: boolean }> {

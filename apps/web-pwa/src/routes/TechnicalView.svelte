@@ -51,6 +51,12 @@
       El código QR inicia un intercambio de claves híbrido X-Wing (X25519 y ML-KEM-768), firmado con
       Ed25519 y ML-DSA-65. Las sesiones de emparejamiento caducan a los 120 segundos.
     </p>
+    <p>
+      Sin cámara se puede escribir un código de 16 caracteres. Los 4 primeros identifican la sesión
+      en el servidor. Los otros 12 son un secreto de 60 bits que se genera en el navegador y no se
+      envía: de él se deriva la clave con Argon2id y 64 MiB de memoria. Este código caduca a los 10
+      minutos.
+    </p>
 
     <h2>Libro</h2>
     <p>
