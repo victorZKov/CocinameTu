@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
   import RecipeFields from '../components/RecipeFields.svelte';
   import VoiceButton from '../components/VoiceButton.svelte';
@@ -132,14 +133,20 @@
     if (missing !== 0) onGo(missing === -1 ? REVIEW : missing);
   }
 
-  function startAgain(): void {
-    draft = null;
-    void voice.clear(null).catch(() => undefined);
-  }
+  /** Borrado pendiente de confirmar: la receta a medias entera o la respuesta de una pregunta. */
+  let erasing = $state<'draft' | 'answer' | null>(null);
 
-  function forget(section: DictationSection, field: 'title' | 'ingredients' | 'steps'): void {
-    fields[field] = '';
-    void voice.clear(section).catch(() => undefined);
+  function erase(): void {
+    if (erasing === 'draft') {
+      draft = null;
+      void voice.clear(null).catch(() => undefined);
+    } else if (erasing === 'answer' && question) {
+      fields[question.field] = '';
+      void voice.clear(question.section).catch(() => undefined);
+    }
+    erasing = null;
+    // Los botones que abrieron la pregunta ya no están.
+    void focusHeading(root);
   }
 
   async function arrange(): Promise<void> {
@@ -208,7 +215,7 @@
     >
       Seguir con ella
     </button>
-    <button type="button" class="btn-pill btn-neutral wide" onclick={startAgain}>
+    <button type="button" class="btn-pill btn-neutral wide" onclick={() => (erasing = 'draft')}>
       Borrarla y empezar otra
     </button>
   {:else}
@@ -248,7 +255,7 @@
             <button
               type="button"
               class="btn-pill btn-plain wide"
-              onclick={() => forget(question.section, question.field)}
+              onclick={() => (erasing = 'answer')}
             >
               Borrar y decirlo otra vez
             </button>
@@ -335,6 +342,16 @@
       {/if}
     </form>
   {/if}
+
+  <ConfirmDialog
+    open={erasing !== null}
+    question={erasing === 'draft' ? '¿Borrar la receta a medias?' : '¿Borrar lo que has dicho?'}
+    detail="No se puede recuperar."
+    yes="Sí, borrar"
+    no="No borrar"
+    onYes={erase}
+    onNo={() => (erasing = null)}
+  />
 </div>
 
 <style>
