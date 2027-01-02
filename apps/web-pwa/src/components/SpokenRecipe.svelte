@@ -80,7 +80,7 @@
 
   <figure class="written">
     <figcaption>Y queda escrito</figcaption>
-    <h3>Lentejas de mamá</h3>
+    <p class="dish">Lentejas de mamá</p>
     <p class={['people', { off: heard < 16 }]}>Para 4 personas</p>
     <ul>
       {#each ingredients as item (item.text)}
@@ -164,9 +164,13 @@
     color: var(--color-mint-ink);
   }
 
-  h3 {
+  .dish {
     margin-block-start: 0.3rem;
+    font-family: var(--font-display);
     font-size: 1.9rem;
+    font-weight: 700;
+    line-height: 1.18;
+    letter-spacing: -0.015em;
   }
 
   .people {
@@ -252,7 +256,7 @@
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .written :is(li, p) {
+    .written :is(li, p:not(.dish)) {
       transition:
         opacity 0.3s,
         translate 0.3s;
@@ -295,7 +299,7 @@
       padding: 0.75rem 0.9rem 0.45rem;
     }
 
-    h3 {
+    .dish {
       margin-block-start: 0;
       font-size: 1.45rem;
     }
