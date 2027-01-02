@@ -17,12 +17,12 @@
     onSaveVariant,
   }: Props = $props();
 
-  const goals: Array<{ id: SubstitutionGoal; label: string }> = [
-    { id: 'lower_fat', label: '🌿 Con menos grasa' },
-    { id: 'gluten_free', label: '🌾 Sin gluten' },
-    { id: 'vegan', label: '🌱 Sin nada de origen animal' },
-    { id: 'boost_umami', label: '🍄 Con más sabor' },
-    { id: 'reduce_sugar', label: '🍯 Con menos azúcar' },
+  const goals: Array<{ id: SubstitutionGoal; emoji: string; label: string }> = [
+    { id: 'lower_fat', emoji: '🌿', label: 'Con menos grasa' },
+    { id: 'gluten_free', emoji: '🌾', label: 'Sin gluten' },
+    { id: 'vegan', emoji: '🌱', label: 'Sin nada de origen animal' },
+    { id: 'boost_umami', emoji: '🍄', label: 'Con más sabor' },
+    { id: 'reduce_sugar', emoji: '🍯', label: 'Con menos azúcar' },
   ];
 </script>
 
@@ -43,6 +43,7 @@
         disabled={savingVariant}
         onclick={() => onSelectGoal(g.id)}
       >
+        <span aria-hidden="true">{g.emoji}</span>
         {g.label}
       </button>
     {/each}
