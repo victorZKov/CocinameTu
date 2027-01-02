@@ -49,6 +49,12 @@
   let added = $state(false);
   let session: DictationSession | null = null;
   let turn = 0;
+  let root = $state<HTMLDivElement>();
+  let panel = $state<HTMLDivElement>();
+  let mainButton = $state<HTMLButtonElement>();
+  let micButton = $state<HTMLButtonElement>();
+  let focusWasInside = false;
+  let lastPhase: Phase = 'idle';
 
   let heard = $derived([...done, partial].filter(Boolean).join(' '));
   let open = $derived(phase !== 'idle' && phase !== 'download' && phase !== 'downloading');
@@ -79,17 +85,29 @@
 
   $effect(() => () => untrack(drop));
 
-  let root = $state<HTMLElement>();
-
-  // Al cambiar de fase desaparece el botón pulsado: el foco pasa al primero de lo que lo sustituye.
+  // Antes de que cambie la pantalla, porque el botón enfocado puede desaparecer.
   $effect.pre(() => {
     void phase;
-    void previous;
-    if (!root?.contains(document.activeElement)) return;
-    void tick().then(() => {
-      if (document.activeElement === document.body) root?.querySelector('button')?.focus();
+    focusWasInside = !!root?.contains(document.activeElement);
+  });
+
+  $effect(() => {
+    const next = phase;
+    untrack(() => {
+      const opening = lastPhase === 'idle' && next !== 'idle';
+      lastPhase = next;
+      // Safari no enfoca el botón que se toca: al abrir, el foco puede estar en la página.
+      const lost = document.activeElement === document.body;
+      if (focusWasInside || (opening && lost)) void placeFocus();
     });
   });
+
+  async function placeFocus(): Promise<void> {
+    await tick();
+    if (phase === 'idle') micButton?.focus();
+    else if (mainButton) mainButton.focus();
+    else panel?.focus();
+  }
 
   /** Al salir de la pantalla se deja de escuchar. */
   function drop(): void {
@@ -225,25 +243,27 @@
     onChange(previous);
     previous = null;
     added = false;
+    micButton?.focus();
   }
 </script>
 
 <div class={['voice', { big }]} bind:this={root}>
   <p class="visually-hidden" role="status">{announcement}</p>
   {#if phase === 'download' || phase === 'downloading'}
-    <div class="panel">
+    <div class="panel" role="group" aria-label="Dictado" tabindex="-1" bind:this={panel}>
       <p>Para dictar, el móvil necesita descargar el español. Hace falta internet solo esta vez.</p>
       <button
         type="button"
         class="btn-pill btn-primary-tangerine wide"
         aria-disabled={phase === 'downloading'}
+        bind:this={mainButton}
         onclick={() => void download()}
       >
         {phase === 'downloading' ? 'Descargando… puede tardar' : 'Descargar'}
       </button>
     </div>
   {:else if open}
-    <div class="panel">
+    <div class="panel" role="group" aria-label="Dictado" tabindex="-1" bind:this={panel}>
       <p class="state">
         <span class={['dot', { on: phase === 'listening' }]} style:--level={level}></span>
         {#if phase === 'starting'}
@@ -267,6 +287,7 @@
         type="button"
         class="btn-pill btn-primary-tangerine main-action"
         aria-disabled={phase === 'starting' || phase === 'closing'}
+        bind:this={mainButton}
         onclick={finish}
       >
         Ya está
@@ -277,6 +298,7 @@
       <button
         type="button"
         class={big ? 'round-mic' : 'btn-pill btn-neutral'}
+        bind:this={micButton}
         onclick={() => void start()}
       >
         <Icon name="mic" size={big ? 52 : 24} />
@@ -335,6 +357,11 @@
     padding: 1.1rem;
     border-radius: var(--radius-md);
     background: var(--color-tangerine-soft);
+  }
+
+  .panel:focus-visible {
+    outline: 3px solid var(--color-tangerine);
+    outline-offset: 3px;
   }
 
   .state {
