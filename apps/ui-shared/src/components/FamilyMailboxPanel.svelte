@@ -158,10 +158,10 @@
 {#if mailboxes.length > 0}
   <h2>Tus buzones familiares</h2>
   <ul class="rows">
-    {#each mailboxes as box (box.box_id)}
+    {#each mailboxes as box, i (box.box_id)}
       <li class="mailbox-card">
         <div class="mailbox-head">
-          <strong>{box.box_id}</strong>
+          <h3 id="mailbox-name-{i}">{box.box_id}</h3>
           <small>{pendingLabel(box.pending_count)}</small>
         </div>
         <p class="path-text">{box.invite_url}</p>
@@ -170,6 +170,7 @@
             type="button"
             class="btn-pill btn-primary-tangerine"
             disabled={pickingBoxId === box.box_id}
+            aria-describedby="mailbox-name-{i}"
             onclick={() => void pickup(box.box_id)}
           >
             {pickingBoxId === box.box_id ? 'Recogiendo…' : 'Recoger recetas'}
@@ -177,6 +178,7 @@
           <button
             type="button"
             class="btn-pill btn-neutral"
+            aria-describedby="mailbox-name-{i}"
             onclick={() => void copyInvite(box.invite_url)}
           >
             Compartir invitación
@@ -194,6 +196,7 @@
                 type="button"
                 class="btn-pill btn-neutral"
                 disabled={busy}
+                aria-describedby="mailbox-name-{i}"
                 onclick={() => void discardUnreadable(box.box_id)}
               >
                 Descartar ilegibles
@@ -227,9 +230,16 @@
 
   .mailbox-head {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     align-items: baseline;
     gap: 0.5rem;
+  }
+
+  .mailbox-head h3 {
+    margin: 0;
+    font-size: 1.1rem;
+    overflow-wrap: anywhere;
   }
 
   .mailbox-actions {
