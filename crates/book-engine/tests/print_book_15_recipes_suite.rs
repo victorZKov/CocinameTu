@@ -499,3 +499,48 @@ fn compiles_15_recipe_print_ready_interior_and_cover_pdfs_with_exact_bleed_spine
     assert!(coil_bundle.interior_pdf.starts_with(b"%PDF-1."));
     assert!(coil_bundle.cover_pdf.starts_with(b"%PDF-1."));
 }
+
+#[test]
+fn compiles_only_the_chosen_recipes_in_the_chosen_parts() {
+    let recipes = build_fifteen_varied_spanish_recipes();
+    let id = |i: usize| recipes[i].doc.id.clone();
+    let part = |title: &str, recipe_ids: Vec<String>| BookChapterPlan {
+        title: title.to_string(),
+        subtitle: None,
+        recipe_ids,
+    };
+    let project = |chapters: Vec<BookChapterPlan>| BookProjectSpec {
+        title: "De la abuela".to_string(),
+        subtitle: None,
+        dedication: None,
+        trim_size: TrimSize::Editorial170x240,
+        binding_type: BindingType::Hardcover,
+        paper_ppi: 400,
+        template_style: BookTemplateStyle::ClassicFamily,
+        custom_outline: Some(BookOutline {
+            book_title_suggestion: None,
+            chapters,
+        }),
+    };
+    let all: Vec<String> = (0..recipes.len()).map(id).collect();
+
+    let full = compile_book_pdfs(&project(vec![part("Todas", all)]), &recipes, None)
+        .expect("compile the whole book");
+    let chosen = vec![
+        part("De domingo", vec![id(4), id(0)]),
+        part("Para Navidad", vec![id(2)]),
+    ];
+    let bundle = compile_book_pdfs(&project(chosen.clone()), &recipes, None)
+        .expect("compile a book with three of the fifteen recipes");
+    assert_eq!(bundle.outline.chapters, chosen);
+    assert!(bundle.interior_page_count < full.interior_page_count);
+
+    for wrong in [
+        vec![part("Repetida", vec![id(0), id(0)])],
+        vec![part("Borrada", vec!["no-existe".to_string()])],
+        vec![part("Vacía", vec![])],
+        vec![part(" ", vec![id(0)])],
+    ] {
+        assert!(compile_book_pdfs(&project(wrong), &recipes, None).is_err());
+    }
+}

@@ -1,5 +1,21 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import {
+    addPart,
+    chosenChapters,
+    includedIn,
+    isOthers,
+    movePartUp,
+    putInPart,
+    rememberedSelection,
+    rememberSelection,
+    removePart,
+    renamePart,
+    setIncluded,
+    takeOutOfPart,
+    updateSelection,
+    type BookSelection,
+  } from '../bookParts.js';
   import { deliverFile } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
   import Icon from '../components/Icon.svelte';
@@ -32,6 +48,8 @@
     { id: 'coil', title: 'Con espiral', hint: 'Se queda abierto en la cocina' },
   ];
 
+  const NEW_PART = 'Apartado nuevo';
+
   let book = $state<BookPreviewState>({
     title: 'Las recetas de nuestra familia',
     subtitle: 'Recetas de casa',
@@ -54,8 +72,6 @@
   let error = $state('');
   let savedPath = $state<string | null>(null);
 
-  let count = $derived(book.chapters.reduce((sum, chapter) => sum + chapter.recipe_ids.length, 0));
-
   function spec() {
     const { title, subtitle, dedication, binding_type, trim_size, paper_ppi, template_style } = book;
     return { title, subtitle, dedication, binding_type, trim_size, paper_ppi, template_style };
@@ -71,34 +87,76 @@
   async function refresh(): Promise<void> {
     error = '';
     try {
-      book = await backend.previewBookStudio(
-        spec(),
-        book.chapters.length > 0 ? $state.snapshot(book.chapters) : undefined,
-      );
+      book = await backend.previewBookStudio(spec());
+      change(updateSelection(selection, book.chapters));
     } catch (err) {
       error = userMessage(err, 'No se ha podido preparar el libro.');
     }
   }
 
-  /** Posición nueva de la última parte movida, para quien no ve la lista. */
+  /** Qué recetas van y en qué apartado. */
+  let selection = $state.raw<BookSelection>(rememberedSelection());
+  let chosen = $derived(chosenChapters(selection));
+  let count = $derived(chosen.reduce((sum, chapter) => sum + chapter.recipe_ids.length, 0));
+  let total = $derived(selection.parts.reduce((sum, part) => sum + part.recipe_ids.length, 0));
+  let titles = $derived(new Map(recipes.map((item) => [item.doc.id, item.doc.title])));
+  /** Todas las recetas, en el orden de los apartados, con el nombre del suyo. */
+  let placed = $derived(
+    selection.parts.flatMap((part) => part.recipe_ids.map((id) => ({ id, part }))),
+  );
+
+  let openPartId = $state<string | null>(null);
+  let openPart = $derived(selection.parts.find((part) => part.id === openPartId));
+  let partName = $state('');
+  /** Las recetas que se pueden marcar en un apartado. No se reordenan al marcarlas. */
+  let choices = $derived(
+    recipes.map((item) => item.doc.id).filter((id) => !selection.left_out.includes(id)),
+  );
+
+  function change(next: BookSelection): void {
+    selection = next;
+    rememberSelection(next);
+  }
+
+  function howMany(recipeCount: number): string {
+    return recipeCount === 1 ? '1 receta' : `${recipeCount} recetas`;
+  }
+
+  function showPart(id: string, name: string): void {
+    openPartId = id;
+    partName = name;
+    onGo('part');
+  }
+
+  function newPart(): void {
+    let n = 1;
+    while (selection.parts.some((part) => part.id === `propio:${n}`)) n += 1;
+    change(addPart(selection, `propio:${n}`, NEW_PART));
+    showPart(`propio:${n}`, '');
+  }
+
+  function dropPart(id: string): void {
+    change(removePart(selection, id));
+    onBack();
+  }
+
+  /** Posición nueva del último apartado movido, para quien no ve la lista. */
   let movedNotice = $state('');
-  let chapterList = $state<HTMLOListElement>();
+  let partList = $state<HTMLOListElement>();
   $effect(() => {
     void panel;
     movedNotice = '';
   });
 
   async function moveUp(position: number): Promise<void> {
-    const next = [...book.chapters];
-    const [moved] = next.splice(position, 1);
+    const moved = selection.parts[position];
     if (!moved) return;
-    next.splice(position - 1, 0, moved);
-    book.chapters = next;
+    change(movePartUp(selection, position));
     movedNotice = `${moved.title}, ahora en la posición ${position}`;
-    // Al reordenar se pierde el foco. La primera parte no tiene botón: el foco va a su fila.
+    // Al reordenar se pierde el foco. El primero no tiene botón de subir: el foco va a su fila.
     await tick();
-    const row = chapterList?.children[position - 1] as HTMLElement | undefined;
-    (row?.querySelector('button') ?? row)?.focus();
+    const row = partList?.children[position - 1];
+    (row?.querySelector<HTMLElement>('.up') ?? row?.querySelector<HTMLElement>('button'))?.focus();
   }
 
   async function make(): Promise<void> {
@@ -107,7 +165,7 @@
     error = '';
     savedPath = null;
     try {
-      files = await backend.compileBookPdfs(spec(), $state.snapshot(book.chapters));
+      files = await backend.compileBookPdfs(spec(), chosen);
       onGo('done');
     } catch (err) {
       error = userMessage(err, 'No se ha podido hacer el libro. Prueba otra vez.');
@@ -197,23 +255,127 @@
         </li>
       {/each}
     </ul>
-  {:else if panel === 'chapters'}
+  {:else if panel === 'recipes'}
     <BackHeader {onBack} />
-    <h1>Orden de las partes</h1>
-    <ol class="rows" bind:this={chapterList}>
-      {#each book.chapters as chapter, i (chapter.title)}
-        <li class="row chapter" tabindex="-1">
-          <span class="row-text">
-            <strong>{i + 1}. {chapter.title}</strong>
-            <small>
-              {chapter.recipe_ids.length === 1 ? '1 receta' : `${chapter.recipe_ids.length} recetas`}
-            </small>
-          </span>
+    <h1>¿Qué recetas van en el libro?</h1>
+    <p class="lead" role="status">
+      {count === total ? `Van todas: ${howMany(total)}.` : `Van ${count} de ${howMany(total)}.`}
+    </p>
+    <button
+      type="button"
+      class="btn-pill btn-neutral main-action"
+      onclick={() =>
+        change(
+          setIncluded(
+            selection,
+            placed.map((item) => item.id),
+            count < total,
+          ),
+        )}
+    >
+      {count < total ? 'Ponerlas todas' : 'Quitarlas todas'}
+    </button>
+    <ul class="rows">
+      {#each placed as item (item.id)}
+        <li>
+          <label class="row">
+            <input
+              type="checkbox"
+              checked={!selection.left_out.includes(item.id)}
+              onchange={(e) => change(setIncluded(selection, [item.id], e.currentTarget.checked))}
+            />
+            <span class="row-text">
+              <strong>{titles.get(item.id)}</strong><small>{item.part.title}</small>
+            </span>
+          </label>
+        </li>
+      {/each}
+    </ul>
+    <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
+      Listo
+    </button>
+  {:else if panel === 'part' && openPart}
+    {const part = $derived(openPart)}
+    <BackHeader {onBack} />
+    <h1>{part.title}</h1>
+    <div class="field">
+      <label for="b-part">Nombre del apartado</label>
+      <input
+        id="b-part"
+        type="text"
+        maxlength="60"
+        aria-describedby="b-part-help"
+        bind:value={partName}
+        oninput={() => change(renamePart(selection, part.id, partName))}
+      />
+      <p id="b-part-help" class="lead">Por ejemplo: «De la abuela» o «Para Navidad».</p>
+    </div>
+    <h2 id="b-part-recipes">Recetas de este apartado</h2>
+    {#if isOthers(part)}
+      <p class="lead">Para mover una receta, abre otro apartado y márcala allí.</p>
+      <ul class="rows" aria-labelledby="b-part-recipes">
+        {#each includedIn(selection, part) as id (id)}
+          <li class="row"><strong>{titles.get(id)}</strong></li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="lead">Marca las que quieras. Si quitas una, pasa a «Otras recetas».</p>
+      <ul class="rows" aria-labelledby="b-part-recipes">
+        {#each choices as id (id)}
+          {const now = $derived(selection.parts.find((other) => other.recipe_ids.includes(id)))}
+          <li>
+            <label class="row">
+              <input
+                type="checkbox"
+                checked={now?.id === part.id}
+                onchange={(e) =>
+                  change(
+                    e.currentTarget.checked
+                      ? putInPart(selection, id, part.id)
+                      : takeOutOfPart(selection, id),
+                  )}
+              />
+              <span class="row-text">
+                <strong>{titles.get(id)}</strong>
+                {#if now && now.id !== part.id}<small>Ahora está en «{now.title}»</small>{/if}
+              </span>
+            </label>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
+      Listo
+    </button>
+    {#if !isOthers(part) || part.recipe_ids.length === 0}
+      <button
+        type="button"
+        class="btn-pill btn-neutral main-action"
+        onclick={() => dropPart(part.id)}
+      >
+        Quitar este apartado
+      </button>
+    {/if}
+  {:else if panel === 'chapters' || panel === 'part'}
+    <BackHeader {onBack} />
+    <h1>Apartados del libro</h1>
+    <p class="lead">Pulsa un apartado para cambiarle el nombre o elegir sus recetas.</p>
+    <ol class="rows" bind:this={partList}>
+      {#each selection.parts as part, i (part.id)}
+        {const inside = $derived(includedIn(selection, part).length)}
+        <li class="part">
+          <button type="button" class="row" onclick={() => showPart(part.id, part.title)}>
+            <span class="row-text">
+              <strong>{i + 1}. {part.title}</strong>
+              <small>{inside === 0 ? 'Sin recetas: no sale en el libro' : howMany(inside)}</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
           {#if i > 0}
             <button
               type="button"
-              class="btn-pill btn-neutral"
-              aria-label="Poner antes «{chapter.title}»"
+              class="btn-pill btn-neutral up"
+              aria-label="Poner antes «{part.title}»"
               onclick={() => void moveUp(i)}
             >
               Poner antes
@@ -223,6 +385,9 @@
       {/each}
     </ol>
     <p class="visually-hidden" role="status">{movedNotice}</p>
+    <button type="button" class="btn-pill btn-neutral main-action" onclick={newPart}>
+      Añadir un apartado
+    </button>
     <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onBack}>
       Listo
     </button>
@@ -257,9 +422,15 @@
       <span>{book.subtitle}</span>
     </div>
     <p class="lead center">
-      Con {count === 1 ? 'tu receta' : `tus ${count} recetas`}, para llevarlo a una imprenta.
+      {#if count === 0 && total > 0}
+        Elige al menos una receta para hacer el libro.
+      {:else if count < total}
+        Con {count} de tus {total} recetas, para llevarlo a una imprenta.
+      {:else}
+        Con {count === 1 ? 'tu receta' : `tus ${count} recetas`}, para llevarlo a una imprenta.
+      {/if}
     </p>
-    {#each book.dpi_warnings as warning (warning.recipe_id)}
+    {#each book.dpi_warnings.filter((w) => !selection.left_out.includes(w.recipe_id)) as warning (warning.recipe_id)}
       <p class="notice">{warning.message_es}</p>
     {/each}
     <button
@@ -272,6 +443,24 @@
       {busy ? 'Haciendo el libro…' : 'Hacer el libro'}
     </button>
     <ul class="rows">
+      <li>
+        <button type="button" class="row" onclick={() => onGo('recipes')}>
+          <span class="row-text">
+            <strong>Recetas del libro</strong>
+            <small>{count === total ? 'Todas' : `${count} de ${total}`}</small>
+          </span>
+          <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+        </button>
+      </li>
+      <li>
+        <button type="button" class="row" onclick={() => onGo('chapters')}>
+          <span class="row-text">
+            <strong>Apartados</strong>
+            <small>{chosen.map((chapter) => chapter.title).join(', ')}</small>
+          </span>
+          <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+        </button>
+      </li>
       <li>
         <button type="button" class="row" onclick={() => onGo('text')}>
           <span class="row-text">
@@ -289,17 +478,6 @@
           <span class="row-arrow"><Icon name="arrow" size={22} /></span>
         </button>
       </li>
-      {#if book.chapters.length > 1}
-        <li>
-          <button type="button" class="row" onclick={() => onGo('chapters')}>
-            <span class="row-text">
-              <strong>Orden de las partes</strong>
-              <small>{book.chapters.map((chapter) => chapter.title).join(', ')}</small>
-            </span>
-            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
-          </button>
-        </li>
-      {/if}
     </ul>
   {/if}
   <p class="visually-hidden" role="status">{busy ? 'Haciendo el libro…' : ''}</p>
@@ -334,22 +512,37 @@
     font-size: 0.85rem;
   }
 
-  /* La separación y el borde claro los pone la regla de `.rows` en bento.css. */
-  .chapter:focus-visible {
-    outline: 3px solid var(--focus-ring);
-  }
-
   .center {
     text-align: center;
   }
 
-  /* Si el nombre de la parte no cabe junto al botón, el botón pasa debajo. */
-  .chapter {
+  /* Si el nombre del apartado no cabe junto al botón, el botón pasa debajo. */
+  .part {
+    display: flex;
     flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
   }
 
-  .chapter .row-text {
+  .part .row {
+    flex: 1 1 12rem;
+    inline-size: auto;
     min-inline-size: min-content;
+  }
+
+  .up {
+    margin: 0.5rem min(1rem, 22px);
+  }
+
+  label.row {
+    cursor: pointer;
+  }
+
+  label.row input {
+    flex: none;
+    inline-size: min(1.6rem, 40px);
+    block-size: min(1.6rem, 40px);
+    accent-color: var(--color-action);
   }
 
   .notice {

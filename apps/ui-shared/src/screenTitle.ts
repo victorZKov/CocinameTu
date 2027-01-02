@@ -9,9 +9,11 @@ const addWays: Record<AddWay, string> = {
 };
 
 const bookPanels = {
+  recipes: 'Recetas del libro',
   text: 'Título y dedicatoria',
   cover: 'La tapa del libro',
-  chapters: 'Orden de las partes',
+  chapters: 'Apartados del libro',
+  part: 'Un apartado del libro',
   done: 'Tu libro está hecho',
 };
 

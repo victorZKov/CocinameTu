@@ -285,9 +285,9 @@ pub fn compile_book_pdfs_with_food_names(
     };
 
     let curated_plan = if let Some(ref custom_outline) = project.custom_outline {
-        let expected_ids: Vec<String> = recipes.iter().map(|r| r.doc.id.clone()).collect();
+        let known_ids: Vec<String> = recipes.iter().map(|r| r.doc.id.clone()).collect();
         custom_outline
-            .validate_against_ids(&expected_ids)
+            .validate_selection(&known_ids)
             .map_err(|e| BookEngineError::InvalidSpecification(e.to_string()))?;
         crate::curation::CuratedBookPlan {
             outline: custom_outline.clone(),

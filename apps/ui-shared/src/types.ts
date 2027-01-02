@@ -127,7 +127,7 @@ export type AppView =
   | { name: 'welcome'; step: number }
   | { name: 'home' }
   | { name: 'recipes' }
-  | { name: 'book'; panel?: 'text' | 'cover' | 'chapters' | 'done' }
+  | { name: 'book'; panel?: 'recipes' | 'text' | 'cover' | 'chapters' | 'part' | 'done' }
   | { name: 'settings'; panel?: 'copy' | 'restore' | 'computer' | 'mailbox' | 'privacy' }
   | { name: 'add'; way?: AddWay; step?: number }
   | { name: 'recipe'; id: string }

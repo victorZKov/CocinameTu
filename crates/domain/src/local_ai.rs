@@ -64,13 +64,27 @@ impl BookOutline {
     /// Verifica que el esquema no esté vacío, que cada capítulo tenga título y que no se haya perdido
     /// ni inventado ningún identificador de receta respecto al catálogo de entrada.
     pub fn validate_against_ids(&self, expected_ids: &[String]) -> Result<(), LocalAiError> {
+        let covered = self.validate_selection(expected_ids)?;
+        if covered != expected_ids.len() {
+            return Err(LocalAiError::SchemaValidationFailed(format!(
+                "cobertura incompleta de recetas en BookOutline: {covered} de {}",
+                expected_ids.len()
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Como `validate_against_ids`, pero admite que falten recetas: la persona elige cuáles pone en
+    /// el libro. Devuelve cuántas ha puesto.
+    pub fn validate_selection(&self, known_ids: &[String]) -> Result<usize, LocalAiError> {
         if self.chapters.is_empty() {
             return Err(LocalAiError::SchemaValidationFailed(
                 "BookOutline sin capítulos".to_string(),
             ));
         }
 
-        let mut seen = Vec::with_capacity(expected_ids.len());
+        let mut seen = Vec::with_capacity(known_ids.len());
         for ch in &self.chapters {
             if ch.title.trim().is_empty() {
                 return Err(LocalAiError::SchemaValidationFailed(
@@ -84,7 +98,7 @@ impl BookOutline {
                 )));
             }
             for id in &ch.recipe_ids {
-                if !expected_ids.contains(id) {
+                if !known_ids.contains(id) {
                     return Err(LocalAiError::SchemaValidationFailed(format!(
                         "id de receta desconocido en capítulo: '{id}'"
                     )));
@@ -98,15 +112,7 @@ impl BookOutline {
             }
         }
 
-        if seen.len() != expected_ids.len() {
-            return Err(LocalAiError::SchemaValidationFailed(format!(
-                "cobertura incompleta de recetas en BookOutline: {} de {}",
-                seen.len(),
-                expected_ids.len()
-            )));
-        }
-
-        Ok(())
+        Ok(seen.len())
     }
 }
 

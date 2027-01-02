@@ -319,6 +319,7 @@ Para consultas como *"cena ligera con pescado o verdura en menos de 25 minutos c
 
 ### 6.5. Confección e Impresión de Libros de Recetas (`crates/book-engine`)
 1. **Selección y Curaduría Local:**
+   * La persona elige qué recetas van en el libro y en qué apartado. Si no cambia nada, van todas en los apartados que propone el motor. `BookOutline::validate_selection` rechaza recetas repetidas o desconocidas y apartados vacíos o sin título.
    * Algoritmo base en Rust agrupa y puntúa recetas según filtros del usuario (autor familiar, valoración, frecuencia de cocinado, equilibrio entre entrantes/principales/postres).
    * Si el dispositivo dispone de LLM local, procesa el índice compacto en lotes de <= 50 títulos (respetando el techo de 4.096 tokens) para proponer títulos de capítulos cálidos y un orden gastronómico coherente, además de normalizar abreviaturas receta por receta sin tocar las notas familiares (`author_note`).
 2. **Preimpresión y Compilación Typst en el Dispositivo:**
