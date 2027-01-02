@@ -546,6 +546,19 @@ html[data-letra='grande'] {
   display: flex;
   flex-direction: column;
   gap: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+/* En `em` de la consulta cuenta la letra del navegador: solo pasa en pantalla estrecha con la
+   letra muy grande. */
+@media (max-width: 12em) {
+  .legal-text {
+    hyphens: auto;
+  }
+}
+
+.legal-text ul {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .legal-text h2 {
