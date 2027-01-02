@@ -105,7 +105,7 @@
       stroke: 0.7pt + border-subtle,
     )[
       #block(breakable: false)[
-        == #recipe.title #label("rec-" + str(recipe.number))
+        #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
         #v(2pt)
         #box(inset: (x: 6pt, y: 2pt), radius: 99pt, fill: tangerine-soft)[
           #text(size: 10pt, weight: "bold", fill: tangerine-ink)[#if recipe.total_minutes > 0 [#recipe.total_minutes min · ]#recipe.servings_base comensales]

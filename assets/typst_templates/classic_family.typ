@@ -124,7 +124,7 @@
 
   #for recipe in chapter.recipes [
     #block(breakable: false)[
-      == #recipe.title #label("rec-" + str(recipe.number))
+      #heading(level: 2)[#recipe.title] #label("rec-" + str(recipe.number))
       #v(2pt)
       #text(size: 10pt, fill: muted)[
         *Raciones:* #recipe.servings_base #if recipe.total_minutes > 0 [· *Tiempo total:* #recipe.total_minutes min ]· *Dificultad:* #recipe.difficulty_es · *Categoría:* #recipe.category_es
