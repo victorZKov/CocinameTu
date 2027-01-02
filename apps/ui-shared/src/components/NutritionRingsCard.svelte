@@ -43,7 +43,7 @@
 
 <section class="bento-card nutrition-bento" aria-labelledby="nutrition-rings-heading">
   <div class="nutri-head">
-    <h3 id="nutrition-rings-heading">Valor nutricional por persona</h3>
+    <h2 id="nutrition-rings-heading">Valor nutricional por persona</h2>
     {#if nutrition}
       <span class="kcal-pill">{Math.round(nutrition.kcal)} calorías</span>
     {/if}
@@ -175,7 +175,7 @@
     gap: 0.5rem;
   }
 
-  .nutri-head h3 {
+  .nutri-head h2 {
     font-size: 1.1rem;
   }
 

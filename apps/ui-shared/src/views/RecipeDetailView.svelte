@@ -137,7 +137,7 @@
 
   {#if item.doc.author_note}
     <aside class="trick">
-      <strong>El truco</strong>
+      <h2>El truco</h2>
       <p>{item.doc.author_note}</p>
     </aside>
   {/if}
@@ -276,6 +276,13 @@
     padding: 1rem 1.1rem;
     border-radius: var(--radius-md);
     background: var(--color-saffron-soft);
+  }
+
+  .trick h2 {
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    letter-spacing: normal;
+    line-height: 1.5;
   }
 
   .lines {

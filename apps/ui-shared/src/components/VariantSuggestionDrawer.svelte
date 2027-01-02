@@ -28,7 +28,7 @@
 
 <section class="bento-card variant-card" aria-labelledby="variant-drawer-title">
   <div>
-    <h3 id="variant-drawer-title">¿Quieres cambiar algo de esta receta?</h3>
+    <h2 id="variant-drawer-title">¿Quieres cambiar algo de esta receta?</h2>
     <p class="variant-sub">
       Elige una opción y te diremos qué ingredientes cambiar. Tu receta original no se toca.
     </p>
@@ -85,7 +85,7 @@
     gap: 0.9rem;
   }
 
-  .variant-card h3 {
+  .variant-card h2 {
     font-size: 1.08rem;
   }
 
