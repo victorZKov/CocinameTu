@@ -149,9 +149,9 @@
           let targets = query(label("rec-" + str(r.number)))
           if targets.len() > 0 {
             let loc = targets.first().location()
-            link(loc)[pág. #loc.page()]
+            link(loc)[#r.title (pág. #loc.page())]
           } else {
-            [#r.number]
+            [#r.title]
           }
         }
       ]
