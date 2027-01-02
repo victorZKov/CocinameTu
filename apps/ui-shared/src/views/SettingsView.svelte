@@ -118,6 +118,18 @@
     return !entry.revoked || entry.revocation_pending;
   }
 
+  /** «el 3 de enero a las 18:20»: es lo único que distingue un ordenador de otro. */
+  function connectedAt(unix: number): string {
+    const date = new Date(unix * 1000);
+    const day = date.toLocaleDateString('es-ES', {
+      day: 'numeric',
+      month: 'long',
+      year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    });
+    const time = date.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    return `el ${day} a las ${time}`;
+  }
+
   function formatSyncSummary(res: SyncPullResult): string {
     const parts: string[] = [];
     if (res.saved_new > 0) {
@@ -517,6 +529,7 @@
           <li class="row">
             <span class="row-text">
               <strong>{computer.device_label}</strong>
+              <small>Conectado {connectedAt(computer.paired_at_unix)}</small>
               {#if computer.revocation_pending}
                 <span>Pendiente de anular</span>
                 <span>
@@ -527,6 +540,9 @@
             <button
               type="button"
               class="btn-pill btn-neutral"
+              aria-label="{computer.revocation_pending
+                ? 'Probar otra vez a desconectar'
+                : 'Desconectar'} el ordenador conectado {connectedAt(computer.paired_at_unix)}"
               onclick={() => void disconnect(computer.channel_id)}
             >
               {computer.revocation_pending ? 'Probar otra vez' : 'Desconectar'}
