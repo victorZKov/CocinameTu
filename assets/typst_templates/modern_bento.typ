@@ -41,6 +41,7 @@
 )
 #set par(justify: true, leading: 0.65em)
 #show heading: set block(sticky: true)
+#show heading: set text(hyphenate: false)
 #show heading.where(level: 3): set text(size: 10pt)
 #show heading.where(level: 3): set block(above: 10pt, below: 6pt)
 #set list(marker: [·], body-indent: 0.35em)
@@ -56,10 +57,10 @@
       stroke: 1pt + border-subtle,
     )[
       #box(inset: (x: 8pt, y: 3pt), radius: 99pt, fill: tangerine-soft)[
-        #text(size: 9pt, weight: "bold", fill: tangerine-ink)[EDICIÓN MERCADO FRESCO POP]
+        #text(size: 9pt, weight: "bold", fill: tangerine-ink)[RECETAS DE LA FAMILIA]
       ]
       #v(10pt)
-      #text(size: 23pt, weight: "bold")[#data.title]
+      #par(justify: false, text(size: 23pt, weight: "bold", hyphenate: false)[#data.title])
       #if data.subtitle != none [
         #v(5pt)
         #text(size: 11.5pt, fill: muted)[#data.subtitle]

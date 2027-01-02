@@ -38,15 +38,7 @@
       #set text(size: 9pt, fill: muted)
       #line(length: 100%, stroke: 0.4pt + border-warm)
       #v(3pt)
-      #if calc.odd(p) [
-        Edición impresa en dispositivo · Sangrado #data.bleed_mm mm
-        #h(1fr)
-        *#p*
-      ] else [
-        *#p*
-        #h(1fr)
-        #data.binding_label
-      ]
+      #align(if calc.odd(p) { right } else { left })[*#p*]
     ]
   },
 )
@@ -59,6 +51,7 @@
 )
 #set par(justify: true, leading: 0.68em)
 #show heading: set block(sticky: true)
+#show heading: set text(hyphenate: false)
 #show heading.where(level: 3): set text(size: 10.5pt)
 #show heading.where(level: 3): set block(above: 0pt, below: 7pt)
 #set list(marker: [•], body-indent: 0.35em)
@@ -74,9 +67,9 @@
       radius: 8pt,
       fill: card-bg,
     )[
-      #text(size: 9pt, tracking: 1.5pt, fill: accent-ink, weight: "bold")[EDICIÓN FAMILIAR DE IMPRENTA]
+      #text(size: 9pt, tracking: 1.5pt, fill: accent-ink, weight: "bold")[RECETAS DE LA FAMILIA]
       #v(10pt)
-      #text(size: 24pt, weight: "bold", fill: ink)[#data.title]
+      #par(justify: false, text(size: 24pt, weight: "bold", fill: ink, hyphenate: false)[#data.title])
       #if data.subtitle != none [
         #v(6pt)
         #text(size: 12.5pt, style: "italic", fill: muted)[#data.subtitle]
@@ -89,7 +82,7 @@
       ]
       #v(18pt)
       #text(size: 9pt, fill: muted)[
-        #data.total_recipes recetas · #data.binding_label · Formato #data.trim_label
+        #data.total_recipes #if data.total_recipes == 1 [receta] else [recetas]
       ]
     ]
   ]
@@ -98,8 +91,6 @@
 // 2. TABLA DE CONTENIDOS GENERAL
 #page[
   #text(size: 18pt, weight: "bold", fill: ink)[Índice General]
-  #v(4pt)
-  #text(size: 9.5pt, fill: muted)[Capítulos curados y numeración automática de imprenta]
   #v(10pt)
   #outline(title: none, indent: 1.2em, depth: 2)
 ]
@@ -165,7 +156,8 @@
     ]
 
     #grid(
-      columns: (38%, 62%),
+      // Fracciones y no porcentajes: la separación se descuenta antes de repartir el ancho.
+      columns: (38fr, 62fr),
       gutter: 11pt,
       block(
         width: 100%,

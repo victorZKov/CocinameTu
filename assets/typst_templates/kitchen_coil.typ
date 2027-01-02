@@ -24,7 +24,7 @@
     let p = counter(page).get().first()
     if p > 1 [
       #set text(size: 9pt, weight: "bold", fill: muted)
-      Edición Espiral de Encimera #h(1fr) Pág. #p
+      #data.title #h(1fr) Pág. #p
     ]
   },
 )
@@ -37,6 +37,7 @@
 )
 #set par(justify: false, leading: 0.72em)
 #show heading: set block(sticky: true)
+#show heading: set text(hyphenate: false)
 #show heading.where(level: 3): set text(size: 11pt)
 #show heading.where(level: 3): set block(above: 12pt, below: 7pt)
 #set list(marker: [•], body-indent: 0.35em)
@@ -44,9 +45,9 @@
 
 #page(footer: none)[
   #align(left + horizon)[
-    #text(size: 10pt, weight: "bold", fill: tangerine-ink)[CUADERNO ESPIRAL DE COCINA]
+    #text(size: 10pt, weight: "bold", fill: tangerine-ink)[CUADERNO DE COCINA]
     #v(8pt)
-    #text(size: 25pt, weight: "bold")[#data.title]
+    #text(size: 25pt, weight: "bold", hyphenate: false)[#data.title]
     #if data.subtitle != none [
       #v(6pt)
       #text(size: 12pt, fill: muted)[#data.subtitle]
