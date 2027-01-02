@@ -82,6 +82,8 @@
     position: fixed;
     inset: 4.6rem max(1rem, calc((100vw - 1080px) / 2)) auto auto;
     inline-size: min(20rem, calc(100vw - 2rem));
+    max-block-size: calc(100dvh - 5.6rem);
+    overflow-y: auto;
     margin: 0;
     padding: 0.4rem;
     border: 1px solid var(--border-subtle);
