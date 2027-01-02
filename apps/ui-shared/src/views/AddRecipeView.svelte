@@ -4,6 +4,7 @@
   import PeopleStepper from '../components/PeopleStepper.svelte';
   import RecipeFields from '../components/RecipeFields.svelte';
   import VoiceButton from '../components/VoiceButton.svelte';
+  import { focusHeading } from '../focusHeading.js';
   import { photoToJpeg } from '../photo.js';
   import type {
     AddWay,
@@ -74,6 +75,16 @@
     error = '';
     draft = null;
     window.scrollTo(0, 0);
+  });
+
+  let root = $state<HTMLElement>();
+  let shownKey: string | undefined;
+
+  // Al cambiar de pregunta, o al aparecer la revisión. El dictado lo hace en su propio componente.
+  $effect(() => {
+    const key = `${way}:${step}:${draft !== null}`;
+    if (shownKey !== undefined && shownKey !== key && way !== 'speak') void focusHeading(root);
+    shownKey = key;
   });
 
   let canContinue = $derived(
@@ -173,7 +184,7 @@
   }
 </script>
 
-<div class="page">
+<div class="page" bind:this={root}>
   <BackHeader {onBack} />
 
   {#if way === undefined}
@@ -268,11 +279,11 @@
     <form class="page" novalidate onsubmit={submit}>
       {#if way === 'write'}
         {#if step < WRITE_STEPS}
-          <p class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
+          <p id="w-count" class="lead">Paso {step + 1} de {WRITE_STEPS}</p>
         {/if}
         {#if step === 0}
           <div class="field">
-            <h1><label for="w-title">¿Cómo se llama el plato?</label></h1>
+            <h1 aria-describedby="w-count"><label for="w-title">¿Cómo se llama el plato?</label></h1>
             <input
               id="w-title"
               type="text"
@@ -296,11 +307,11 @@
             {/if}
           </div>
         {:else if step === 1}
-          <h1>¿Para cuántas personas es?</h1>
+          <h1 aria-describedby="w-count">¿Para cuántas personas es?</h1>
           <PeopleStepper value={written.servings} onChange={(n) => (written.servings = n)} />
         {:else if step === 2}
           <div class="field">
-            <h1><label for="w-ing">¿Qué ingredientes lleva?</label></h1>
+            <h1 aria-describedby="w-count"><label for="w-ing">¿Qué ingredientes lleva?</label></h1>
             <p id="w-ing-help" class="lead">Escribe uno en cada línea.</p>
             <textarea
               id="w-ing"
@@ -326,7 +337,7 @@
           </div>
         {:else if step === 3}
           <div class="field">
-            <h1><label for="w-steps">¿Cómo se hace?</label></h1>
+            <h1 aria-describedby="w-count"><label for="w-steps">¿Cómo se hace?</label></h1>
             <p id="w-steps-help" class="lead">Escribe un paso en cada línea.</p>
             <textarea
               id="w-steps"
@@ -351,7 +362,7 @@
           </div>
         {:else if step === 4}
           <div class="field">
-            <h1><label for="w-note">¿Tiene algún truco?</label></h1>
+            <h1 aria-describedby="w-count"><label for="w-note">¿Tiene algún truco?</label></h1>
             <p id="w-note-help" class="lead">Si no tiene, sigue sin más.</p>
             <textarea id="w-note" aria-describedby="w-note-help" rows="3" bind:value={written.note}></textarea>
             {#if voice}

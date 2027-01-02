@@ -3,6 +3,7 @@
   import PeopleStepper from '../components/PeopleStepper.svelte';
   import RecipeFields from '../components/RecipeFields.svelte';
   import VoiceButton from '../components/VoiceButton.svelte';
+  import { focusHeading } from '../focusHeading.js';
   import type {
     Dictation,
     DictationDraft,
@@ -88,6 +89,17 @@
     void step;
     error = '';
     window.scrollTo(0, 0);
+  });
+
+  let root = $state<HTMLElement>();
+  let shownKey: string | undefined;
+
+  // Cada pregunta nueva, cuando ya se sabe si había una receta a medias.
+  $effect(() => {
+    if (looking) return;
+    const key = `${step}:${step === 0 && draft !== null}`;
+    if (shownKey !== key) void focusHeading(root);
+    shownKey = key;
   });
 
   $effect(() => {
@@ -183,144 +195,146 @@
   });
 </script>
 
-{#if looking}
-  <p class="lead" role="status">Un momento…</p>
-{:else if draft && step === 0}
-  <h1>Tienes una receta a medias</h1>
-  <blockquote>{draft.said}</blockquote>
-  <button
-    type="button"
-    class="btn-pill btn-primary-tangerine main-action"
-    onclick={continueDraft}
-  >
-    Seguir con ella
-  </button>
-  <button type="button" class="btn-pill btn-neutral wide" onclick={startAgain}>
-    Borrarla y empezar otra
-  </button>
-{:else}
-  <form class="page" novalidate onsubmit={submit}>
-    {#if question}
-      {#key step}
-        <p class="lead">Pregunta {step + 1} de {questions.length}</p>
-        <div class="field">
-          <h1><label for="d-answer">{question.ask}</label></h1>
-          <p id="d-example" class="lead">{question.example}</p>
-        </div>
+<div class="page" bind:this={root}>
+  {#if looking}
+    <p class="lead" role="status">Un momento…</p>
+  {:else if draft && step === 0}
+    <h1>Tienes una receta a medias</h1>
+    <blockquote>{draft.said}</blockquote>
+    <button
+      type="button"
+      class="btn-pill btn-primary-tangerine main-action"
+      onclick={continueDraft}
+    >
+      Seguir con ella
+    </button>
+    <button type="button" class="btn-pill btn-neutral wide" onclick={startAgain}>
+      Borrarla y empezar otra
+    </button>
+  {:else}
+    <form class="page" novalidate onsubmit={submit}>
+      {#if question}
+        {#key step}
+          <p id="d-count" class="lead">Pregunta {step + 1} de {questions.length}</p>
+          <div class="field">
+            <h1 aria-describedby="d-count"><label for="d-answer">{question.ask}</label></h1>
+            <p id="d-example" class="lead">{question.example}</p>
+          </div>
+          <VoiceButton
+            {voice}
+            big
+            section={question.section}
+            label={fields[question.field] ? 'Añadir más' : 'Hablar'}
+            value={fields[question.field]}
+            onChange={(text) => (fields[question.field] = text)}
+            onServings={setServings}
+            onHeard={(text, confidence) => keep(question.section, text, confidence)}
+            bind:busy={listening}
+          />
+          {#if fields[question.field] && !listening}
+            <div class="field">
+              <p id="d-fix" class="lead">Si algo está mal, tócalo y corrígelo.</p>
+              <textarea
+                id="d-answer"
+                required
+                aria-describedby="d-example d-fix"
+                rows={question.rows}
+                bind:value={fields[question.field]}
+              ></textarea>
+            </div>
+            {#if step === 1}
+              <PeopleStepper value={fields.servings} onChange={setServings} />
+            {/if}
+            <button
+              type="button"
+              class="btn-pill btn-plain wide"
+              onclick={() => forget(question.section, question.field)}
+            >
+              Borrar y decirlo otra vez
+            </button>
+          {/if}
+        {/key}
+      {:else if step === FREE}
+        <h1><label for="d-told">Cuéntala como quieras</label></h1>
+        <p id="d-told-help" class="lead">Di cómo se llama, qué lleva y cómo se hace. Nosotros la ordenamos.</p>
         <VoiceButton
           {voice}
           big
-          section={question.section}
-          label={fields[question.field] ? 'Añadir más' : 'Hablar'}
-          value={fields[question.field]}
-          onChange={(text) => (fields[question.field] = text)}
-          onServings={setServings}
-          onHeard={(text, confidence) => keep(question.section, text, confidence)}
+          section="free"
+          label={told ? 'Añadir más' : 'Hablar'}
+          value={told}
+          onChange={(text) => (told = text)}
+          onHeard={(text, confidence) => keep('free', text, confidence)}
           bind:busy={listening}
         />
-        {#if fields[question.field] && !listening}
+        {#if told && !listening}
           <div class="field">
-            <p id="d-fix" class="lead">Si algo está mal, tócalo y corrígelo.</p>
             <textarea
-              id="d-answer"
+              id="d-told"
               required
-              aria-describedby="d-example d-fix"
-              rows={question.rows}
-              bind:value={fields[question.field]}
+              aria-describedby="d-told-help"
+              rows="8"
+              bind:value={told}
             ></textarea>
           </div>
-          {#if step === 1}
-            <PeopleStepper value={fields.servings} onChange={setServings} />
+        {/if}
+      {:else}
+        <h1>¿Está bien?</h1>
+        {#if marks.length > 0}
+          <section class="missing" aria-labelledby="missing-title">
+            <h2 id="missing-title">Nos falta saber</h2>
+            <ul>
+              {#each marks as mark, index (index)}<li>{mark.question}</li>{/each}
+            </ul>
+            <p>Si no lo sabes, guárdala igual.</p>
+          </section>
+        {/if}
+        <RecipeFields
+          bind:this={form}
+          {backend}
+          {voice}
+          fresh
+          bind:fields
+          bind:dictating
+          onServings={() => (servingsSaid = true)}
+        />
+        {#if said.length > 0}
+          <details>
+            <summary>Ver lo que dije</summary>
+            <p>{said.join(' ')}</p>
+          </details>
+        {/if}
+      {/if}
+
+      {#if error}<p class="error-text" role="alert">{error}</p>{/if}
+
+      {#if !listening && !canContinue && step !== REVIEW}
+        <p class="lead">{question ? question.need : 'Cuenta la receta para seguir.'}</p>
+      {/if}
+
+      {#if !listening && (canContinue || step === REVIEW)}
+        <button
+          type="submit"
+          class="btn-pill btn-primary-tangerine main-action"
+          disabled={saving || busy || !canContinue}
+        >
+          {#if saving}
+            Un momento…
+          {:else if step === REVIEW}
+            Guardar la receta
+          {:else}
+            Siguiente
           {/if}
-          <button
-            type="button"
-            class="btn-pill btn-plain wide"
-            onclick={() => forget(question.section, question.field)}
-          >
-            Borrar y decirlo otra vez
-          </button>
-        {/if}
-      {/key}
-    {:else if step === FREE}
-      <h1><label for="d-told">Cuéntala como quieras</label></h1>
-      <p id="d-told-help" class="lead">Di cómo se llama, qué lleva y cómo se hace. Nosotros la ordenamos.</p>
-      <VoiceButton
-        {voice}
-        big
-        section="free"
-        label={told ? 'Añadir más' : 'Hablar'}
-        value={told}
-        onChange={(text) => (told = text)}
-        onHeard={(text, confidence) => keep('free', text, confidence)}
-        bind:busy={listening}
-      />
-      {#if told && !listening}
-        <div class="field">
-          <textarea
-            id="d-told"
-            required
-            aria-describedby="d-told-help"
-            rows="8"
-            bind:value={told}
-          ></textarea>
-        </div>
+        </button>
       {/if}
-    {:else}
-      <h1>¿Está bien?</h1>
-      {#if marks.length > 0}
-        <section class="missing" aria-labelledby="missing-title">
-          <h2 id="missing-title">Nos falta saber</h2>
-          <ul>
-            {#each marks as mark, index (index)}<li>{mark.question}</li>{/each}
-          </ul>
-          <p>Si no lo sabes, guárdala igual.</p>
-        </section>
+      {#if step === 0 && !listening && !fields.title}
+        <button type="button" class="btn-pill btn-plain wide" onclick={() => onGo(FREE)}>
+          Prefiero contarla toda seguida
+        </button>
       {/if}
-      <RecipeFields
-        bind:this={form}
-        {backend}
-        {voice}
-        fresh
-        bind:fields
-        bind:dictating
-        onServings={() => (servingsSaid = true)}
-      />
-      {#if said.length > 0}
-        <details>
-          <summary>Ver lo que dije</summary>
-          <p>{said.join(' ')}</p>
-        </details>
-      {/if}
-    {/if}
-
-    {#if error}<p class="error-text" role="alert">{error}</p>{/if}
-
-    {#if !listening && !canContinue && step !== REVIEW}
-      <p class="lead">{question ? question.need : 'Cuenta la receta para seguir.'}</p>
-    {/if}
-
-    {#if !listening && (canContinue || step === REVIEW)}
-      <button
-        type="submit"
-        class="btn-pill btn-primary-tangerine main-action"
-        disabled={saving || busy || !canContinue}
-      >
-        {#if saving}
-          Un momento…
-        {:else if step === REVIEW}
-          Guardar la receta
-        {:else}
-          Siguiente
-        {/if}
-      </button>
-    {/if}
-    {#if step === 0 && !listening && !fields.title}
-      <button type="button" class="btn-pill btn-plain wide" onclick={() => onGo(FREE)}>
-        Prefiero contarla toda seguida
-      </button>
-    {/if}
-  </form>
-{/if}
+    </form>
+  {/if}
+</div>
 
 <style>
   blockquote {

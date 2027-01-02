@@ -1,6 +1,7 @@
 <script lang="ts">
   import BackHeader from '../components/BackHeader.svelte';
   import Icon from '../components/Icon.svelte';
+  import { focusHeading } from '../focusHeading.js';
   import { readSenderName, saveSenderName } from '../senderName.js';
   import { applyLargeText, readLargeText } from '../textSize.js';
   import type { RecetarioBackend, SetupState } from '../types.js';
@@ -36,6 +37,14 @@
     error = '';
   });
 
+  let root = $state<HTMLElement>();
+  let shownStep: number | undefined;
+
+  $effect(() => {
+    if (shownStep !== undefined && shownStep !== step) void focusHeading(root);
+    shownStep = step;
+  });
+
   // En la última pantalla ya está todo contestado: si se cierra aquí, el asistente no se repite.
   // Si no se puede guardar ahora, se vuelve a intentar al pulsar uno de los botones.
   $effect(() => {
@@ -62,7 +71,7 @@
   }
 </script>
 
-<div class="page welcome">
+<div class="page welcome" bind:this={root}>
   {#if step > 0}<BackHeader {onBack} />{/if}
 
   {#if page === 'hello'}
