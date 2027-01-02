@@ -187,6 +187,10 @@ fn event_payloads_have_the_fields_of_the_contract() {
         json!({ "session_id": "s1", "state": "paused" })
     );
     assert_eq!(
+        payload_json(&SpeechEvent::paused_by_silence("s1")),
+        json!({ "session_id": "s1", "state": "paused", "reason": "silence" })
+    );
+    assert_eq!(
         payload_json(&SpeechEvent::state("s1", SpeechSessionState::Stopped)),
         json!({ "session_id": "s1", "state": "stopped" })
     );
@@ -302,7 +306,7 @@ fn every_error_maps_to_an_event_code() {
 
 #[test]
 fn timing_limits_are_the_ones_in_the_contract() {
-    // Unos 8 segundos sin habla antes de soltar el micrófono; como mucho 10 niveles por segundo.
-    assert_eq!(SILENCE_PAUSE_MS, 8_000);
+    // Unos 20 segundos sin habla antes de soltar el micrófono; como mucho 10 niveles por segundo.
+    assert_eq!(SILENCE_PAUSE_MS, 20_000);
     assert_eq!(LEVEL_MIN_INTERVAL_MS, 100);
 }

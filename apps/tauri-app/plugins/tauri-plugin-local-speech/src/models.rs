@@ -123,6 +123,14 @@ pub enum SpeechSessionState {
     Stopped,
 }
 
+/// Por qué se ha pausado la sesión, cuando la interfaz tiene que explicarlo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechPauseReason {
+    /// Nadie ha hablado durante [`crate::SILENCE_PAUSE_MS`].
+    Silence,
+}
+
 /// Carga del evento `local-speech://partial`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeechPartialPayload {
@@ -162,6 +170,9 @@ pub struct SpeechErrorPayload {
 pub struct SpeechStatePayload {
     pub session_id: String,
     pub state: SpeechSessionState,
+    /// Solo va en la pausa por silencio: las interrupciones ya envían su propio aviso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SpeechPauseReason>,
 }
 
 /// Evento que el plugin emite a la webview.
@@ -214,6 +225,15 @@ impl SpeechEvent {
         Self::State(SpeechStatePayload {
             session_id: session_id.into(),
             state,
+            reason: None,
+        })
+    }
+
+    pub fn paused_by_silence(session_id: impl Into<String>) -> Self {
+        Self::State(SpeechStatePayload {
+            session_id: session_id.into(),
+            state: SpeechSessionState::Paused,
+            reason: Some(SpeechPauseReason::Silence),
         })
     }
 

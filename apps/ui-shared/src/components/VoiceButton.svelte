@@ -47,6 +47,7 @@
   let error = $state('');
   let previous = $state<string | null>(null);
   let added = $state(false);
+  let silent = $state(false);
   let session: DictationSession | null = null;
   let turn = 0;
   let root = $state<HTMLDivElement>();
@@ -59,6 +60,10 @@
   let heard = $derived([...done, partial].filter(Boolean).join(' '));
   let open = $derived(phase !== 'idle' && phase !== 'download' && phase !== 'downloading');
 
+  let pauseText = $derived(
+    silent ? 'He dejado de escuchar porque había silencio. Pulsa Seguir hablando.' : 'En pausa',
+  );
+
   // Lo que anuncia el lector de pantalla. Los parciales no entran.
   let announcement = $derived.by(() => {
     switch (phase) {
@@ -69,7 +74,7 @@
       case 'listening':
         return 'Te escucho…';
       case 'paused':
-        return 'En pausa';
+        return pauseText;
       case 'closing':
         return 'Escribiendo lo que has dicho…';
       case 'idle':
@@ -148,10 +153,13 @@
         onLevel: (next) => {
           if (mine === turn) level = next;
         },
-        onState: (state) => {
+        onState: (state, reason) => {
           if (mine !== turn) return;
           if (state === 'stopped') void write(mine);
-          else phase = state;
+          else {
+            silent = reason === 'silence';
+            phase = state;
+          }
         },
         onError: (message) => {
           if (mine === turn) error = message;
@@ -271,7 +279,7 @@
         {:else if phase === 'listening'}
           Te escucho…
         {:else if phase === 'paused'}
-          En pausa
+          {pauseText}
         {:else}
           Escribiendo lo que has dicho…
         {/if}

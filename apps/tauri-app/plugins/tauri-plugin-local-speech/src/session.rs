@@ -15,7 +15,7 @@ use crate::models::{
 };
 
 /// Tiempo sin habla tras el cual se suelta el micrófono y la sesión queda en pausa.
-pub const SILENCE_PAUSE_MS: u64 = 8_000;
+pub const SILENCE_PAUSE_MS: u64 = 20_000;
 
 /// Separación mínima entre dos eventos de nivel de sonido: como mucho 10 por segundo.
 pub const LEVEL_MIN_INTERVAL_MS: u64 = 100;
@@ -385,7 +385,7 @@ impl<D: RecognitionDriver> SessionController<D> {
         let final_text = self.driver.close(!capture.pending_partial.is_empty());
         flush_pending(&session.id, capture, final_text, emit);
         session.phase = Phase::Paused;
-        emit(SpeechEvent::state(&session.id, SpeechSessionState::Paused));
+        emit(SpeechEvent::paused_by_silence(&session.id));
     }
 
     /// Una llamada u otra aplicación cortó el audio: se conserva lo reconocido y la sesión queda en pausa.

@@ -41,10 +41,13 @@ async function openSession(listener: DictationListener): Promise<DictationSessio
       ),
       on<{ level: number }>('level', ({ level }) => listener.onLevel(level)),
       on<{ message: string }>('error', ({ message }) => listener.onError(message)),
-      on<{ state: 'listening' | 'paused' | 'stopped' }>('state', ({ state }) => {
-        if (state === 'stopped') close();
-        listener.onState(state);
-      }),
+      on<{ state: 'listening' | 'paused' | 'stopped'; reason?: 'silence' }>(
+        'state',
+        ({ state, reason }) => {
+          if (state === 'stopped') close();
+          listener.onState(state, reason);
+        },
+      ),
     ]);
     await begin();
   } catch (err) {

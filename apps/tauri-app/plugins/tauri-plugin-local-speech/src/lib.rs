@@ -29,8 +29,8 @@ pub use mobile::LocalSpeech;
 pub use models::{
     LocalSpeechError, SpeechAvailability, SpeechEngineKind, SpeechErrorCode, SpeechErrorPayload,
     SpeechEvent, SpeechFinalSegmentPayload, SpeechLevelPayload, SpeechPartialPayload,
-    SpeechSessionState, SpeechStartRequest, SpeechStatePayload, SpeechStatus, EVENT_ERROR,
-    EVENT_FINAL_SEGMENT, EVENT_LEVEL, EVENT_PARTIAL, EVENT_STATE,
+    SpeechPauseReason, SpeechSessionState, SpeechStartRequest, SpeechStatePayload, SpeechStatus,
+    EVENT_ERROR, EVENT_FINAL_SEGMENT, EVENT_LEVEL, EVENT_PARTIAL, EVENT_STATE,
 };
 pub use session::{LEVEL_MIN_INTERVAL_MS, SILENCE_PAUSE_MS};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

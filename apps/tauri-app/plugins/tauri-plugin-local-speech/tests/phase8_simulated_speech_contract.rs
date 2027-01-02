@@ -27,6 +27,10 @@ fn paused(session_id: &str) -> SpeechEvent {
     SpeechEvent::state(session_id, SpeechSessionState::Paused)
 }
 
+fn paused_by_silence(session_id: &str) -> SpeechEvent {
+    SpeechEvent::paused_by_silence(session_id)
+}
+
 fn stopped(session_id: &str) -> SpeechEvent {
     SpeechEvent::state(session_id, SpeechSessionState::Stopped)
 }
@@ -570,7 +574,7 @@ fn system_cut_after_a_final_result_does_not_repeat_the_text() {
 }
 
 #[test]
-fn eight_seconds_without_speech_release_the_microphone_and_pause() {
+fn twenty_seconds_without_speech_release_the_microphone_and_pause() {
     let engine = SimulatedSpeechEngine::new(
         SimulatedScenario::available().with_steps([SimulatedStep::final_text("sal", Some(0.7))]),
     );
@@ -583,7 +587,10 @@ fn eight_seconds_without_speech_release_the_microphone_and_pause() {
     assert!(engine.microphone_open().expect("mic"));
 
     engine.advance(100).expect("advance");
-    assert_eq!(engine.events().expect("events"), vec![paused(SESSION)]);
+    assert_eq!(
+        engine.events().expect("events"),
+        vec![paused_by_silence(SESSION)]
+    );
     assert!(!engine.microphone_open().expect("mic"));
 }
 
@@ -591,21 +598,21 @@ fn eight_seconds_without_speech_release_the_microphone_and_pause() {
 fn silence_pauses_and_start_with_the_same_session_resumes_without_losing_text() {
     let engine = SimulatedSpeechEngine::new(SimulatedScenario::available().with_steps([
         SimulatedStep::partial("un kilo de patatas"),
-        SimulatedStep::wait(9_000),
+        SimulatedStep::wait(21_000),
         SimulatedStep::partial("y una cebolla"),
         SimulatedStep::final_text("y una cebolla grande", Some(0.8)),
     ]));
     engine.start(&request(SESSION)).expect("start");
     engine.run_script().expect("script");
 
-    // A los 8 segundos sin texto nuevo se suelta el micrófono. El provisional no se pierde.
+    // A los 20 segundos sin texto nuevo se suelta el micrófono. El provisional no se pierde.
     assert_eq!(
         engine.take_events().expect("events"),
         vec![
             listening(SESSION),
             partial("un kilo de patatas"),
             final_segment("un kilo de patatas", None),
-            paused(SESSION),
+            paused_by_silence(SESSION),
         ]
     );
     assert!(!engine.microphone_open().expect("mic"));
@@ -632,12 +639,12 @@ fn silence_pauses_and_start_with_the_same_session_resumes_without_losing_text() 
 }
 
 #[test]
-fn system_cut_during_silence_chains_first_and_pauses_at_eight_seconds() {
+fn system_cut_during_silence_chains_first_and_pauses_at_twenty_seconds() {
     let engine = SimulatedSpeechEngine::new(SimulatedScenario::available().with_steps([
-        SimulatedStep::wait(5_000),
-        // El sistema cierra por silencio a los 5 segundos: todavía no toca soltar el micrófono.
+        SimulatedStep::wait(12_000),
+        // El sistema cierra por silencio a los 12 segundos: todavía no toca soltar el micrófono.
         SimulatedStep::EndRecognitionRun,
-        SimulatedStep::wait(5_000),
+        SimulatedStep::wait(12_000),
         SimulatedStep::partial("ya estoy"),
     ]));
     engine.start(&request(SESSION)).expect("start");
@@ -645,7 +652,7 @@ fn system_cut_during_silence_chains_first_and_pauses_at_eight_seconds() {
 
     assert_eq!(
         engine.events().expect("events"),
-        vec![listening(SESSION), paused(SESSION)]
+        vec![listening(SESSION), paused_by_silence(SESSION)]
     );
     assert_eq!(engine.recognition_runs().expect("runs"), 2);
     assert!(!engine.microphone_open().expect("mic"));
@@ -665,7 +672,11 @@ fn a_paused_session_can_be_stopped_or_cancelled() {
         }
         assert_eq!(
             engine.events().expect("events"),
-            vec![listening(SESSION), paused(SESSION), stopped(SESSION)]
+            vec![
+                listening(SESSION),
+                paused_by_silence(SESSION),
+                stopped(SESSION)
+            ]
         );
     }
 }

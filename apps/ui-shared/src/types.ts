@@ -45,7 +45,8 @@ export interface DictationListener {
   onFinal(text: string, confidence: number | null): void;
   /** Volumen de la voz, de 0 a 1. */
   onLevel(level: number): void;
-  onState(state: 'listening' | 'paused' | 'stopped'): void;
+  /** `silence` solo llega cuando la pausa es porque nadie hablaba. */
+  onState(state: 'listening' | 'paused' | 'stopped', reason?: 'silence'): void;
   /** Frase lista para enseñar. */
   onError(message: string): void;
 }
