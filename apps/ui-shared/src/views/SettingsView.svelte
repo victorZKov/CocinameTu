@@ -491,9 +491,7 @@
         >
           {syncing ? 'Comprobando cambios…' : 'Traer cambios del ordenador'}
         </button>
-        {#if syncStatus}
-          <p role="status">{syncStatus}</p>
-        {/if}
+        <p class={{ 'visually-hidden': !syncStatus }} role="status">{syncStatus}</p>
       {/if}
       <ul class="rows">
         {#each computers as computer (computer.channel_id)}

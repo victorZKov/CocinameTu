@@ -151,9 +151,7 @@
   </button>
 </form>
 
-{#if emptyBoxNotice}
-  <p role="status">{emptyBoxNotice}</p>
-{/if}
+<p class={{ 'visually-hidden': !emptyBoxNotice }} role="status">{emptyBoxNotice}</p>
 
 {#if mailboxes.length > 0}
   <h2>Tus buzones familiares</h2>

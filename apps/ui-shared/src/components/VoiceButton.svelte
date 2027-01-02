@@ -46,11 +46,32 @@
   let level = $state(0);
   let error = $state('');
   let previous = $state<string | null>(null);
+  let added = $state(false);
   let session: DictationSession | null = null;
   let turn = 0;
 
   let heard = $derived([...done, partial].filter(Boolean).join(' '));
   let open = $derived(phase !== 'idle' && phase !== 'download' && phase !== 'downloading');
+
+  // Lo que anuncia el lector de pantalla. Los parciales no entran.
+  let announcement = $derived.by(() => {
+    switch (phase) {
+      case 'download':
+        return 'Para dictar hay que descargar el español.';
+      case 'downloading':
+        return 'Descargando… puede tardar';
+      case 'listening':
+        return 'Te escucho…';
+      case 'paused':
+        return 'En pausa';
+      case 'closing':
+        return 'Escribiendo lo que has dicho…';
+      case 'idle':
+        return added ? 'Texto añadido' : '';
+      default:
+        return '';
+    }
+  });
 
   $effect(() => {
     busy = open;
@@ -86,6 +107,7 @@
     phase = 'starting';
     error = '';
     previous = null;
+    added = false;
     done = [];
     partial = '';
     try {
@@ -167,6 +189,7 @@
       if (tidy.text) {
         const before = value.trimEnd();
         previous = value;
+        added = true;
         // El nombre se cambia entero; en lo demás se añade a lo que ya había.
         onChange(section === 'title' || !before ? tidy.text : `${before}\n${tidy.text}`);
       }
@@ -201,10 +224,12 @@
     if (previous === null) return;
     onChange(previous);
     previous = null;
+    added = false;
   }
 </script>
 
 <div class={['voice', { big }]} bind:this={root}>
+  <p class="visually-hidden" role="status">{announcement}</p>
   {#if phase === 'download' || phase === 'downloading'}
     <div class="panel">
       <p>Para dictar, el móvil necesita descargar el español. Hace falta internet solo esta vez.</p>
@@ -219,7 +244,7 @@
     </div>
   {:else if open}
     <div class="panel">
-      <p class="state" role="status">
+      <p class="state">
         <span class={['dot', { on: phase === 'listening' }]} style:--level={level}></span>
         {#if phase === 'starting'}
           Un momento…
