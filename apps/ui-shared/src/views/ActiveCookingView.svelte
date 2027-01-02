@@ -25,7 +25,10 @@
   // -1: lo que hace falta tener a mano. Después, los pasos. Al final, la despedida.
   let index = $state(-1);
   let clocks = $state<Record<number, Clock>>({});
-  let ringing = $state<number | null>(null);
+  // Pasos cuyo tiempo ha terminado y que la persona aún no ha dado por vistos. El sonido para
+  // solo; el aviso se queda.
+  let expired = $state<number[]>([]);
+  let sounding = $state(false);
   let cookedBusy = $state(false);
   let cookedMarked = $state(false);
   /** Encabezado de la pantalla que se ve: recibe el foco al entrar y al cambiar de paso. */
@@ -43,6 +46,12 @@
       .filter((entry) => entry.endsAt !== null && entry.number !== step?.step_number),
   );
 
+  let expiredSteps = $derived(
+    expired.length === 1
+      ? `del paso ${expired[0]}`
+      : `de los pasos ${expired.slice(0, -1).join(', ')} y ${expired.at(-1)}`,
+  );
+
   $effect(() => {
     const initial: Record<number, Clock> = {};
     for (const entry of recipe.steps) {
@@ -57,6 +66,7 @@
     clocks = initial;
     index = -1;
     cookedMarked = false;
+    expired = [];
   });
 
   $effect(() => {
@@ -75,8 +85,10 @@
       if (left !== value.left) value.left = left;
       if (left === 0) {
         value.endsAt = null;
-        ringing = Number(key);
-        startAlarm(() => (ringing = null));
+        const number = Number(key);
+        if (!expired.includes(number)) expired = [...expired, number].sort((a, b) => a - b);
+        sounding = true;
+        startAlarm(() => (sounding = false));
       }
     }
   }
@@ -102,6 +114,11 @@
       return;
     }
     prepareAlarm();
+    const number = step?.step_number;
+    if (number !== undefined && expired.includes(number)) {
+      expired = expired.filter((entry) => entry !== number);
+      if (expired.length === 0) stopAlarm();
+    }
     if (clock.left <= 0) clock.left = clock.total;
     clock.endsAt = Date.now() + clock.left * 1000;
   }
@@ -116,9 +133,11 @@
     announcement = `Quedan ${spokenTime(clock.left)}`;
   }
 
-  function silence(): void {
+  function closeAlarm(): void {
     stopAlarm();
-    ringing = null;
+    expired = [];
+    // El botón desaparece con el aviso.
+    void focusHeading();
   }
 
   function show(seconds: number): string {
@@ -184,14 +203,16 @@
     <button type="button" class="btn-pill btn-neutral" onclick={onExit}>Salir</button>
   </header>
 
-  {#if ringing !== null}
-    <div class="ringing" role="alert">
-      <strong>¡Ya ha pasado el tiempo del paso {ringing}!</strong>
-      <button type="button" class="btn-pill btn-neutral main-action" onclick={silence}>
-        Parar el sonido
+  <div class={expired.length > 0 ? 'ringing' : 'visually-hidden'}>
+    <strong role="alert">
+      {#if expired.length > 0}¡Ya ha pasado el tiempo {expiredSteps}!{/if}
+    </strong>
+    {#if expired.length > 0}
+      <button type="button" class="btn-pill btn-neutral main-action" onclick={closeAlarm}>
+        {sounding ? 'Parar el sonido' : 'Entendido'}
       </button>
-    </div>
-  {/if}
+    {/if}
+  </div>
 
   {#each others as other (other.number)}
     <button
