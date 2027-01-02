@@ -277,7 +277,11 @@ export class TauriIpcBackend implements RecetarioBackend {
     bytes_b64: string;
     unique_blobs: number;
   }> {
-    return invoke('cmd_export_encrypted_backup', { passphrase });
+    // Solo para la fecha del nombre del archivo, que es la del reloj del teléfono.
+    return invoke('cmd_export_encrypted_backup', {
+      passphrase,
+      utcOffsetMinutes: -new Date().getTimezoneOffset(),
+    });
   }
 
   async restoreBackup(bytesB64: string, passphrase: string | null): Promise<BackupStatusView> {

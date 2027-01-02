@@ -79,6 +79,15 @@ const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
 /// Estado del asistente cuando no hay ningún modelo del sistema disponible.
 const NO_MODEL_AI_STATUS: &str = "Motor determinista (sin modelo)";
 
+/// Día (`AAAA-MM-DD`) que marca el reloj del dispositivo, adelantado `utc_offset_minutes` respecto
+/// de UTC. El desfase lo da la interfaz porque Rust no conoce la zona horaria del teléfono.
+fn local_day(unix_seconds: i64, utc_offset_minutes: i32) -> String {
+    let local = unix_seconds.saturating_add(i64::from(utc_offset_minutes) * 60);
+    let mut iso = format_unix_to_iso8601_utc(local);
+    iso.truncate(iso.find('T').unwrap_or(iso.len()));
+    iso
+}
+
 fn format_unix_to_iso8601_utc(unix_seconds: i64) -> String {
     let days = unix_seconds.div_euclid(86_400);
     let rem = unix_seconds.rem_euclid(86_400);
@@ -1475,6 +1484,7 @@ impl TauriCoreState {
     pub fn export_encrypted_backup(
         &self,
         passphrase: Option<String>,
+        utc_offset_minutes: i32,
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
         let protection = match passphrase.filter(|p| !p.trim().is_empty()) {
             Some(pw) => BackupProtection::EncryptedPassphrase {
@@ -1517,7 +1527,7 @@ impl TauriCoreState {
 
         let backup_iso = format_unix_to_iso8601_utc(manifest.created_at_unix);
         // El nombre lleva la fecha para que la persona reconozca después cuál es cada copia.
-        let day = backup_iso.split('T').next().unwrap_or_default();
+        let day = local_day(manifest.created_at_unix, utc_offset_minutes);
         let filename = format!("copia-completa-cocinametu-{day}.{extension}");
         let mut guard = self
             .inner
@@ -3286,9 +3296,10 @@ pub mod commands {
     pub async fn cmd_export_encrypted_backup(
         state: State<'_, TauriCoreState>,
         passphrase: Option<String>,
+        utc_offset_minutes: i32,
     ) -> Result<ExportedBackupDto, TauriBoundaryError> {
         let core = TauriCoreState::clone(&state);
-        run_blocking(move || core.export_encrypted_backup(passphrase)).await
+        run_blocking(move || core.export_encrypted_backup(passphrase, utc_offset_minutes)).await
     }
 
     #[tauri::command]
@@ -3648,7 +3659,7 @@ mod tests {
         assert!(quote.total_cents > 0);
 
         let snap = state
-            .export_encrypted_backup(Some("clave-tauri-familiar".to_string()))
+            .export_encrypted_backup(Some("clave-tauri-familiar".to_string()), 0)
             .expect("backup");
         assert!(snap.filename.starts_with("copia-completa-cocinametu-20"));
         assert!(snap.filename.ends_with(".tar.zst.enc"));
@@ -4056,7 +4067,7 @@ mod tests {
             .expect("capture recipe");
 
         let exported = state
-            .export_encrypted_backup(Some("clave-de-la-copia".to_string()))
+            .export_encrypted_backup(Some("clave-de-la-copia".to_string()), 0)
             .expect("export");
         assert!(exported
             .filename
@@ -4084,7 +4095,7 @@ mod tests {
     fn exported_backup_uses_default_argon2_profile() {
         let state = TauriCoreState::new_in_memory_seeded().expect("state");
         let exported = state
-            .export_encrypted_backup(Some("clave-de-la-copia".to_string()))
+            .export_encrypted_backup(Some("clave-de-la-copia".to_string()), 0)
             .expect("export");
         let bytes = BASE64_STD
             .decode(exported.bytes_b64.as_bytes())
@@ -4315,6 +4326,15 @@ mod tests {
     }
 
     #[test]
+    fn backup_file_name_uses_the_device_day() {
+        // 2026-12-31T23:30:00Z: en España ya es 1 de enero.
+        let created = 1_798_759_800;
+        assert_eq!(local_day(created, 0), "2026-12-31");
+        assert_eq!(local_day(created, 60), "2027-01-01");
+        assert_eq!(local_day(created, -300), "2026-12-31");
+    }
+
+    #[test]
     fn last_backup_date_is_real_and_persisted() {
         assert_eq!(format_unix_to_iso8601_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(
@@ -4339,7 +4359,7 @@ mod tests {
 
             let before_unix = current_unix_seconds();
             let _exported = state
-                .export_encrypted_backup(Some("clave-segura".to_string()))
+                .export_encrypted_backup(Some("clave-segura".to_string()), 0)
                 .expect("export backup");
             let after_unix = current_unix_seconds();
 
@@ -4383,7 +4403,7 @@ mod tests {
             .expect("attach photo");
 
         let exported = state
-            .export_encrypted_backup(Some("clave-abuela".to_string()))
+            .export_encrypted_backup(Some("clave-abuela".to_string()), 0)
             .expect("export");
         let backup_bytes = BASE64_STD
             .decode(&exported.bytes_b64)
@@ -4430,7 +4450,7 @@ mod tests {
             .expect("capture original");
 
         let exported = state
-            .export_encrypted_backup(Some("clave-correcta".to_string()))
+            .export_encrypted_backup(Some("clave-correcta".to_string()), 0)
             .expect("export");
         let backup_bytes = BASE64_STD
             .decode(&exported.bytes_b64)
@@ -4461,7 +4481,9 @@ mod tests {
         );
 
         // Copia sin cifrar con contraseña: quien escribe su contraseña espera su copia cifrada.
-        let plain_export = state.export_encrypted_backup(None).expect("export plain");
+        let plain_export = state
+            .export_encrypted_backup(None, 0)
+            .expect("export plain");
         let plain_bytes = BASE64_STD
             .decode(&plain_export.bytes_b64)
             .expect("decode plain backup");
