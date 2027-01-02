@@ -916,8 +916,11 @@
 
   .save-check {
     flex: none;
+    max-inline-size: 100%;
     margin-inline-start: auto;
     display: flex;
+    /* Con la letra muy grande «Guardar» baja debajo de su casilla. */
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
     min-block-size: var(--target-min);
