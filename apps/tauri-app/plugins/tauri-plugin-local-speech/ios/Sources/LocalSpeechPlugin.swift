@@ -59,6 +59,7 @@ struct StopCaptureArgs: Decodable {
 
 private enum FailureCode: String {
     case permissionDenied = "permission_denied"
+    case speechPermissionDenied = "speech_permission_denied"
     case modelMissing = "model_missing"
     case unsupported = "unsupported"
     case engineFailure = "engine_failure"
@@ -374,7 +375,10 @@ private final class SpeechService {
             throw CaptureError(code: .unsupported, detail: "no hay transcripción local para \(locale)")
         }
         if engine.permissionDenied {
-            throw CaptureError(code: .permissionDenied, detail: "permiso denegado")
+            // Cada permiso lleva su código para que el aviso nombre el que falta.
+            let code: FailureCode =
+                microphonePermission() == .denied ? .permissionDenied : .speechPermissionDenied
+            throw CaptureError(code: code, detail: "permiso denegado")
         }
         guard engine.ready else {
             throw CaptureError(
@@ -440,7 +444,7 @@ private final class SpeechService {
         }
         guard speechPermission() == .granted else {
             throw CaptureError(
-                code: .permissionDenied, detail: "permiso de reconocimiento de voz denegado")
+                code: .speechPermissionDenied, detail: "permiso de reconocimiento de voz denegado")
         }
     }
 

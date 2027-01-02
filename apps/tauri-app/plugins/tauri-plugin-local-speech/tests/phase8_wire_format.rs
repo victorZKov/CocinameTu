@@ -8,8 +8,9 @@ use tauri_plugin_local_speech::{
     EVENT_LEVEL, EVENT_PARTIAL, EVENT_STATE, LEVEL_MIN_INTERVAL_MS, SILENCE_PAUSE_MS,
 };
 
-const ERROR_CODES: [SpeechErrorCode; 5] = [
+const ERROR_CODES: [SpeechErrorCode; 6] = [
     SpeechErrorCode::PermissionDenied,
+    SpeechErrorCode::SpeechPermissionDenied,
     SpeechErrorCode::ModelMissing,
     SpeechErrorCode::Unsupported,
     SpeechErrorCode::Interrupted,
@@ -197,12 +198,13 @@ fn event_payloads_have_the_fields_of_the_contract() {
 }
 
 #[test]
-fn error_codes_are_the_five_of_the_contract() {
+fn error_codes_are_the_six_of_the_contract() {
     let codes: Vec<Value> = ERROR_CODES.iter().map(to_json).collect();
     assert_eq!(
         codes,
         vec![
             json!("permission_denied"),
+            json!("speech_permission_denied"),
             json!("model_missing"),
             json!("unsupported"),
             json!("interrupted"),
@@ -238,7 +240,10 @@ fn each_user_message_is_one_plain_sentence() {
             message.chars().next().is_some_and(char::is_uppercase),
             "{code:?}: {message}"
         );
-        let lowercase = message.to_lowercase();
+        // «Reconocimiento de voz» es el nombre que tiene ese permiso en los ajustes del iPhone.
+        let lowercase = message
+            .to_lowercase()
+            .replace("«reconocimiento de voz»", "");
         for term in TECHNICAL_TERMS {
             assert!(
                 !lowercase.contains(term),
@@ -289,6 +294,10 @@ fn every_error_maps_to_an_event_code() {
     assert_eq!(
         LocalSpeechError::PermissionDenied.event_code(),
         SpeechErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        LocalSpeechError::SpeechPermissionDenied.event_code(),
+        SpeechErrorCode::SpeechPermissionDenied
     );
     assert_eq!(
         LocalSpeechError::ModelMissing.event_code(),

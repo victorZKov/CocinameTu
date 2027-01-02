@@ -82,6 +82,8 @@ pub struct SpeechStartRequest {
 #[serde(rename_all = "snake_case")]
 pub enum SpeechErrorCode {
     PermissionDenied,
+    /// Solo en iOS: el micrófono está permitido y el reconocimiento de voz no.
+    SpeechPermissionDenied,
     ModelMissing,
     Unsupported,
     Interrupted,
@@ -94,6 +96,9 @@ impl SpeechErrorCode {
         match self {
             Self::PermissionDenied => {
                 "Para dictar tienes que dar permiso al micrófono en los ajustes del teléfono."
+            }
+            Self::SpeechPermissionDenied => {
+                "Para dictar tienes que dar permiso a «Reconocimiento de voz» en los ajustes del teléfono, dentro de CocinameTu."
             }
             Self::ModelMissing => {
                 "Antes de dictar hay que descargar el idioma, y para eso hace falta internet solo esta vez."
@@ -267,8 +272,11 @@ pub enum LocalSpeechError {
     #[error("este dispositivo no tiene transcripción de voz local para el idioma pedido")]
     Unsupported,
 
-    #[error("permiso de micrófono o de reconocimiento de voz denegado")]
+    #[error("permiso de micrófono denegado")]
     PermissionDenied,
+
+    #[error("permiso de reconocimiento de voz denegado")]
+    SpeechPermissionDenied,
 
     #[error("falta descargar el modelo de idioma para transcribir en el dispositivo")]
     ModelMissing,
@@ -292,6 +300,7 @@ impl LocalSpeechError {
         match self {
             Self::Unsupported => SpeechErrorCode::Unsupported,
             Self::PermissionDenied => SpeechErrorCode::PermissionDenied,
+            Self::SpeechPermissionDenied => SpeechErrorCode::SpeechPermissionDenied,
             Self::ModelMissing => SpeechErrorCode::ModelMissing,
             Self::InvalidSessionId
             | Self::EngineFailure(_)

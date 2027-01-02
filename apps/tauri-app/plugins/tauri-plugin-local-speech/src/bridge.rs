@@ -109,6 +109,7 @@ pub(crate) fn map_native_rejection(code: Option<&str>, message: Option<&str>) ->
     let detail = message.unwrap_or_default().to_string();
     match code {
         Some("permission_denied") => LocalSpeechError::PermissionDenied,
+        Some("speech_permission_denied") => LocalSpeechError::SpeechPermissionDenied,
         Some("model_missing") => LocalSpeechError::ModelMissing,
         Some("unsupported") => LocalSpeechError::Unsupported,
         Some("engine_failure") => LocalSpeechError::EngineFailure(detail),
@@ -277,6 +278,10 @@ mod tests {
         assert_eq!(
             map_native_rejection(Some("permission_denied"), Some("x")),
             LocalSpeechError::PermissionDenied
+        );
+        assert_eq!(
+            map_native_rejection(Some("speech_permission_denied"), None),
+            LocalSpeechError::SpeechPermissionDenied
         );
         assert_eq!(
             map_native_rejection(Some("model_missing"), None),
