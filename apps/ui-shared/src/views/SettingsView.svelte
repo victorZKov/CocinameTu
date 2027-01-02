@@ -8,6 +8,7 @@
   import PrivacyText from '../components/PrivacyText.svelte';
   import { photoToLuma } from '../photo.js';
   import { prepareCoverForSharing } from '../sharePhoto.js';
+  import { focusHeading } from '../focusHeading.js';
   import { applyLargeText, readLargeText } from '../textSize.js';
   import type {
     AppView,
@@ -65,6 +66,13 @@
   let restorePassphrase = $state('');
   let askRestoreConfirm = $state(false);
   let restored = $state(false);
+
+  let root = $state<HTMLElement>();
+
+  // Al terminar la copia o la restauración desaparece el botón pulsado.
+  $effect(() => {
+    if (saved || restored) void focusHeading(root);
+  });
   let computers = $state<LinkedBrowserView[]>([]);
   let syncing = $state(false);
   let syncStatus = $state('');
@@ -195,6 +203,7 @@
   }
 
   async function saveCopy(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     savedPath = null;
@@ -235,6 +244,7 @@
   }
 
   async function saveFullBackup(): Promise<void> {
+    if (busy) return;
     if (!backend.exportEncryptedBackup) return;
     busy = true;
     error = '';
@@ -285,7 +295,7 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file || !backend.readQrPhoto || !backend.requestWebPairing) return;
+    if (!file || !backend.readQrPhoto || !backend.requestWebPairing || busy) return;
     busy = true;
     error = '';
     try {
@@ -342,7 +352,7 @@
   }
 </script>
 
-<div class="page">
+<div class="page" bind:this={root}>
   {#if panel === 'copy'}
     <BackHeader {onBack} />
     {#if saved}
@@ -371,7 +381,8 @@
       <button
         type="button"
         class="btn-pill btn-primary-tangerine main-action"
-        disabled={busy || recipes.length === 0}
+        disabled={recipes.length === 0}
+        aria-disabled={busy}
         onclick={() => void saveCopy()}
       >
         {busy ? 'Guardando…' : 'Guardar la copia'}
@@ -394,7 +405,7 @@
         <button
           type="button"
           class="btn-pill btn-plain wide"
-          disabled={busy}
+          aria-disabled={busy}
           onclick={() => void saveFullBackup()}
         >
           Exportar copia completa (.tar.zst)
@@ -436,8 +447,11 @@
       <button
         type="button"
         class="btn-pill btn-primary-tangerine main-action"
-        disabled={busy || !restoreBytesB64}
-        onclick={() => (askRestoreConfirm = true)}
+        disabled={!restoreBytesB64}
+        aria-disabled={busy}
+        onclick={() => {
+          if (!busy) askRestoreConfirm = true;
+        }}
       >
         {busy ? 'Restaurando…' : 'Restaurar copia'}
       </button>
@@ -453,7 +467,16 @@
     <label class="btn-pill btn-primary-tangerine main-action photo-button">
       <Icon name="camera" />
       {busy ? 'Conectando…' : 'Hacer la foto'}
-      <input type="file" accept="image/*" capture="environment" disabled={busy} onchange={connect} />
+      <input
+        type="file"
+        accept="image/*"
+        capture="environment"
+        aria-disabled={busy}
+        onclick={(event) => {
+          if (busy) event.preventDefault();
+        }}
+        onchange={connect}
+      />
     </label>
     {#if computers.length > 0}
       <h2>Ordenadores conectados</h2>
@@ -461,8 +484,10 @@
         <button
           type="button"
           class="btn-pill btn-plain wide"
-          disabled={syncing || busy}
-          onclick={() => void syncFromComputers(false)}
+          aria-disabled={syncing || busy}
+          onclick={() => {
+            if (!syncing && !busy) void syncFromComputers(false);
+          }}
         >
           {syncing ? 'Comprobando cambios…' : 'Traer cambios del ordenador'}
         </button>

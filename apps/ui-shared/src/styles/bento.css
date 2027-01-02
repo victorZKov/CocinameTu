@@ -316,7 +316,9 @@ html[data-letra='grande'] {
   font-size: 1.1rem;
 }
 
-.btn-pill:disabled {
+.btn-pill:disabled,
+.btn-pill[aria-disabled='true'],
+.photo-button:has(input[aria-disabled='true']) {
   opacity: 0.45;
   cursor: not-allowed;
 }

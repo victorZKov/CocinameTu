@@ -2,6 +2,7 @@
   import Icon from '../components/Icon.svelte';
   import RecipeRow from '../components/RecipeRow.svelte';
   import type { RecetarioBackend, RecipeCardItem } from '../types.js';
+  import { focusHeading } from '../focusHeading.js';
   import { userMessage } from '../userMessage.js';
 
   interface Props {
@@ -48,9 +49,10 @@
   });
 
   let shown = $derived(found ?? recipes);
+  let root = $state<HTMLElement>();
 </script>
 
-<div class="page">
+<div class="page" bind:this={root}>
   <h1>Tus recetas</h1>
 
   <button type="button" class="btn-pill btn-primary-tangerine main-action" onclick={onAdd}>
@@ -100,6 +102,8 @@
       onclick={() => {
         query = '';
         kind = null;
+        // El botón desaparece al volver la lista.
+        void focusHeading(root);
       }}
     >
       Ver todas

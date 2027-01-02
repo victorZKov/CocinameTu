@@ -316,7 +316,8 @@
         <button
           type="submit"
           class="btn-pill btn-primary-tangerine main-action"
-          disabled={saving || busy || !canContinue}
+          disabled={busy || !canContinue}
+          aria-disabled={saving}
         >
           {#if saving}
             Un momento…

@@ -13,8 +13,8 @@
   <button
     type="button"
     aria-label="Una persona menos"
-    disabled={value <= 1}
-    onclick={() => onChange(value - 1)}
+    aria-disabled={value <= 1}
+    onclick={() => value > 1 && onChange(value - 1)}
   >
     <Icon name="minus" />
   </button>
@@ -22,8 +22,8 @@
   <button
     type="button"
     aria-label="Una persona más"
-    disabled={value >= 50}
-    onclick={() => onChange(value + 1)}
+    aria-disabled={value >= 50}
+    onclick={() => value < 50 && onChange(value + 1)}
   >
     <Icon name="plus" />
   </button>
@@ -58,7 +58,7 @@
     cursor: pointer;
   }
 
-  button:disabled {
+  button[aria-disabled='true'] {
     opacity: 0.4;
   }
 </style>

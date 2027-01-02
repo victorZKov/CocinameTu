@@ -116,7 +116,7 @@
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file || !backend.recognizePhoto) return;
+    if (!file || !backend.recognizePhoto || busy) return;
     busy = true;
     error = '';
     try {
@@ -129,6 +129,10 @@
     } finally {
       busy = false;
     }
+  }
+
+  function holdWhileBusy(event: MouseEvent): void {
+    if (busy) event.preventDefault();
   }
 
   async function previewParsed(
@@ -233,19 +237,31 @@
     {:else}
       <h1>Haz una foto a la receta</h1>
       <p class="lead">Con buena luz y que se vea la hoja entera. Nosotros copiamos el texto.</p>
-      {#if busy}
-        <p class="reading" role="status">Leyendo la receta…</p>
-      {:else}
-        <label class="btn-pill btn-primary-tangerine main-action photo-button">
-          <Icon name="camera" />
-          Hacer la foto
-          <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
-        </label>
-        <label class="btn-pill btn-plain wide photo-button">
-          Usar una foto que ya tengo
-          <input type="file" accept="image/*" onchange={readPhoto} />
-        </label>
-      {/if}
+      <p class={busy ? 'reading' : 'visually-hidden'} role="status">
+        {busy ? 'Leyendo la receta…' : ''}
+      </p>
+      <label class="btn-pill btn-primary-tangerine main-action photo-button">
+        <Icon name="camera" />
+        Hacer la foto
+        <input
+          type="file"
+          accept="image/*"
+          capture="environment"
+          aria-disabled={busy}
+          onclick={holdWhileBusy}
+          onchange={readPhoto}
+        />
+      </label>
+      <label class="btn-pill btn-plain wide photo-button">
+        Usar una foto que ya tengo
+        <input
+          type="file"
+          accept="image/*"
+          aria-disabled={busy}
+          onclick={holdWhileBusy}
+          onchange={readPhoto}
+        />
+      </label>
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
     {/if}
   {:else if draft}
@@ -260,14 +276,15 @@
 
       {#if error}<p class="error-text" role="alert">{error}</p>{/if}
 
-      <button type="submit" class="btn-pill btn-primary-tangerine main-action" disabled={busy}>
+      <button type="submit" class="btn-pill btn-primary-tangerine main-action" aria-disabled={busy}>
         {busy ? 'Guardando…' : 'Guardar la receta'}
       </button>
       <button
         type="button"
         class="btn-pill btn-plain wide"
-        disabled={busy}
+        aria-disabled={busy}
         onclick={() => {
+          if (busy) return;
           draft = null;
           error = '';
         }}
@@ -434,8 +451,8 @@
       <button
         type="submit"
         class="btn-pill btn-primary-tangerine main-action"
-        disabled={busy ||
-          listening ||
+        aria-disabled={busy}
+        disabled={listening ||
           !canContinue ||
           (way === 'web' && !address.trim()) ||
           ((way === 'photo' || way === 'paste') && !text.trim())}
@@ -451,10 +468,17 @@
         {/if}
       </button>
 
-      {#if way === 'photo' && !busy}
+      {#if way === 'photo'}
         <label class="btn-pill btn-plain wide photo-button">
           Falta un trozo: hacer otra foto
-          <input type="file" accept="image/*" capture="environment" onchange={readPhoto} />
+          <input
+            type="file"
+            accept="image/*"
+            capture="environment"
+            aria-disabled={busy}
+            onclick={holdWhileBusy}
+            onchange={readPhoto}
+          />
         </label>
       {/if}
     </form>

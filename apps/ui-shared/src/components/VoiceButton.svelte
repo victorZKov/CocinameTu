@@ -4,7 +4,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type { Dictation, DictationSection, DictationSession } from '../types.js';
   import { userMessage } from '../userMessage.js';
   import Icon from './Icon.svelte';
@@ -57,6 +57,18 @@
   });
 
   $effect(() => () => untrack(drop));
+
+  let root = $state<HTMLElement>();
+
+  // Al cambiar de fase desaparece el botón pulsado: el foco pasa al primero de lo que lo sustituye.
+  $effect.pre(() => {
+    void phase;
+    void previous;
+    if (!root?.contains(document.activeElement)) return;
+    void tick().then(() => {
+      if (document.activeElement === document.body) root?.querySelector('button')?.focus();
+    });
+  });
 
   /** Al salir de la pantalla se deja de escuchar. */
   function drop(): void {
@@ -168,6 +180,7 @@
   }
 
   async function download(): Promise<void> {
+    if (phase !== 'download') return;
     phase = 'downloading';
     error = '';
     try {
@@ -191,14 +204,14 @@
   }
 </script>
 
-<div class={['voice', { big }]}>
+<div class={['voice', { big }]} bind:this={root}>
   {#if phase === 'download' || phase === 'downloading'}
     <div class="panel">
       <p>Para dictar, el móvil necesita descargar el español. Hace falta internet solo esta vez.</p>
       <button
         type="button"
         class="btn-pill btn-primary-tangerine wide"
-        disabled={phase === 'downloading'}
+        aria-disabled={phase === 'downloading'}
         onclick={() => void download()}
       >
         {phase === 'downloading' ? 'Descargando… puede tardar' : 'Descargar'}
@@ -228,7 +241,7 @@
       <button
         type="button"
         class="btn-pill btn-primary-tangerine main-action"
-        disabled={phase === 'starting' || phase === 'closing'}
+        aria-disabled={phase === 'starting' || phase === 'closing'}
         onclick={finish}
       >
         Ya está

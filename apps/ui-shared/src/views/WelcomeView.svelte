@@ -57,6 +57,7 @@
   }
 
   async function protect(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     try {
@@ -155,7 +156,7 @@
       <button
         type="button"
         class="btn-pill btn-primary-tangerine main-action"
-        disabled={busy}
+        aria-disabled={busy}
         onclick={() => void protect()}
       >
         Usar {unlockWith[setup.way]}

@@ -57,7 +57,8 @@
   <button
     type="submit"
     class="btn-pill btn-primary-tangerine main-action"
-    disabled={busy || dictating || !fields}
+    disabled={dictating || !fields}
+    aria-disabled={busy}
   >
     {busy ? 'Guardando…' : 'Guardar los cambios'}
   </button>

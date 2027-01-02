@@ -25,7 +25,7 @@
     <button
       type="button"
       class="btn-pill btn-primary-tangerine"
-      disabled={busy}
+      aria-disabled={busy}
       onclick={onEnableRemember}
     >
       Guardar en este equipo
