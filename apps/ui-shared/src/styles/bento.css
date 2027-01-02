@@ -387,6 +387,23 @@ html[data-letra='grande'] {
   border-block-start: 1px solid var(--border-subtle);
 }
 
+/* La lista recorta lo que sobresale, así que en sus filas el anillo se dibuja por dentro. */
+.rows :focus-visible {
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 6px var(--focus-ring-halo) !important;
+}
+
+/* Mismo redondeo que la lista, para que no se corten las esquinas del anillo. */
+.rows > li:first-child > .row {
+  border-start-start-radius: calc(var(--radius-md) - 1px);
+  border-start-end-radius: calc(var(--radius-md) - 1px);
+}
+
+.rows > li:last-child > .row {
+  border-end-start-radius: calc(var(--radius-md) - 1px);
+  border-end-end-radius: calc(var(--radius-md) - 1px);
+}
+
 .row {
   display: flex;
   align-items: center;
