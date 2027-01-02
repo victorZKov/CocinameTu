@@ -268,8 +268,7 @@
     }
   }
 
-  /* En el móvil las dos cajas caben a la vez en la pantalla. De lo dicho se ven las últimas
-     líneas, como en un subtítulo, y la receta se va llenando debajo. */
+  /* En el móvil las dos cajas caben a la vez en la pantalla, con la frase dictada entera. */
   @media (max-width: 859px) {
     .demo {
       position: relative;
@@ -277,27 +276,18 @@
 
     .said {
       inline-size: 97%;
-      padding: 0.45rem 0.9rem 0.6rem;
+      padding: 0.35rem 0.8rem 0.8rem;
     }
 
     blockquote {
-      display: flex;
-      flex-direction: column;
-      justify-content: flex-end;
-      block-size: 2.9em;
-      margin-block-start: 0;
-      overflow: hidden;
-      font-size: 1.1rem;
-      line-height: 1.45;
-    }
-
-    .said .off {
-      display: none;
+      margin-block-start: 0.2rem;
+      font-size: 0.9rem;
+      line-height: 1.25;
     }
 
     .written {
       inline-size: 97%;
-      padding: 1.1rem 0.9rem 0.7rem;
+      padding: 0.75rem 0.9rem 0.45rem;
     }
 
     h3 {
@@ -312,9 +302,9 @@
 
     ul,
     ol {
-      margin-block-start: 0.35rem;
+      margin-block-start: 0.25rem;
       font-size: 1rem;
-      line-height: 1.4;
+      line-height: 1.3;
     }
 
     ol {

@@ -429,7 +429,7 @@
   /* En el móvil, título, demostración y botón de instalar caben en la primera pantalla. */
   @media (max-width: 859px) {
     .hero {
-      gap: 0.9rem;
+      gap: 0.6rem;
     }
 
     .hero-text {
@@ -450,7 +450,7 @@
 
     .cloth {
       order: 1;
-      padding: 0.8rem 0.7rem;
+      padding: 0.4rem 0.7rem;
     }
 
     .about {
