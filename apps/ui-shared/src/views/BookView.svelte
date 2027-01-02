@@ -332,9 +332,9 @@
     font-size: 0.85rem;
   }
 
+  /* La separación y el borde claro los pone la regla de `.rows` en bento.css. */
   .chapter:focus-visible {
-    outline: 3px solid var(--color-tangerine);
-    outline-offset: 3px;
+    outline: 3px solid var(--focus-ring);
   }
 
   .center {

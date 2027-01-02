@@ -368,8 +368,9 @@
   }
 
   .panel:focus-visible {
-    outline: 3px solid var(--color-tangerine);
+    outline: 3px solid var(--focus-ring);
     outline-offset: 3px;
+    box-shadow: 0 0 0 3px var(--focus-ring-halo);
   }
 
   .state {
