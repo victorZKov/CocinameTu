@@ -221,7 +221,14 @@
     }
   }
 
+  /** La orden de cerrar que aún no ha contestado. */
+  let locking: Promise<void> = Promise.resolve();
+
   async function unlock(): Promise<void> {
+    // Si se pidiera abrir antes de que conteste la orden de cerrar, Rust podría quedarse cerrado con
+    // la interfaz abierta. Y si no se ha llegado a cerrar, no hay que pedir que se identifique.
+    await locking;
+    if (!setup?.locked) return;
     await backend.unlock?.();
     if (setup) setup = { ...setup, locked: false };
     if (!ready) {
@@ -233,20 +240,29 @@
   // Al volver tras un rato fuera se pide otra vez la huella. Hacer una foto o contestar un mensaje no
   // llega a ese tiempo.
   const AWAY_MS = 3 * 60_000;
+
+  /** La pantalla de cierre se pone antes de esperar la respuesta, para que no se vea lo de debajo. */
+  async function lockAfterAbsence(): Promise<void> {
+    if (!setup || !backend.lockNow) return;
+    const wasLocked = setup.locked;
+    setup = { ...setup, locked: true };
+    const failed = 'No se ha podido bloquear la aplicación.';
+    try {
+      if (await backend.lockNow()) return;
+      notify(failed);
+    } catch (err) {
+      notify(userMessage(err, failed));
+    }
+    if (setup) setup = { ...setup, locked: wasLocked };
+  }
+
   $effect(() => {
     let hiddenAt = 0;
     const onVisibility = (): void => {
       if (document.hidden) {
         hiddenAt = Date.now();
       } else if (hiddenAt > 0 && Date.now() - hiddenAt > AWAY_MS && setup?.lock) {
-        void (async () => {
-          try {
-            const locked = await backend.lockNow?.();
-            if (locked && setup) setup = { ...setup, locked: true };
-          } catch (err) {
-            notify(userMessage(err, 'No se ha podido bloquear la aplicación.'));
-          }
-        })();
+        locking = lockAfterAbsence();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
