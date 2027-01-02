@@ -790,8 +790,12 @@
     margin: 0;
     padding-inline-start: 1.4rem;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.7rem;
     font-size: 1.1rem;
+    /* «cocinametu.es» es más ancho que la pantalla estrecha con la letra al doble. */
+    hyphens: auto;
+    overflow-wrap: anywhere;
   }
 
   /* Con la letra grande el botón pasa debajo; si no, el texto queda en una letra por línea. */
@@ -801,6 +805,13 @@
 
   .computer .row-text {
     flex: 1 1 10rem;
+  }
+
+  /* Con la letra al máximo, «Desconectar» no cabe entero en una línea. */
+  .computer button {
+    max-inline-size: 100%;
+    hyphens: auto;
+    overflow-wrap: anywhere;
   }
 
   summary {
