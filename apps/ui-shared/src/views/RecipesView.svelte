@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '../components/Icon.svelte';
   import RecipeRow from '../components/RecipeRow.svelte';
-  import type { RecetarioBackend, RecipeCardItem } from '../types.js';
+  import type { RecetarioBackend, RecipeCardItem, SpaceView } from '../types.js';
   import { focusHeading } from '../focusHeading.js';
   import { userMessage } from '../userMessage.js';
 
@@ -10,9 +10,24 @@
     recipes: RecipeCardItem[];
     onAdd: () => void;
     onOpen: (id: string) => void;
+    /** Buzones en los que se está. */
+    spaces?: SpaceView[];
+    /** `mine` o el `space_id` de un buzón. Sin él, todas. */
+    filter?: string;
+    onFilter?: (filter: string | undefined) => void;
+    onOpenSpace?: (spaceId: string) => void;
   }
 
-  let { backend, recipes, onAdd, onOpen }: Props = $props();
+  let {
+    backend,
+    recipes,
+    onAdd,
+    onOpen,
+    spaces = [],
+    filter,
+    onFilter,
+    onOpenSpace,
+  }: Props = $props();
 
   const kinds = [
     { label: 'De cuchara', query: 'plato de cuchara sopa guiso' },
@@ -48,20 +63,44 @@
     })();
   });
 
-  let shown = $derived(found ?? recipes);
+  let owners = $derived(
+    spaces.length === 0
+      ? []
+      : [
+          { id: undefined, label: 'Todas' },
+          { id: 'mine', label: 'Solo mías' },
+          ...spaces.map((space) => ({ id: space.space_id, label: space.name })),
+        ],
+  );
+  /** Un filtro de un buzón en el que ya no se está equivale a todas. */
+  let owner = $derived(filter ? owners.find((option) => option.id === filter) : undefined);
+  let openSpace = $derived(spaces.find((space) => space.space_id === owner?.id));
+
+  function belongs(item: RecipeCardItem): boolean {
+    if (!owner) return true;
+    if (owner.id === 'mine') return !item.read_only;
+    return item.spaces?.some((mark) => mark.space_id === owner.id) ?? false;
+  }
+
+  let shown = $derived((found ?? recipes).filter(belongs));
   let root = $state<HTMLElement>();
 
   // Nombra el filtro para que el aviso cambie, y se vuelva a leer, al pasar de uno a otro.
   let result = $derived.by(() => {
-    if (!found) return '';
-    const filter = kinds.find((option) => option.query === kind);
-    if (found.length === 0) {
-      return filter
-        ? `No hemos encontrado ninguna receta así en «${filter.label}».`
+    if (!found && !owner) return '';
+    const names = [kinds.find((option) => option.query === kind)?.label, owner?.label]
+      .filter(Boolean)
+      .map((label) => `«${label}»`)
+      .join(' y ');
+    if (shown.length === 0) {
+      if (!found) return `Todavía no hay recetas en ${names}.`;
+      return names
+        ? `No hemos encontrado ninguna receta así en ${names}.`
         : 'No hemos encontrado ninguna receta así.';
     }
-    const count = found.length === 1 ? '1 receta encontrada' : `${found.length} recetas encontradas`;
-    return filter ? `${count} en «${filter.label}»` : count;
+    if (!found) return `${shown.length === 1 ? '1 receta' : `${shown.length} recetas`} en ${names}`;
+    const count = shown.length === 1 ? '1 receta encontrada' : `${shown.length} recetas encontradas`;
+    return names ? `${count} en ${names}` : count;
   });
 </script>
 
@@ -84,6 +123,20 @@
       />
     </div>
 
+    {#if owners.length > 0}
+      <div class="kinds" role="group" aria-label="De quién son las recetas">
+        {#each owners as option (option.id)}
+          <button
+            type="button"
+            aria-pressed={owner?.id === option.id}
+            onclick={() => onFilter?.(option.id)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+    {/if}
+
     <div class="kinds">
       {#each kinds as option (option.label)}
         <button
@@ -103,6 +156,17 @@
 
   <p class={result ? 'lead' : 'visually-hidden'} role="status">{result}</p>
 
+  {#if openSpace && onOpenSpace}
+    {const space = $derived(openSpace)}
+    <button
+      type="button"
+      class="btn-pill btn-plain wide"
+      onclick={() => onOpenSpace(space.space_id)}
+    >
+      Ver el buzón {space.name}
+    </button>
+  {/if}
+
   {#if shown.length > 0}
     <ul class="rows">
       {#each shown as item (item.doc.id)}
@@ -116,6 +180,7 @@
       onclick={() => {
         query = '';
         kind = null;
+        onFilter?.(undefined);
         // El botón desaparece al volver la lista.
         void focusHeading(root);
       }}
@@ -166,12 +231,15 @@
   }
 
   .kinds button {
+    max-inline-size: 100%;
     padding-inline: 1rem;
+    padding-block: 0.35rem;
     border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-pill);
+    border-radius: 1.6rem;
     background: var(--bg-card);
     color: var(--text-primary);
     font-weight: 700;
+    overflow-wrap: anywhere;
     cursor: pointer;
   }
 

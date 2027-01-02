@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import type { Snippet } from 'svelte';
+  import BackHeader from './components/BackHeader.svelte';
   import BottomNav from './components/BottomNav.svelte';
   import ImportBundleModal from './components/ImportBundleModal.svelte';
   import Notices from './components/Notices.svelte';
@@ -8,6 +9,8 @@
   import { photoToJpeg } from './photo.js';
   import { createScreenFocus, focusContent } from './screenFocus.js';
   import { screenTitle } from './screenTitle.js';
+  import { createSpaceSync, type SpaceSyncState } from './spaceSync.js';
+  import { spaceNames } from './spaceWords.js';
   import { applyLargeText, readLargeText } from './textSize.js';
   import type {
     AddWay,
@@ -19,8 +22,11 @@
     NutritionPerServingView,
     RecetarioBackend,
     RecipeCardItem,
+    RecipeSpaceMark,
     ScaledRecipe,
     SetupState,
+    SpaceNotice,
+    SpaceView,
     SubstitutionGoal,
     VariantSuggestionItem,
   } from './types.js';
@@ -30,10 +36,18 @@
   import BookView from './views/BookView.svelte';
   import EditRecipeView from './views/EditRecipeView.svelte';
   import HomeView from './views/HomeView.svelte';
+  import JoinSpaceView from './views/JoinSpaceView.svelte';
   import LockView from './views/LockView.svelte';
+  import NoticesView from './views/NoticesView.svelte';
+  import PutInSpaceView from './views/PutInSpaceView.svelte';
   import RecipeDetailView from './views/RecipeDetailView.svelte';
   import RecipesView from './views/RecipesView.svelte';
   import SettingsView from './views/SettingsView.svelte';
+  import SpaceAddRecipesView from './views/SpaceAddRecipesView.svelte';
+  import SpaceDetailView from './views/SpaceDetailView.svelte';
+  import SpaceInviteView from './views/SpaceInviteView.svelte';
+  import SpacePeopleView from './views/SpacePeopleView.svelte';
+  import SpacesView from './views/SpacesView.svelte';
   import WelcomeView from './views/WelcomeView.svelte';
 
   interface Props {
@@ -65,6 +79,24 @@
   let pendingSyncPreviews = $state.raw<ImportPreview[]>([]);
   let activeSyncPreview = $derived(pendingSyncPreviews[0] ?? null);
   let importOpen = $derived(receiving || activeSyncPreview !== null);
+
+  // --- Buzones compartidos. Sin `listSpaces` no aparece nada de esto. ---
+  let spaces = $state.raw<SpaceView[]>([]);
+  let notices = $state.raw<SpaceNotice[]>([]);
+  let syncState = $state<SpaceSyncState>('ok');
+  /** Hay un cambio de buzones en marcha: no se empieza otro. */
+  let spaceBusy = $state(false);
+  let hasSpaces = $derived(Boolean(backend.listSpaces));
+  let activeSpaces = $derived(spaces.filter((space) => space.status === 'active'));
+  let unseen = $derived(notices.filter((notice) => !notice.seen).length);
+  let openSpace = $derived.by(() => {
+    const id = view.name === 'space' ? view.space : null;
+    return spaces.find((space) => space.space_id === id) ?? null;
+  });
+  /** Invitación que aún no se puede enseñar. */
+  let pendingInvite = $state<string | null>(null);
+  /** Se está borrando la receta abierta: que ya no esté no hay que explicarlo. */
+  let removing = $state(false);
 
   let voice = $state.raw<Dictation | null>(null);
   $effect(() => {
@@ -103,7 +135,7 @@
   $effect(() => {
     if (setup?.locked) document.title = 'CocinameTu';
     else if (openFailed) document.title = 'No se abren tus recetas · CocinameTu';
-    else document.title = screenTitle(view, current?.doc.title);
+    else document.title = screenTitle(view, current?.doc.title, openSpace?.name);
   });
 
   // --- Moverse por la app. Cada pantalla es una entrada del historial. ---
@@ -130,6 +162,9 @@
         document.querySelector<HTMLElement>('[data-cook]')?.focus({ preventScroll: true }),
       );
     }
+    if (view.name === 'cook' && next.name !== 'cook' && recipesWaiting) void refreshAfterSync();
+    if (syncsOnOpen(next)) requestSync();
+    removing = false;
     const changed = !('id' in next) || !('id' in view) || next.id !== view.id;
     view = next;
     if ('id' in next && changed) {
@@ -150,6 +185,12 @@
 
   function back(): void {
     history.back();
+  }
+
+  /** Cambia la pantalla actual por otra: «atrás» no vuelve a la que había. */
+  function replace(next: AppView): void {
+    history.replaceState({ view: next, n: entry }, '');
+    show(next);
   }
 
   function finishForm(id: string): void {
@@ -194,6 +235,10 @@
         history.back();
         return;
       }
+      if (target.name === 'space' && !spaces.some((space) => space.space_id === target.space)) {
+        history.back();
+        return;
+      }
       show(target);
     };
     window.addEventListener('popstate', onPop);
@@ -202,10 +247,203 @@
 
   // --- Datos ---
 
+  let listSeq = 0;
+  let listShown = 0;
+
+  /** Una lista pedida antes que la que ya se ve no la sustituye. */
+  function showRecipes(req: number, next: RecipeCardItem[]): void {
+    if (req <= listShown) return;
+    listShown = req;
+    recipes = next;
+  }
+
   async function refresh(): Promise<void> {
-    recipes = await backend.listRecipes();
+    const req = ++listSeq;
+    showRecipes(req, await backend.listRecipes());
     ready = true;
   }
+
+  function showUpdated(updated: RecipeCardItem): void {
+    showRecipes(
+      ++listSeq,
+      recipes.map((item) => (item.doc.id === updated.doc.id ? { ...item, ...updated } : item)),
+    );
+  }
+
+  // --- Buzones y avisos ---
+
+  let spacesSeq = 0;
+  let spacesShown = 0;
+
+  async function refreshSpaces(): Promise<void> {
+    if (!backend.listSpaces) return;
+    const req = ++spacesSeq;
+    const [nextSpaces, nextNotices] = await Promise.all([
+      backend.listSpaces(),
+      backend.listNotices?.() ?? [],
+    ]);
+    if (req <= spacesShown) return;
+    spacesShown = req;
+    spaces = nextSpaces;
+    notices = nextNotices;
+  }
+
+  /** Han llegado recetas mientras se cocinaba: se leen al terminar, para no cambiar los pasos. */
+  let recipesWaiting = false;
+
+  async function refreshAfterSync(): Promise<void> {
+    await refreshSpaces();
+    const req = ++listSeq;
+    const next = await backend.listRecipes();
+    recipesWaiting = view.name === 'cook';
+    if (recipesWaiting) return;
+    const before = JSON.stringify(current?.doc);
+    showRecipes(req, next);
+    if (current && JSON.stringify(current.doc) !== before) void loadRecipe(current.doc.id);
+  }
+
+  const syncSpaces = createSpaceSync(
+    async () => (await backend.syncSpaces?.()) ?? { offline: false },
+    async (state) => {
+      syncState = state;
+      await refreshAfterSync();
+    },
+  );
+
+  function requestSync(afterChange = false): void {
+    if (!hasSpaces || !backend.syncSpaces || !ready || openFailed || setup?.locked) return;
+    syncSpaces(afterChange);
+  }
+
+  function syncsOnOpen(next: AppView): boolean {
+    return (
+      next.name === 'recipes' ||
+      next.name === 'notices' ||
+      ((next.name === 'spaces' || next.name === 'space') && !next.panel)
+    );
+  }
+
+  /** Lee lo guardado en el móvil y después pide lo nuevo. */
+  async function startSpaces(): Promise<void> {
+    await refreshSpaces().catch(() => undefined);
+    requestSync();
+  }
+
+  /** Hace un cambio en un buzón y pone la pantalla al día. */
+  async function runSpaceChange(
+    fallback: string,
+    action: () => Promise<unknown>,
+    done?: string,
+  ): Promise<boolean> {
+    if (spaceBusy) return false;
+    spaceBusy = true;
+    let ok = true;
+    try {
+      await action();
+    } catch (err) {
+      ok = false;
+      notifyError(userMessage(err, fallback));
+    }
+    // Aunque falle puede haber cambiado algo. Si no se puede leer, lo hará la próxima vez.
+    await Promise.all([refreshSpaces(), refresh()]).catch(() => undefined);
+    spaceBusy = false;
+    if (ok && done) notify(done);
+    requestSync(true);
+    void focusTitleIfLost();
+    return ok;
+  }
+
+  async function noticesSeen(): Promise<void> {
+    try {
+      await backend.markNoticesSeen?.();
+      await refreshSpaces();
+    } catch {
+      // Seguirán como no vistos.
+    }
+  }
+
+  function openNotice(notice: SpaceNotice): void {
+    const { recipe_id: recipe, space_id: space } = notice;
+    const inside = activeSpaces.some((item) => item.space_id === space);
+    if (notice.kind !== 'new_recipes' || !inside) go({ name: 'space', space });
+    else if (notice.count === 1 && recipe && recipes.some((item) => item.doc.id === recipe)) {
+      go({ name: 'recipe', id: recipe });
+    } else go({ name: 'recipes', filter: space });
+  }
+
+  async function putInSpace(space: SpaceView): Promise<void> {
+    const item = current;
+    if (!item) return;
+    const ok = await runSpaceChange(
+      'No se ha podido poner en el buzón.',
+      async () => backend.putRecipeInSpace?.(item.doc.id, space.space_id),
+      `${item.doc.title} ya está en ${space.name}`,
+    );
+    if (ok && view.name === 'put') back();
+  }
+
+  /** Con un solo buzón no hay nada que preguntar. */
+  function choosePlace(): void {
+    const item = current;
+    const only = activeSpaces.length === 1 ? activeSpaces[0] : undefined;
+    if (!item) return;
+    if (only) void putInSpace(only);
+    else go({ name: 'put', id: item.doc.id });
+  }
+
+  function retire(mark: RecipeSpaceMark): void {
+    const item = current;
+    if (!item) return;
+    void runSpaceChange(
+      'No se ha podido quitar del buzón.',
+      async () => {
+        await backend.retireRecipeFromSpace?.(item.doc.id, mark.space_id);
+        // Una receta de otra persona desaparece al quitarla: no hay que explicar que ya no está.
+        removing = item.read_only ?? false;
+      },
+      `Quitada de ${mark.name}`,
+    ).then((ok) => {
+      if (ok && !current && view.name === 'recipe') back();
+      else removing = false;
+    });
+  }
+
+  async function saveCopy(): Promise<void> {
+    const item = current;
+    if (!item) return;
+    let copy: string | undefined;
+    const ok = await runSpaceChange(
+      'No se ha podido guardar en tus recetas.',
+      async () => {
+        copy = await backend.saveSpaceRecipeCopy?.(item.doc.id);
+      },
+      'Guardada en tus recetas. Esta copia es tuya y puedes cambiarla.',
+    );
+    if (ok && copy && recipes.some((entry) => entry.doc.id === copy)) go({ name: 'recipe', id: copy });
+  }
+
+  /**
+   * Enseña una invitación a un buzón. `link` puede ser el enlace o el mensaje entero. Si la
+   * aplicación está cerrada con la huella, empezando o con algo a medias, espera a que se pueda.
+   */
+  export function openInvite(link: string): void {
+    if (!backend.previewSpaceInvite) return;
+    pendingInvite = link;
+    if (ready && !setup?.locked && (isForm(view) || view.name === 'cook')) {
+      notify('Ha llegado una invitación a un buzón. Se abrirá cuando termines aquí.');
+    }
+  }
+
+  $effect(() => {
+    const link = pendingInvite;
+    if (!link || !ready || !setup?.done || setup.locked || openFailed || importOpen) return;
+    if (isForm(view) || view.name === 'cook' || view.name === 'welcome') return;
+    untrack(() => {
+      pendingInvite = null;
+      sending = false;
+      go({ name: 'join', link });
+    });
+  });
 
   function cannotOpen(): void {
     openFailed = true;
@@ -271,6 +509,7 @@
     if (!state.locked) {
       await refresh();
       void pullSyncAtStartup();
+      void startSpaces();
     }
   }
 
@@ -300,6 +539,7 @@
       await refresh().catch(cannotOpen);
       void pullSyncAtStartup();
     }
+    void startSpaces();
   }
 
   // Al volver tras un rato fuera se pide otra vez la huella. Hacer una foto o contestar un mensaje no
@@ -329,6 +569,8 @@
       } else if (hiddenAt > 0 && Date.now() - hiddenAt > AWAY_MS && setup?.lock) {
         locking = lockAfterAbsence();
       }
+      // Si se ha cerrado, se pide al abrir con la huella.
+      if (!document.hidden) void locking.then(() => requestSync());
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
@@ -424,11 +666,21 @@
     }
   }
 
+  function forOthers(shared: RecipeSpaceMark[]): string {
+    return `para las demás personas de ${spaceNames(shared)}`;
+  }
+
   async function savedFromForm(item: RecipeCardItem, message: string): Promise<void> {
     await attempt('No se ha podido actualizar la lista de recetas.', async () => {
       await refresh();
       finishForm(item.doc.id);
-      notify(message);
+      const shared = current?.spaces ?? [];
+      notify(
+        shared.length > 0
+          ? `${message}. También cambia ${forOthers(shared)}.`
+          : message,
+      );
+      if (shared.length > 0) requestSync(true);
     });
   }
 
@@ -471,18 +723,44 @@
     void attempt('No se ha podido poner la foto.', async () => {
       await backend.attachPhotoDataUrl(item.doc.id, await photoToJpeg(file, 1600));
       await refresh();
-      notify('Foto guardada');
+      const shared = item.spaces ?? [];
+      notify(shared.length > 0 ? `Foto guardada. También cambia ${forOthers(shared)}.` : 'Foto guardada');
+      if (shared.length > 0) requestSync(true);
     });
   }
 
-  function remove(): void {
+  function remove(alsoFromSpaces: boolean): void {
     const item = current;
-    if (!item) return;
+    if (!item || removing) return;
+    const shared = (item.spaces ?? []).filter((mark) => mark.mine);
+    removing = true;
     void attempt('No se ha podido borrar.', async () => {
-      await backend.deleteRecipe(item.doc.id);
-      await refresh();
-      back();
-      notify('Receta borrada');
+      try {
+        if (alsoFromSpaces) {
+          for (const mark of shared) {
+            await backend.retireRecipeFromSpace?.(item.doc.id, mark.space_id);
+          }
+        }
+        await backend.deleteRecipe(item.doc.id);
+        await refresh();
+      } catch (err) {
+        removing = false;
+        // Puede haberse quitado ya de algún buzón.
+        if (shared.length > 0) await refresh().catch(() => undefined);
+        throw err;
+      }
+      // Si sigue en un buzón, se queda a la vista, ya sin poder corregirla.
+      if (recipes.some((entry) => entry.doc.id === item.doc.id)) removing = false;
+      else back();
+      notify(
+        shared.length > 0 && !alsoFromSpaces
+          ? `Ya no está entre tus recetas. Sigue en ${spaceNames(shared)}.`
+          : 'Receta borrada',
+      );
+      if (shared.length > 0) {
+        void refreshSpaces().catch(() => undefined);
+        requestSync(true);
+      }
     });
   }
 
@@ -490,8 +768,7 @@
     const item = current;
     if (!item) return;
     void attempt('No se ha podido guardar la valoración.', async () => {
-      const updated = await backend.setFamilyRating(item.doc.id, rating);
-      recipes = recipes.map((entry) => (entry.doc.id === updated.doc.id ? updated : entry));
+      showUpdated(await backend.setFamilyRating(item.doc.id, rating));
     });
   }
 
@@ -500,7 +777,7 @@
     if (!item) return;
     await attempt('No se ha podido apuntar que la cocinaste.', async () => {
       const updated = await backend.markCooked(item.doc.id);
-      recipes = recipes.map((entry) => (entry.doc.id === updated.doc.id ? updated : entry));
+      showUpdated(updated);
       notify(
         `¡Apuntado! Cocinada ${updated.times_cooked} ${updated.times_cooked === 1 ? 'vez' : 'veces'}`,
       );
@@ -584,6 +861,8 @@
             onReceive={() => (receiving = true)}
             onOpen={(id) => go({ name: 'recipe', id })}
             onSeeAll={() => go({ name: 'recipes' })}
+            onNotices={backend.listNotices ? () => go({ name: 'notices' }) : undefined}
+            {unseen}
           />
         {:else if view.name === 'recipes'}
           <RecipesView
@@ -591,6 +870,106 @@
             {recipes}
             onAdd={() => go({ name: 'add' })}
             onOpen={(id) => go({ name: 'recipe', id })}
+            spaces={activeSpaces}
+            filter={view.filter}
+            onFilter={(filter) => {
+              // Se guarda en la entrada del historial para encontrarlo igual al volver de una receta.
+              view = { name: 'recipes', filter };
+              history.replaceState({ view: { name: 'recipes', filter }, n: entry }, '');
+            }}
+            onOpenSpace={(space) => go({ name: 'space', space })}
+          />
+        {:else if view.name === 'notices'}
+          <NoticesView
+            {backend}
+            {spaces}
+            {notices}
+            busy={spaceBusy}
+            run={runSpaceChange}
+            onSeen={() => void noticesSeen()}
+            onOpen={openNotice}
+            onBack={back}
+          />
+        {:else if view.name === 'spaces'}
+          <SpacesView
+            {backend}
+            {spaces}
+            panel={view.panel}
+            busy={spaceBusy}
+            sync={syncState}
+            run={runSpaceChange}
+            onGo={(panel) => go({ name: 'spaces', panel })}
+            onOpen={(space) => go({ name: 'space', space })}
+            onCreated={(space) => replace({ name: 'space', space })}
+            onInvite={(link) => replace({ name: 'join', link })}
+            onBack={back}
+          />
+        {:else if view.name === 'join'}
+          {#key view.link}
+            <JoinSpaceView
+              {backend}
+              link={view.link}
+              {spaces}
+              busy={spaceBusy}
+              run={runSpaceChange}
+              onOpenSpace={(space) => replace({ name: 'space', space })}
+              onBack={back}
+            />
+          {/key}
+        {:else if view.name === 'space' && openSpace}
+          {const panel = $derived(openSpace.status === 'active' ? view.panel : undefined)}
+          {#if panel === 'people' || panel === 'person'}
+            <SpacePeopleView
+              {backend}
+              space={openSpace}
+              member={view.member}
+              busy={spaceBusy}
+              run={runSpaceChange}
+              onOpen={(member) =>
+                openSpace && go({ name: 'space', space: openSpace.space_id, panel: 'person', member })}
+              onBack={back}
+            />
+          {:else if panel === 'invite'}
+            <SpaceInviteView
+              {backend}
+              space={openSpace}
+              busy={spaceBusy}
+              run={runSpaceChange}
+              onNotify={notify}
+              onBack={back}
+            />
+          {:else if panel === 'add'}
+            <SpaceAddRecipesView
+              {backend}
+              space={openSpace}
+              {recipes}
+              busy={spaceBusy}
+              run={runSpaceChange}
+              onAdd={() => go({ name: 'add' })}
+              onBack={back}
+            />
+          {:else}
+            {#key openSpace.space_id}
+              <SpaceDetailView
+                {backend}
+                space={openSpace}
+                {panel}
+                busy={spaceBusy}
+                run={runSpaceChange}
+                onGo={(next) => openSpace && go({ name: 'space', space: openSpace.space_id, panel: next })}
+                onSeeRecipes={() => openSpace && go({ name: 'recipes', filter: openSpace.space_id })}
+                onPaste={() => go({ name: 'spaces', panel: 'paste' })}
+                onBack={back}
+              />
+            {/key}
+          {/if}
+        {:else if view.name === 'put' && current}
+          <PutInSpaceView
+            item={current}
+            spaces={activeSpaces}
+            busy={spaceBusy}
+            onPut={(space) => void putInSpace(space)}
+            onBack={back}
           />
         {:else if view.name === 'add'}
           <AddRecipeView
@@ -609,6 +988,7 @@
             {backend}
             {voice}
             recipeId={view.id}
+            sharedIn={spaceNames(current?.spaces ?? [])}
             onBack={back}
             onSaved={(item) => void savedFromForm(item, 'Cambios guardados')}
           />
@@ -634,6 +1014,7 @@
             onRestored={refresh}
             onSyncConflicts={enqueueSyncConflicts}
             {mailboxRefreshTick}
+            onSpaces={hasSpaces ? () => go({ name: 'spaces' }) : undefined}
             extra={extraSettings}
           />
         {:else if view.name === 'recipe' && current}
@@ -655,12 +1036,31 @@
             onDelete={remove}
             onCook={() => current && go({ name: 'cook', id: current.doc.id })}
             onRate={rateRecipe}
+            spaces={activeSpaces}
+            busy={spaceBusy}
+            onPutInSpace={choosePlace}
+            onRetire={retire}
+            onSaveCopy={backend.saveSpaceRecipeCopy ? () => void saveCopy() : undefined}
           />
+        {:else if !removing && (view.name === 'recipe' || view.name === 'put')}
+          <div class="page">
+            <BackHeader onBack={back} />
+            <h1>Esta receta ya no está</h1>
+            <p>La han quitado del buzón. Si guardaste una copia en tus recetas, la sigues teniendo.</p>
+          </div>
+        {:else if view.name === 'space'}
+          <div class="page">
+            <BackHeader onBack={back} />
+            <h1>Este buzón ya no está</h1>
+            <p>Lo has quitado de tu lista.</p>
+          </div>
         {/if}
       </main>
     </div>
   {/if}
 </div>
+
+<p class="visually-hidden" role="status">{spaceBusy ? 'Un momento…' : ''}</p>
 
 <Notices message={toast} error={errorNotice} screen={view} onCloseError={() => (errorNotice = null)} />
 

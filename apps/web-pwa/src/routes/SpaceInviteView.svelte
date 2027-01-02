@@ -59,7 +59,10 @@
       </ol>
       <InstallApp onTry={() => onGo('/app')} />
       <h2>Si el enlace no abre la aplicación</h2>
-      <p>Cópialo. Después, en la aplicación, entra en «Buzones» y pulsa «Tengo una invitación».</p>
+      <p>
+        Cópialo. Después, en la aplicación, entra en «Ajustes», abre
+        «Buzones» y pulsa «Tengo una invitación».
+      </p>
       <button type="button" class="btn-pill btn-neutral main-action" onclick={() => void copy()}>
         Copiar la invitación
       </button>

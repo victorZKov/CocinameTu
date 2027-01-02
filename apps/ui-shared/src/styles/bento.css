@@ -562,6 +562,17 @@ html[data-letra='grande'] {
   }
 }
 
+/* Lo mismo con la letra grande del sistema, que la consulta anterior no ve. */
+@container bento-stage (inline-size < 12em) {
+  h1,
+  h2,
+  .row-text {
+    hyphens: auto;
+    /* Solo las palabras largas. */
+    hyphenate-limit-chars: 9 4 3;
+  }
+}
+
 .legal-text ul {
   grid-template-columns: minmax(0, 1fr);
 }

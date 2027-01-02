@@ -12,9 +12,13 @@
     onReceive: () => void;
     onOpen: (id: string) => void;
     onSeeAll: () => void;
+    /** Ausente donde no hay avisos. */
+    onNotices?: () => void;
+    /** Avisos sin ver. */
+    unseen?: number;
   }
 
-  let { recipes, ways, onAdd, onReceive, onOpen, onSeeAll }: Props = $props();
+  let { recipes, ways, onAdd, onReceive, onOpen, onSeeAll, onNotices, unseen = 0 }: Props = $props();
 
   const wayButton: Record<AddWay, { label: string; icon: IconName }> = {
     speak: { label: 'Dictarla', icon: 'mic' },
@@ -32,6 +36,15 @@
 </script>
 
 <div class="page">
+  {#if onNotices}
+    <button type="button" class="btn-pill btn-neutral bell" onclick={onNotices}>
+      <Icon name="bell" size={24} />
+      Avisos
+      {#if unseen > 0}
+        <span class="unseen">{unseen}</span>{' '}<span class="visually-hidden">sin ver</span>
+      {/if}
+    </button>
+  {/if}
   {#if idea}
     <h1>¿Qué cocinamos hoy{name ? `, ${name}` : ''}?</h1>
     <section class="hero" aria-labelledby="idea-title">
@@ -106,6 +119,21 @@
 </div>
 
 <style>
+  .bell {
+    align-self: flex-end;
+    max-inline-size: 100%;
+  }
+
+  .unseen {
+    min-inline-size: 1.7em;
+    padding-inline: 0.4em;
+    border-radius: var(--radius-pill);
+    background: var(--color-action);
+    color: #fff;
+    line-height: 1.7;
+    text-align: center;
+  }
+
   .hero {
     overflow: hidden;
     border-radius: var(--radius-bento);

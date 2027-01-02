@@ -37,6 +37,8 @@
     onRestored?: () => Promise<void> | void;
     onSyncConflicts?: (previews: ImportPreview[]) => void;
     mailboxRefreshTick?: number;
+    /** Abre los buzones compartidos. Ausente donde no los hay. */
+    onSpaces?: () => void;
     /** Ajustes propios de la web. */
     extra?: Snippet;
   }
@@ -53,6 +55,7 @@
     onRestored,
     onSyncConflicts,
     mailboxRefreshTick = 0,
+    onSpaces,
     extra,
   }: Props = $props();
 
@@ -692,7 +695,18 @@
           </button>
         </li>
       {/if}
-      {#if canManageMailboxes}
+      {#if onSpaces}
+        <li>
+          <button type="button" class="row" onclick={onSpaces}>
+            <span class="row-icon"><Icon name="mailbox" /></span>
+            <span class="row-text">
+              <strong>Buzones</strong>
+              <small>Comparte recetas con tu familia o tus amigos</small>
+            </span>
+            <span class="row-arrow"><Icon name="arrow" size={22} /></span>
+          </button>
+        </li>
+      {:else if canManageMailboxes}
         <li>
           <button type="button" class="row" onclick={() => onGo('mailbox')}>
             <span class="row-icon"><Icon name="inbox" /></span>

@@ -7,9 +7,13 @@
     no: string;
     onYes: () => void;
     onNo: () => void;
+    /** Tercera respuesta, entre las otras dos. */
+    also?: { label: string; onPick: () => void };
+    /** La respuesta afirmativa no borra ni quita nada. */
+    harmless?: boolean;
   }
 
-  let { open, question, detail, yes, no, onYes, onNo }: Props = $props();
+  let { open, question, detail, yes, no, onYes, onNo, also, harmless = false }: Props = $props();
   let dialogEl: HTMLDialogElement | undefined = $state();
   // Puede haber varias confirmaciones montadas a la vez y cada una necesita sus propios ids.
   const uid = $props.id();
@@ -32,7 +36,18 @@
     <h2 id="{uid}-question">{question}</h2>
     <p id="{uid}-detail">{detail}</p>
     <button type="button" class="btn-pill btn-neutral main-action" onclick={onNo}>{no}</button>
-    <button type="button" class="btn-pill btn-danger main-action" onclick={onYes}>{yes}</button>
+    {#if also}
+      <button type="button" class="btn-pill btn-neutral main-action" onclick={also.onPick}>
+        {also.label}
+      </button>
+    {/if}
+    <button
+      type="button"
+      class={['btn-pill main-action', harmless ? 'btn-primary-tangerine' : 'btn-danger']}
+      onclick={onYes}
+    >
+      {yes}
+    </button>
   </div>
 </dialog>
 
@@ -45,7 +60,8 @@
     overflow-wrap: anywhere;
   }
 
-  .btn-danger {
+  .btn-danger,
+  .btn-primary-tangerine {
     hyphens: auto;
   }
 </style>

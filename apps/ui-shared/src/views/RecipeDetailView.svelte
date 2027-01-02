@@ -4,11 +4,15 @@
   import Icon from '../components/Icon.svelte';
   import NutritionRingsCard from '../components/NutritionRingsCard.svelte';
   import PeopleStepper from '../components/PeopleStepper.svelte';
+  import SpaceMarks from '../components/SpaceMarks.svelte';
   import VariantSuggestionDrawer from '../components/VariantSuggestionDrawer.svelte';
+  import { spaceNames } from '../spaceWords.js';
   import type {
     NutritionPerServingView,
     RecipeCardItem,
+    RecipeSpaceMark,
     ScaledRecipe,
+    SpaceView,
     SubstitutionGoal,
     VariantSuggestionItem,
   } from '../types.js';
@@ -28,9 +32,17 @@
     onPhoto: (file: File) => void;
     onSend: () => void;
     onEdit: () => void;
-    onDelete: () => void;
+    /** `alsoFromSpaces`: quitarla también de los buzones en los que está. */
+    onDelete: (alsoFromSpaces: boolean) => void;
     onCook: () => void;
     onRate?: (rating: number | null) => void;
+    /** Buzones en los que se está. */
+    spaces?: SpaceView[];
+    /** Hay un cambio de buzones en marcha. */
+    busy?: boolean;
+    onPutInSpace?: () => void;
+    onRetire?: (mark: RecipeSpaceMark) => void;
+    onSaveCopy?: () => void;
   }
 
   let {
@@ -51,9 +63,22 @@
     onDelete,
     onCook,
     onRate,
+    spaces = [],
+    busy = false,
+    onPutInSpace,
+    onRetire,
+    onSaveCopy,
   }: Props = $props();
 
   let askDelete = $state(false);
+  let retiring = $state.raw<RecipeSpaceMark | null>(null);
+  let marks = $derived(item.spaces ?? []);
+  let ownMarks = $derived(marks.filter((mark) => mark.mine));
+  let from = $derived(ownMarks.length === 1 ? 'del buzón' : 'de los buzones');
+  let canPut = $derived(
+    !item.read_only &&
+      spaces.some((space) => !marks.some((mark) => mark.space_id === space.space_id)),
+  );
   let photoInput: HTMLInputElement | undefined = $state();
   let servings = $derived(scaled?.target_servings ?? item.doc.servings_base);
   let ingredients = $derived(
@@ -66,7 +91,7 @@
       item.times_cooked > 0
         ? `Cocinada ${item.times_cooked} ${item.times_cooked === 1 ? 'vez' : 'veces'}`
         : '',
-      item.shared_by ? `Te la envió ${item.shared_by}` : '',
+      item.shared_by && marks.length === 0 ? `Te la envió ${item.shared_by}` : '',
     ]
       .filter(Boolean)
       .join('. '),
@@ -110,23 +135,73 @@
     {/if}
   </header>
 
+  {#if marks.length > 0 || canPut}
+    <section class="block" aria-label="Buzones">
+      {#if marks.length > 0}
+        <SpaceMarks {marks} />
+        <p>
+          {#each marks as mark (mark.space_id)}
+            {mark.mine ? 'La pusiste tú' : `La puso ${mark.author_name || 'otra persona'}`} en {mark.name}.{' '}
+          {/each}
+          {#if item.read_only && ownMarks.length === 0}Si la corrige, aquí también cambia.{/if}
+        </p>
+      {/if}
+      {#if item.read_only && onSaveCopy}
+        <button
+          type="button"
+          class="btn-pill btn-neutral main-action"
+          aria-disabled={busy}
+          onclick={onSaveCopy}
+        >
+          Guardar en mis recetas
+        </button>
+        <p class="lead">Guárdala si quieres tener tu propia copia y cambiarla a tu gusto.</p>
+      {/if}
+      {#if canPut}
+        <button
+          type="button"
+          class="btn-pill btn-neutral main-action"
+          aria-disabled={busy}
+          onclick={onPutInSpace}
+        >
+          <Icon name="mailbox" size={24} />
+          {marks.length > 0 ? 'Poner en otro buzón' : 'Poner en un buzón'}
+        </button>
+      {/if}
+      {#each marks.filter((mark) => mark.can_retire) as mark (mark.space_id)}
+        <button
+          type="button"
+          class="btn-pill btn-neutral main-action"
+          aria-disabled={busy}
+          onclick={() => {
+            if (!busy) retiring = mark;
+          }}
+        >
+          {marks.length > 1 ? `Quitar de ${mark.name}` : 'Quitar del buzón'}
+        </button>
+      {/each}
+    </section>
+  {/if}
+
   <div class="rounds">
     <button type="button" class="round" onclick={onSend}>
       <span><Icon name="send" size={28} /></span>
       Enviar
     </button>
-    <button type="button" class="round" onclick={() => photoInput?.click()}>
-      <span><Icon name="camera" size={28} /></span>
-      {item.cover_data_url ? 'Cambiar foto' : 'Poner foto'}
-    </button>
-    <button type="button" class="round" onclick={onEdit}>
-      <span><Icon name="write" size={28} /></span>
-      Corregir
-    </button>
-    <button type="button" class="round" onclick={() => (askDelete = true)}>
-      <span><Icon name="trash" size={28} /></span>
-      Borrar
-    </button>
+    {#if !item.read_only}
+      <button type="button" class="round" onclick={() => photoInput?.click()}>
+        <span><Icon name="camera" size={28} /></span>
+        {item.cover_data_url ? 'Cambiar foto' : 'Poner foto'}
+      </button>
+      <button type="button" class="round" onclick={onEdit}>
+        <span><Icon name="write" size={28} /></span>
+        Corregir
+      </button>
+      <button type="button" class="round" onclick={() => (askDelete = true)}>
+        <span><Icon name="trash" size={28} /></span>
+        Borrar
+      </button>
+    {/if}
   </div>
   <input
     bind:this={photoInput}
@@ -199,16 +274,54 @@
   </div>
 </article>
 
+{#if ownMarks.length > 0}
+  <ConfirmDialog
+    open={askDelete}
+    question="¿Quitarla también {from}?"
+    detail={`«${item.doc.title}» está en ${spaceNames(ownMarks)}. Si no la quitas, todos la seguiréis viendo allí, pero ya no podrás corregirla. Borrarla no se puede deshacer.`}
+    yes="Borrarla y quitarla {from}"
+    no="No borrarla"
+    also={{
+      label: `Borrarla y dejarla en ${ownMarks.length === 1 ? 'el buzón' : 'los buzones'}`,
+      onPick: () => {
+        askDelete = false;
+        onDelete(false);
+      },
+    }}
+    onNo={() => (askDelete = false)}
+    onYes={() => {
+      askDelete = false;
+      onDelete(true);
+    }}
+  />
+{:else}
+  <ConfirmDialog
+    open={askDelete}
+    question="¿Borrar esta receta?"
+    detail={`«${item.doc.title}» desaparecerá de tus recetas y no podrás recuperarla.`}
+    yes="Sí, borrarla"
+    no="No, dejarla"
+    onNo={() => (askDelete = false)}
+    onYes={() => {
+      askDelete = false;
+      onDelete(false);
+    }}
+  />
+{/if}
+
 <ConfirmDialog
-  open={askDelete}
-  question="¿Borrar esta receta?"
-  detail={`«${item.doc.title}» desaparecerá de tus recetas y no podrás recuperarla.`}
-  yes="Sí, borrarla"
+  open={retiring !== null}
+  question="¿Quitarla de {retiring?.name ?? ''}?"
+  detail={!item.read_only
+    ? 'Las demás personas dejarán de verla. Tú la sigues teniendo en tus recetas.'
+    : 'Dejará de verla todo el mundo en el buzón, tú también. No se puede deshacer.'}
+  yes="Sí, quitarla"
   no="No, dejarla"
-  onNo={() => (askDelete = false)}
+  onNo={() => (retiring = null)}
   onYes={() => {
-    askDelete = false;
-    onDelete();
+    const mark = retiring;
+    retiring = null;
+    if (mark) onRetire?.(mark);
   }}
 />
 

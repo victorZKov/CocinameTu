@@ -77,17 +77,24 @@
     return { title, subtitle, dedication, binding_type, trim_size, paper_ppi, template_style };
   }
 
-  let loaded = false;
+  /** Recetas con las que se ha preparado el libro. Pueden llegar o irse con los buzones. */
+  let prepared = '';
   $effect(() => {
-    if (loaded || recipes.length === 0) return;
-    loaded = true;
+    const ids = recipes
+      .map((item) => item.doc.id)
+      .sort()
+      .join(' ');
+    if (!ids || ids === prepared) return;
+    prepared = ids;
     void refresh();
   });
 
   async function refresh(): Promise<void> {
     error = '';
     try {
-      book = await backend.previewBookStudio(spec());
+      const next = await backend.previewBookStudio(spec());
+      // Mientras contestaba se puede haber escrito el título.
+      book = { ...next, ...spec() };
       change(updateSelection(selection, book.chapters));
     } catch (err) {
       error = userMessage(err, 'No se ha podido preparar el libro.');

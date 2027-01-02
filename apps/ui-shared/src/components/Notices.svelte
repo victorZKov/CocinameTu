@@ -36,15 +36,18 @@
   let space = $state(0);
 
   /**
-   * La confirmación está fija arriba. Si taparía el título de la pantalla, la página le deja ese
+   * La confirmación está fija arriba. Si taparía «Volver» o el título de la pantalla, la página le deja ese
    * sitio y lo conserva hasta la pantalla siguiente: quitarlo antes movería los botones mientras
    * alguien va a pulsarlos.
    */
   function reserveSpace(notice: HTMLElement) {
     const observer = new ResizeObserver(() => {
-      const title = document.querySelector('main h1')?.getBoundingClientRect();
       const own = notice.getBoundingClientRect();
-      if (title && title.top < own.bottom && title.bottom > own.top) space = own.height;
+      const covered = [...document.querySelectorAll('main h1, main .back')].some((element) => {
+        const box = element.getBoundingClientRect();
+        return box.height > 0 && box.top < own.bottom && box.bottom > own.top;
+      });
+      if (covered) space = own.height;
     });
     observer.observe(notice);
     return () => observer.disconnect();

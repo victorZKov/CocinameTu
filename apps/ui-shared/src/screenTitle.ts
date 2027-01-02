@@ -25,12 +25,28 @@ const settingsPanels = {
   privacy: 'Privacidad',
 };
 
-/** El nombre de la pantalla, para el título de la página. `recipe` es el de la receta abierta. */
-export function screenTitle(view: AppView, recipe: string | undefined): string {
-  return `${screenName(view, recipe)} · CocinameTu`;
+const spacesPanels = {
+  create: 'Crear un buzón',
+  paste: 'Tengo una invitación',
+};
+
+const spacePanels = {
+  people: 'Personas del buzón',
+  person: 'Una persona del buzón',
+  invite: 'Invitar a alguien',
+  rename: 'Cambiar el nombre',
+  add: 'Poner una receta',
+};
+
+/**
+ * El nombre de la pantalla, para el título de la página. `recipe` es el de la receta abierta y
+ * `space`, el del buzón abierto.
+ */
+export function screenTitle(view: AppView, recipe: string | undefined, space?: string): string {
+  return `${screenName(view, recipe, space)} · CocinameTu`;
 }
 
-function screenName(view: AppView, recipe: string | undefined): string {
+function screenName(view: AppView, recipe: string | undefined, space: string | undefined): string {
   switch (view.name) {
     case 'welcome':
       return `Para empezar, paso ${view.step + 1}`;
@@ -54,5 +70,15 @@ function screenName(view: AppView, recipe: string | undefined): string {
       return recipe ? `Corregir: ${recipe}` : 'Corregir la receta';
     case 'cook':
       return recipe ? `Cocinar: ${recipe}` : 'Cocinar';
+    case 'put':
+      return recipe ? `Poner en un buzón: ${recipe}` : 'Poner en un buzón';
+    case 'spaces':
+      return view.panel ? spacesPanels[view.panel] : 'Buzones';
+    case 'space':
+      return [view.panel && spacePanels[view.panel], space ?? 'Buzón'].filter(Boolean).join(': ');
+    case 'join':
+      return 'Invitación a un buzón';
+    case 'notices':
+      return 'Avisos';
   }
 }

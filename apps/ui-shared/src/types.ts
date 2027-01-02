@@ -126,13 +126,20 @@ export interface SetupState {
 export type AppView =
   | { name: 'welcome'; step: number }
   | { name: 'home' }
-  | { name: 'recipes' }
+  /** `filter`: `mine` o el `space_id` de un buzón. Sin él, todas. */
+  | { name: 'recipes'; filter?: string }
   | { name: 'book'; panel?: 'recipes' | 'text' | 'cover' | 'chapters' | 'part' | 'done' }
   | { name: 'settings'; panel?: 'copy' | 'restore' | 'computer' | 'mailbox' | 'privacy' }
   | { name: 'add'; way?: AddWay; step?: number }
   | { name: 'recipe'; id: string }
   | { name: 'edit'; id: string }
-  | { name: 'cook'; id: string };
+  | { name: 'cook'; id: string }
+  /** Poner en un buzón la receta `id`. */
+  | { name: 'put'; id: string }
+  | { name: 'spaces'; panel?: 'create' | 'paste' }
+  | { name: 'space'; space: string; panel?: 'people' | 'person' | 'invite' | 'rename' | 'add'; member?: string }
+  | { name: 'join'; link: string }
+  | { name: 'notices' };
 
 export interface FlavorProfile {
   sweet: number;
@@ -188,6 +195,87 @@ export interface RecipeCardItem {
   shared_by?: string | null;
   /** `id` de la receta de la que esta es variante familiar, si lo es. */
   variant_of_recipe_id?: string | null;
+  /** Buzones en los que está. Ausente en la web. */
+  spaces?: RecipeSpaceMark[];
+  /** La puso otra persona en un buzón: no se puede corregir ni borrar. */
+  read_only?: boolean;
+}
+
+// --- Buzones compartidos (Fase 9, `BUZONES_SPEC.md` §3.1) ---
+
+export type SpaceStatus = 'waiting' | 'active' | 'rejected' | 'left' | 'removed' | 'closed';
+
+export interface SpaceMemberView {
+  member_id: string;
+  name: string;
+  admin: boolean;
+  founder: boolean;
+  me: boolean;
+}
+
+export interface SpaceRequestView {
+  member_id: string;
+  name: string;
+}
+
+export interface SpaceView {
+  space_id: string;
+  name: string;
+  /** De 0 a 5. */
+  color: number;
+  status: SpaceStatus;
+  my_name: string;
+  admin: boolean;
+  can_close: boolean;
+  last_admin: boolean;
+  members: SpaceMemberView[];
+  requests: SpaceRequestView[];
+  recipe_count: number;
+  muted: boolean;
+  unsent_changes: number;
+}
+
+/** Buzón en el que está una receta. */
+export interface RecipeSpaceMark {
+  space_id: string;
+  name: string;
+  color: number;
+  author_name: string;
+  mine: boolean;
+  can_retire: boolean;
+}
+
+export type SpaceNoticeKind =
+  | 'join_request'
+  | 'admitted'
+  | 'rejected'
+  | 'new_recipes'
+  | 'member_joined'
+  | 'member_left'
+  | 'became_admin'
+  | 'removed'
+  | 'closed';
+
+export interface SpaceNotice {
+  id: string;
+  space_id: string;
+  space_name: string;
+  kind: SpaceNoticeKind;
+  person: string | null;
+  count: number;
+  recipe_id: string | null;
+  member_id: string | null;
+  /** Segundos desde 1970. */
+  at: number;
+  seen: boolean;
+}
+
+export interface SpaceInvitePreview {
+  space_id: string;
+  space_name: string;
+  invited_by: string;
+  /** Situación en ese buzón, si ya se conoce. */
+  status: SpaceStatus | null;
 }
 
 export interface ScaledIngredient {
@@ -613,4 +701,36 @@ export interface RecetarioBackend {
   pullLinkedBrowsersSync?(): Promise<SyncPullResult>;
   /** Cambios de ordenadores aún sin decidir, guardados en el móvil. No usa la red. */
   pendingSyncConflicts?(): Promise<ImportPreview[]>;
+
+  // Buzones compartidos. Ausentes en la web. Los cambios de miembros necesitan conexión; poner,
+  // corregir y quitar recetas, no.
+  /** No usa la red. */
+  listSpaces?(): Promise<SpaceView[]>;
+  /** Usa la red. Después hay que volver a pedir los buzones, las recetas y los avisos. */
+  syncSpaces?(): Promise<{ offline: boolean }>;
+  createSpace?(name: string, myName: string): Promise<SpaceView>;
+  renameSpace?(spaceId: string, name: string): Promise<void>;
+  closeSpace?(spaceId: string): Promise<void>;
+  leaveSpace?(spaceId: string): Promise<void>;
+  /** Quita de la lista un buzón en el que ya no se está. */
+  forgetSpace?(spaceId: string): Promise<void>;
+  /** Silencia los avisos de recetas nuevas. */
+  muteSpace?(spaceId: string, muted: boolean): Promise<void>;
+  /** `text` puede ser el mensaje entero en el que venía el enlace. */
+  previewSpaceInvite?(text: string): Promise<SpaceInvitePreview>;
+  requestJoinSpace?(text: string, myName: string): Promise<SpaceView>;
+  cancelJoinSpace?(spaceId: string): Promise<void>;
+  spaceInviteLink?(spaceId: string): Promise<string>;
+  /** Crea otro enlace; el anterior deja de servir. */
+  renewSpaceInvite?(spaceId: string): Promise<string>;
+  admitToSpace?(spaceId: string, memberId: string): Promise<void>;
+  rejectFromSpace?(spaceId: string, memberId: string): Promise<void>;
+  setSpaceAdmin?(spaceId: string, memberId: string, admin: boolean): Promise<void>;
+  removeFromSpace?(spaceId: string, memberId: string): Promise<void>;
+  putRecipeInSpace?(recipeId: string, spaceId: string): Promise<void>;
+  retireRecipeFromSpace?(recipeId: string, spaceId: string): Promise<void>;
+  /** Guarda una copia propia y devuelve su `id`. */
+  saveSpaceRecipeCopy?(recipeId: string): Promise<string>;
+  listNotices?(): Promise<SpaceNotice[]>;
+  markNoticesSeen?(): Promise<void>;
 }

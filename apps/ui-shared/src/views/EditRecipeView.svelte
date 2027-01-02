@@ -9,11 +9,13 @@
     /** Dictado, si el móvil puede escuchar. */
     voice: Dictation | null;
     recipeId: string;
+    /** Nombres de los buzones en los que está. */
+    sharedIn?: string;
     onBack: () => void;
     onSaved: (item: RecipeCardItem) => void;
   }
 
-  let { backend, voice, recipeId, onBack, onSaved }: Props = $props();
+  let { backend, voice, recipeId, sharedIn = '', onBack, onSaved }: Props = $props();
 
   let fields = $state<WrittenRecipe | null>(null);
   let busy = $state(false);
@@ -47,6 +49,9 @@
 <form class="page" novalidate onsubmit={save}>
   <BackHeader {onBack} label="Volver sin cambiar nada" />
   <h1>Corregir la receta</h1>
+  {#if sharedIn}
+    <p class="lead">Está en {sharedIn}. Lo que cambies, cambia también para las demás personas.</p>
+  {/if}
   <p class="visually-hidden" role="status">{busy ? 'Guardando…' : ''}</p>
 
   {#if fields}
