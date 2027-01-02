@@ -35,7 +35,11 @@
     max-inline-size: 62ch;
   }
 
+  /* Con la letra muy grande el botón encoge y parte su texto en vez de salirse de la pantalla. */
   button {
-    flex: 1 0 auto;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    padding-inline: min(1.25rem, 3vw);
+    overflow-wrap: anywhere;
   }
 </style>
