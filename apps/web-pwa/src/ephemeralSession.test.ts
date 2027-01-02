@@ -78,9 +78,13 @@ describe('ephemeral_ram beforeunload protection', () => {
 });
 
 describe('ephemeral mode banner', () => {
-  it('renders visible RAM warning with quick actions to remember or export', () => {
-    expect(getEphemeralBannerCopy(0)).toContain('Sesión efímera en RAM');
-    expect(getEphemeralBannerCopy(2)).toContain('2 recetas solo en memoria');
+  it('renders a visible unsaved warning with quick actions to remember or export', () => {
+    expect(getEphemeralBannerCopy(0)).toContain('no se guardan');
+    expect(getEphemeralBannerCopy(1)).toContain('1 receta sin guardar. Se borrará si');
+    expect(getEphemeralBannerCopy(2)).toContain('2 recetas sin guardar. Se borrarán si');
+    for (const count of [0, 1, 2]) {
+      expect(getEphemeralBannerCopy(count)).not.toMatch(/efímera|RAM|memoria/);
+    }
 
     const { body } = render(EphemeralBanner, {
       props: {
@@ -91,8 +95,8 @@ describe('ephemeral mode banner', () => {
         onExport: () => undefined,
       },
     });
-    expect(body).toContain('Sesión efímera en RAM');
-    expect(body).toContain('se perderán al cerrar o recargar');
+    expect(body).toContain('Recetas sin guardar');
+    expect(body).toContain('Se borrarán si cierras o recargas esta página');
     expect(body).toContain('Guardar en este equipo');
     expect(body).toContain('Exportar copia (.cocina)');
   });

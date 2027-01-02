@@ -12,7 +12,7 @@
   let { recipeCount, busy, error, onEnableRemember, onExport }: Props = $props();
 </script>
 
-<aside class="ephemeral-banner" role="status" aria-live="polite" aria-label="Aviso de sesión efímera">
+<aside class="ephemeral-banner" role="status" aria-live="polite" aria-label="Recetas sin guardar">
   <div class="ephemeral-copy">
     <strong>Sin guardado en este equipo</strong>
     <p>{getEphemeralBannerCopy(recipeCount)}</p>

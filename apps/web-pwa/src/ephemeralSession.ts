@@ -46,7 +46,8 @@ export function syncBeforeUnloadWarning(
 export function getEphemeralBannerCopy(recipeCount: number): string {
   if (recipeCount > 0) {
     const label = recipeCount === 1 ? '1 receta' : `${recipeCount} recetas`;
-    return `Sesión efímera en RAM: tienes ${label} solo en memoria y se perderán al cerrar o recargar.`;
+    const lost = recipeCount === 1 ? 'Se borrará' : 'Se borrarán';
+    return `Tienes ${label} sin guardar. ${lost} si cierras o recargas esta página.`;
   }
-  return 'Sesión efímera en RAM: las recetas de esta sesión solo viven en memoria y se perderán al cerrar o recargar.';
+  return 'Las recetas que añadas no se guardan. Se borrarán si cierras o recargas esta página.';
 }
