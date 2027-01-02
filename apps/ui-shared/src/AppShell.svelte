@@ -218,8 +218,12 @@
   }
 
   function enqueueSyncConflicts(previews: ImportPreview[]): void {
-    if (previews.length === 0) return;
-    pendingSyncPreviews = [...pendingSyncPreviews, ...previews];
+    // Cada sincronización devuelve todo lo que sigue sin decidir, también lo que ya está en la cola.
+    const queued = new Set(pendingSyncPreviews.flatMap((p) => p.recipes.map((r) => r.sync_id)));
+    const added = previews
+      .map((p) => ({ ...p, recipes: p.recipes.filter((r) => !r.sync_id || !queued.has(r.sync_id)) }))
+      .filter((p) => p.recipes.length > 0);
+    if (added.length > 0) pendingSyncPreviews = [...pendingSyncPreviews, ...added];
   }
 
   async function pullSyncAtStartup(): Promise<void> {
@@ -240,7 +244,9 @@
         enqueueSyncConflicts(res.import_previews);
       }
     } catch {
-      // Sin conexión al arrancar: se reintentará al abrir Ordenadores conectados.
+      // Sin conexión al arrancar: la descarga se reintenta al abrir Ordenadores conectados; lo que
+      // ya estaba guardado sin decidir se enseña ahora.
+      enqueueSyncConflicts((await backend.pendingSyncConflicts?.().catch(() => [])) ?? []);
     }
   }
 

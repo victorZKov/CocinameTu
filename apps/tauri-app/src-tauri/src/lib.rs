@@ -38,8 +38,8 @@ use recetario_domain::relay_protocol::{
 };
 use recetario_domain::{
     new_uuid_v7, BookChapterPlan, BookOutline, Difficulty, DishCategory, ExtractionEngine,
-    FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SourceType, StepItem,
-    SubstitutionGoal,
+    FlavorProfile, IngredientItem, RecipeDocV1, ScaledRecipe, ScalingMode, SharedRecipeEntry,
+    SourceType, StepItem, SubstitutionGoal,
 };
 use recetario_heuristic_nlp::{
     apply_suggestions, build_written_recipe, review_recipe, RecipeReview, Suggestion, WrittenRecipe,
@@ -569,6 +569,8 @@ pub(crate) struct CoreInner {
     pub(crate) relay_base_url: String,
     /// Paquetes abiertos en la vista previa de importación, a la espera de la decisión del usuario.
     pending_imports: Vec<sharing::PendingImport>,
+    /// Cambios de ordenadores enseñados y sin decidir, por `sync_id`.
+    sync_offers: HashMap<String, SharedRecipeEntry>,
     /// Mapea `import_token` -> `(box_key, item_ids)` para confirmar `DELETE .../items/{item_id}` tras guardar/descartar.
     pub(crate) pending_mailbox_pickups: HashMap<String, (String, Vec<String>)>,
 }
@@ -699,6 +701,7 @@ impl TauriCoreState {
                 last_mailbox_invite,
                 relay_base_url: DEFAULT_RELAY_BASE_URL.to_string(),
                 pending_imports: Vec::new(),
+                sync_offers: HashMap::new(),
                 pending_mailbox_pickups: HashMap::new(),
             })),
         })
@@ -1660,6 +1663,7 @@ impl TauriCoreState {
             ref media_dir,
             ref mut last_backup_iso,
             ref mut pending_imports,
+            ref mut sync_offers,
             ref mut linked_browsers,
             ref mut mailboxes,
             ref mut last_mailbox_invite,
@@ -1683,6 +1687,7 @@ impl TauriCoreState {
         *mailboxes = restored_mailboxes;
         *last_mailbox_invite = restored_invite;
         pending_imports.clear();
+        sync_offers.clear();
         pending_mailbox_pickups.clear();
 
         Ok(BackupStatusDto {
@@ -2985,11 +2990,12 @@ pub mod commands {
         apply_suggestions, BackupStatusDto, BindingType, BookChapterDto, BookPreviewDto,
         BookSpecInputDto, CocinaFileExportDto, CollaborativeMailboxDto, CompiledBookDownloadDto,
         ExportedBackupDto, ExtractionEngine, HybridSearchResponseDto, ImportDecisionDto,
-        ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto, LinkedBrowserDto,
-        MailboxPickupPreviewDto, NutritionPerServingDto, OfflineQrDto, ParsedRecipeDraftDto,
-        PrintQuoteDto, RecipeCardDto, RecipeDocV1, RecipeReview, ScaledRecipe, ShareLinkDto,
-        ShareRequestDto, SourceType, Suggestion, SyncPullResultDto, TauriBoundaryError,
-        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
+        ImportPreviewDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
+        LinkedBrowserDto, MailboxPickupPreviewDto, NutritionPerServingDto, OfflineQrDto,
+        ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, RecipeReview,
+        ScaledRecipe, ShareLinkDto, ShareRequestDto, SourceType, Suggestion, SyncPullResultDto,
+        TauriBoundaryError, TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
+        BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -3441,6 +3447,13 @@ pub mod commands {
         state: State<'_, TauriCoreState>,
     ) -> Result<SyncPullResultDto, TauriBoundaryError> {
         state.pull_linked_browsers_sync().await
+    }
+
+    #[tauri::command]
+    pub fn cmd_pending_sync_conflicts(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<ImportPreviewDto>, TauriBoundaryError> {
+        state.pending_sync_conflicts()
     }
 }
 

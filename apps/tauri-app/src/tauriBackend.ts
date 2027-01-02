@@ -12,6 +12,7 @@ import type {
   ExtractionEngine,
   HybridSearchResponse,
   ImportDecision,
+  ImportPreview,
   ImportPreviewOutcome,
   ImportResult,
   ImportSource,
@@ -365,6 +366,10 @@ export class TauriIpcBackend implements RecetarioBackend {
 
   async revokeLinkedBrowser(channelId: string): Promise<LinkedBrowserView> {
     return invoke<LinkedBrowserView>('cmd_revoke_linked_browser', { channelId });
+  }
+
+  async pendingSyncConflicts(): Promise<ImportPreview[]> {
+    return invoke<ImportPreview[]>('cmd_pending_sync_conflicts');
   }
 
   async pullLinkedBrowsersSync(): Promise<SyncPullResult> {

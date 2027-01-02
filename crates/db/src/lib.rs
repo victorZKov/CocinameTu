@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 pub use sharing::{
     CollaborativeMailboxRow, ConflictMatch, ImportConflict, ImportOutcome, ImportResolution,
     LinkedBrowserRow, PendingSyncOp, PendingSyncOutboxRow, RecipeHistoryEntry, ShareLinkRecord,
+    SyncConflictChange, SyncConflictRow,
 };
 use thiserror::Error;
 
@@ -41,6 +42,7 @@ const MIGRATION_V2_SQL: &str = include_str!("migrations_v2.sql");
 const MIGRATION_V3_SQL: &str = include_str!("migrations_v3.sql");
 const MIGRATION_V4_SQL: &str = include_str!("migrations_v4.sql");
 const MIGRATION_V5_SQL: &str = include_str!("migrations_v5.sql");
+const MIGRATION_V6_SQL: &str = include_str!("migrations_v6.sql");
 /// Migraciones en orden; cada una se aplica una sola vez dentro de su propia transacción.
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, MIGRATION_V1_SQL),
@@ -48,6 +50,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (3, MIGRATION_V3_SQL),
     (4, MIGRATION_V4_SQL),
     (5, MIGRATION_V5_SQL),
+    (6, MIGRATION_V6_SQL),
 ];
 
 const FTS_STOPWORDS_ES: &[&str] = &[

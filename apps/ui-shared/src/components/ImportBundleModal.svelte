@@ -90,6 +90,17 @@
       : 0,
   );
 
+  /**
+   * En los cambios de un ordenador, no guardar nada también hay que poder confirmarlo: es lo que
+   * hace que no se vuelvan a enseñar.
+   */
+  let fromComputer = $derived(preview?.recipes.some((entry) => entry.sync_id) ?? false);
+  let keepLabel = $derived.by(() => {
+    const entries = preview?.recipes ?? [];
+    if (entries.some((entry) => entry.conflict.kind !== 'changed')) return 'No guardar';
+    return entries.length === 1 ? 'Dejar la mía' : 'Dejar las mías';
+  });
+
   let statusText = $derived.by(() => {
     if (busy) return step === 'review' ? 'Guardando…' : 'Abriendo…';
     return step === 'done' && result ? resultLines(result).join(' ') : '';
@@ -407,6 +418,11 @@
       // Las recetas ya están guardadas aunque mientras tanto se haya pasado a otro aviso.
       onImported(done);
       if (current !== session) return;
+      // Al dejar las cosas como estaban no hay «recetas guardadas» que anunciar.
+      if (fromComputer && decisions.every((decision) => decision.choice === 'skip')) {
+        onClose();
+        return;
+      }
       result = done;
       step = 'done';
     } catch (err) {
@@ -686,19 +702,23 @@
         {/each}
       </ul>
 
+      {#if fromComputer && recipesToWrite === 0}
+        <p class="lead">Si pulsas «{keepLabel}», no te lo volveremos a preguntar.</p>
+      {/if}
+
       <div class="modal-actions">
         <button type="button" class="btn-pill btn-neutral" onclick={onClose}>Cancelar</button>
         <button
           type="button"
           class="btn-pill btn-primary-tangerine"
-          disabled={!busy && recipesToWrite === 0}
+          disabled={!busy && recipesToWrite === 0 && !fromComputer}
           aria-disabled={busy}
           onclick={() => void applyChoices()}
         >
           {#if busy}
             Guardando…
           {:else if recipesToWrite === 0}
-            No hay nada que guardar
+            {fromComputer ? keepLabel : 'No hay nada que guardar'}
           {:else if recipesToWrite === 1}
             Guardar 1 receta
           {:else if recipesToWrite === preview.recipes.length}

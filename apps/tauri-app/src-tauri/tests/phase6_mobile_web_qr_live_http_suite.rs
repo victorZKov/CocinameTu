@@ -474,6 +474,119 @@ async fn conflicting_web_edit_requires_resolution() {
     server_handle.abort();
 }
 
+fn skip_all(preview: &recetario_tauri_app_lib::ImportPreviewDto) -> Vec<ImportDecisionDto> {
+    preview
+        .recipes
+        .iter()
+        .map(|recipe| ImportDecisionDto {
+            index: recipe.index,
+            choice: ImportChoiceDto::Skip,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn undecided_sync_conflicts_are_offered_again_until_decided() {
+    let _wasm_guard = WASM_SESSION_GUARD.lock().await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("abrir socket local");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let app = build_relay_router(RelayAppState::new_in_memory());
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!("sync-conflicts-{}", new_uuid_v7()));
+    let db_path = dir.join("recetario.sqlite");
+    let open =
+        || TauriCoreState::open_at_path(db_path.clone(), Some(dir.join("media"))).expect("abrir");
+    let mobile = open();
+    let mut local = Vec::new();
+    for n in 0..6 {
+        let doc = sample_web_recipe(new_uuid_v7(), &format!("Guiso número {n}"), "sal");
+        local.push(doc);
+    }
+    let linked = pair_mobile_and_web_live(&mobile, &base_url, "qrs-conflictos-343").await;
+    push_web_delta(&base_url, &linked.channel_id, 2, local.clone()).await;
+    let first = mobile.pull_linked_browsers_sync().await.expect("recibir");
+    assert_eq!(first.saved_new, 6);
+
+    let edited: Vec<RecipeDocV1> = local
+        .iter()
+        .map(|doc| {
+            let mut doc = doc.clone();
+            doc.author_note = Some("Cambiada en el ordenador".to_string());
+            doc
+        })
+        .collect();
+    push_web_delta(&base_url, &linked.channel_id, 3, edited).await;
+    let pull = mobile
+        .pull_linked_browsers_sync()
+        .await
+        .expect("conflictos");
+    assert_eq!(pull.conflicts_count, 6);
+    assert_eq!(pull.import_previews.len(), 1);
+
+    // Cerrar sin decidir y volver a sincronizar: lo mismo, con los mismos identificadores.
+    let again = mobile.pull_linked_browsers_sync().await.expect("otra vez");
+    assert_eq!(again.conflicts_count, 6);
+    assert_eq!(
+        again.import_previews[0].import_token,
+        pull.import_previews[0].import_token
+    );
+
+    // Cerrar y abrir la aplicación, sin servidor.
+    server_handle.abort();
+    let _ = server_handle.await;
+    drop(mobile);
+    let mobile = open();
+    let offered = mobile.pending_sync_conflicts().expect("sin conexión");
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].recipes.len(), 6);
+
+    // Decidir una no toca las demás.
+    mobile
+        .apply_import(
+            &offered[0].import_token,
+            &[ImportDecisionDto {
+                index: 2,
+                choice: ImportChoiceDto::UpdateExisting,
+            }],
+        )
+        .expect("cambiar la mía");
+    let rest = mobile.pending_sync_conflicts().expect("quedan");
+    assert_eq!(rest[0].recipes.len(), 5);
+
+    // Borrada en el móvil después de llegar el conflicto: se ofrece como nueva y se puede guardar.
+    let deleted = rest[0].recipes[0].card.doc.id.clone();
+    mobile.delete_recipe(&deleted).expect("borrar");
+    let rest = mobile.pending_sync_conflicts().expect("borrada");
+    assert!(matches!(rest[0].recipes[0].conflict, ImportConflict::New));
+    let saved = mobile
+        .apply_import(
+            &rest[0].import_token,
+            &[ImportDecisionDto {
+                index: 0,
+                choice: ImportChoiceDto::Save,
+            }],
+        )
+        .expect("guardar la borrada");
+    assert_eq!(saved.saved_new, 1);
+
+    let rest = mobile.pending_sync_conflicts().expect("quedan cuatro");
+    assert_eq!(rest[0].recipes.len(), 4);
+    mobile
+        .apply_import(&rest[0].import_token, &skip_all(&rest[0]))
+        .expect("dejar las mías");
+    assert!(mobile.pending_sync_conflicts().expect("nada").is_empty());
+    drop(mobile);
+    assert!(open().pending_sync_conflicts().expect("nada").is_empty());
+
+    destroy_web_session_core();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn already_processed_deltas_are_not_requested_again() {
     let _wasm_guard = WASM_SESSION_GUARD.lock().await;

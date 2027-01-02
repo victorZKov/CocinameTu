@@ -397,6 +397,8 @@ export type ImportConflictView =
 export interface ImportPreviewRecipe {
   /** Posición de la receta dentro del envío; identifica la decisión en `applyImport`. */
   index: number;
+  /** Solo en los cambios llegados de un ordenador: identifica el conflicto guardado. */
+  sync_id?: string;
   card: RecipeCardItem;
   conflict: ImportConflictView;
 }
@@ -604,4 +606,6 @@ export interface RecetarioBackend {
   listLinkedBrowsers?(): Promise<LinkedBrowserView[]>;
   revokeLinkedBrowser?(channelId: string): Promise<LinkedBrowserView>;
   pullLinkedBrowsersSync?(): Promise<SyncPullResult>;
+  /** Cambios de ordenadores aún sin decidir, guardados en el móvil. No usa la red. */
+  pendingSyncConflicts?(): Promise<ImportPreview[]>;
 }

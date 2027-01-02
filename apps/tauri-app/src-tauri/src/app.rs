@@ -482,6 +482,7 @@ pub fn try_run() -> tauri::Result<()> {
             commands::cmd_list_linked_browsers,
             commands::cmd_revoke_linked_browser,
             commands::cmd_pull_linked_browsers_sync,
+            commands::cmd_pending_sync_conflicts,
         ])
         .run(tauri::generate_context!())
 }

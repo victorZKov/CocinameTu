@@ -111,6 +111,30 @@ pub struct PendingSyncOutboxRow {
     pub revision: i64,
 }
 
+/// Receta de un ordenador que choca con la del móvil y sobre la que aún no se ha decidido.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncConflictRow {
+    /// Identifica esta versión: cambia si llega otra distinta de la misma receta.
+    pub id: String,
+    pub channel_id: String,
+    pub device_label: String,
+    pub recipe: RecipeDocV1,
+    pub cover_webp: Option<Vec<u8>>,
+}
+
+/// Lo que una descarga cambia en los conflictos guardados de un canal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncConflictChange {
+    Keep {
+        device_label: String,
+        recipe: Box<RecipeDocV1>,
+        cover_webp: Option<Vec<u8>>,
+    },
+    Drop {
+        recipe_id: String,
+    },
+}
+
 /// Buzón familiar colaborativo (`X-Wing`) persistido en SQLite con su semilla privada de 32 bytes
 /// y el secreto de organizador para confirmar recepción en el servidor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,17 +779,113 @@ impl Database {
         channel_id: &str,
         counter: u64,
     ) -> Result<(), DbError> {
-        let counter = i64::try_from(counter).map_err(|e| DbError::NumericConversion {
-            column: "last_accepted".to_string(),
+        upsert_accepted_counter(&self.conn, channel_id, counter)
+    }
+
+    /// Avanza el cursor del canal y guarda sus conflictos en una sola transacción: si el cursor
+    /// avanzase sin ellos, esos cambios no volverían a llegar.
+    pub fn record_pulled_sync(
+        &mut self,
+        channel_id: &str,
+        accepted_counter: u64,
+        last_pulled_seq: u64,
+        changes: &[SyncConflictChange],
+    ) -> Result<(), DbError> {
+        let now = current_unix_timestamp();
+        let tx = self.conn.transaction()?;
+        for change in changes {
+            match change {
+                SyncConflictChange::Keep {
+                    device_label,
+                    recipe,
+                    cover_webp,
+                } => {
+                    // Si llega otra vez lo mismo se conserva el `id`, para no enseñarlo dos veces.
+                    tx.execute(
+                        "INSERT INTO sync_conflicts (
+                            id, channel_id, recipe_id, device_label, recipe_json, cover_webp,
+                            received_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(channel_id, recipe_id) DO UPDATE SET
+                            id = CASE
+                                WHEN recipe_json = excluded.recipe_json
+                                     AND cover_webp IS excluded.cover_webp THEN id
+                                ELSE excluded.id
+                            END,
+                            device_label = excluded.device_label,
+                            recipe_json = excluded.recipe_json,
+                            cover_webp = excluded.cover_webp",
+                        params![
+                            new_uuid_v7(),
+                            channel_id,
+                            recipe.id,
+                            device_label,
+                            serde_json::to_string(recipe)?,
+                            cover_webp,
+                            now,
+                        ],
+                    )?;
+                }
+                SyncConflictChange::Drop { recipe_id } => {
+                    tx.execute(
+                        "DELETE FROM sync_conflicts WHERE channel_id = ?1 AND recipe_id = ?2",
+                        params![channel_id, recipe_id],
+                    )?;
+                }
+            }
+        }
+        upsert_accepted_counter(&tx, channel_id, accepted_counter)?;
+        let seq = i64::try_from(last_pulled_seq).map_err(|e| DbError::NumericConversion {
+            column: "last_pulled_seq".to_string(),
             detail: e.to_string(),
         })?;
-        self.conn.execute(
-            "INSERT INTO sync_delta_counters (channel_id, last_sent, last_accepted)
-             VALUES (?1, 1, ?2)
-             ON CONFLICT(channel_id) DO UPDATE SET
-                last_accepted = MAX(last_accepted, excluded.last_accepted)",
-            params![channel_id, counter],
+        tx.execute(
+            "UPDATE linked_browsers SET last_pulled_seq = ?2 WHERE channel_id = ?1",
+            params![channel_id, seq],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Conflictos sin decidir, agrupados por canal y en el orden en que llegaron.
+    pub fn list_sync_conflicts(&self) -> Result<Vec<SyncConflictRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, channel_id, device_label, recipe_json, cover_webp
+             FROM sync_conflicts
+             ORDER BY channel_id ASC, received_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        rows.into_iter()
+            .map(|(id, channel_id, device_label, recipe_json, cover_webp)| {
+                Ok(SyncConflictRow {
+                    id,
+                    channel_id,
+                    device_label,
+                    recipe: serde_json::from_str(&recipe_json)?,
+                    cover_webp,
+                })
+            })
+            .collect()
+    }
+
+    /// Borra los conflictos ya resueltos. Un `id` sustituido por otra versión no borra la nueva.
+    pub fn delete_sync_conflicts(&mut self, ids: &[String]) -> Result<(), DbError> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM sync_conflicts WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -783,11 +903,18 @@ impl Database {
             "DELETE FROM pending_sync_outbox WHERE channel_id = ?1",
             params![channel_id],
         )?;
+        tx.execute(
+            "DELETE FROM sync_conflicts WHERE channel_id = ?1",
+            params![channel_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Marca como revocado un navegador vinculado en SQLite y limpia su cola pendiente.
+    ///
+    /// Los cambios recibidos y sin decidir se conservan: la desconexión puede venir del ordenador, y
+    /// esas recetas ya no volverían a llegar.
     pub fn mark_linked_browser_revoked(&mut self, channel_id: &str) -> Result<(), DbError> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -998,6 +1125,25 @@ impl Database {
         }
         Ok(candidates)
     }
+}
+
+fn upsert_accepted_counter(
+    conn: &rusqlite::Connection,
+    channel_id: &str,
+    counter: u64,
+) -> Result<(), DbError> {
+    let counter = i64::try_from(counter).map_err(|e| DbError::NumericConversion {
+        column: "last_accepted".to_string(),
+        detail: e.to_string(),
+    })?;
+    conn.execute(
+        "INSERT INTO sync_delta_counters (channel_id, last_sent, last_accepted)
+         VALUES (?1, 1, ?2)
+         ON CONFLICT(channel_id) DO UPDATE SET
+            last_accepted = MAX(last_accepted, excluded.last_accepted)",
+        params![channel_id, counter],
+    )?;
+    Ok(())
 }
 
 fn preview_stored_recipe(input: &SaveRecipeInput) -> StoredRecipe {
@@ -1717,6 +1863,43 @@ mod tests {
         let list = reopened.list_linked_browsers().expect("list");
         assert!(list[0].revoked);
         assert!(!list[0].revocation_pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_at_v5_gains_the_sync_conflicts_table() {
+        let dir = std::env::temp_dir().join(format!("sync-conflicts-v6-{}", new_uuid_v7()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("recetario.sqlite");
+        {
+            let db = Database::open(&path).expect("open");
+            db.conn
+                .execute_batch(
+                    "DROP TABLE sync_conflicts; DELETE FROM schema_migrations WHERE version = 6;",
+                )
+                .expect("back to v5");
+        }
+
+        let mut db = Database::open(&path).expect("migrate");
+        db.record_pulled_sync(
+            "ch",
+            1,
+            1,
+            &[SyncConflictChange::Keep {
+                device_label: "Firefox Casa".to_string(),
+                recipe: Box::new(croquetas()),
+                cover_webp: None,
+            }],
+        )
+        .expect("record");
+        assert_eq!(db.list_sync_conflicts().expect("list").len(), 1);
+        // Si se desconecta el ordenador, sus cambios siguen pendientes; si lo desconecta el móvil, no.
+        db.mark_linked_browser_revoked("ch").expect("revoke");
+        assert_eq!(db.list_sync_conflicts().expect("list").len(), 1);
+        db.mark_linked_browser_revocation_pending("ch")
+            .expect("disconnect from the phone");
+        assert!(db.list_sync_conflicts().expect("list").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

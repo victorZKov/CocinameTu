@@ -22,7 +22,7 @@ use recetario_crypto::{
 };
 use recetario_db::{
     Database, DbError, ImportConflict, ImportOutcome, ImportResolution, PendingSyncOp,
-    ShareLinkRecord, StoredRecipe,
+    ShareLinkRecord, StoredRecipe, SyncConflictChange,
 };
 use recetario_domain::relay_protocol::{
     current_unix_seconds, ListMailboxItemsResponse, ListSyncDeltasResponse, MailboxItemMeta,
@@ -131,6 +131,9 @@ pub enum ImportSourceDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportPreviewRecipeDto {
     pub index: usize,
+    /// Solo en los cambios de un ordenador: identifica el conflicto guardado que se enseña.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
     pub card: RecipeCardDto,
     pub conflict: ImportConflict,
 }
@@ -220,11 +223,59 @@ pub struct MailboxPickupPreviewDto {
     pub total_fetched: usize,
 }
 
+/// Prefijo del `import_token` de los cambios de un ordenador; le siguen los `sync_id` en orden.
+const SYNC_TOKEN_PREFIX: &str = "sync:";
+
 /// Paquete abierto y pendiente de que el usuario decida qué guardar.
 pub(crate) struct PendingImport {
     token: String,
     bundle: ShareBundleV1,
 }
+
+fn invalid_decision() -> TauriBoundaryError {
+    sharing_error(
+        "invalid_decision",
+        "Alguna decisión de importación no corresponde con ninguna receta del paquete.",
+    )
+}
+
+fn sync_bundle(bundle_title: Option<String>, recipes: Vec<SharedRecipeEntry>) -> ShareBundleV1 {
+    ShareBundleV1 {
+        bundle_version: 1,
+        bundle_title,
+        shared_by: None,
+        exported_at: current_unix_seconds(),
+        recipes,
+    }
+}
+
+/// Cada receta del paquete comparada con el recetario local.
+fn preview_recipes(
+    inner: &CoreInner,
+    bundle: &ShareBundleV1,
+) -> Result<Vec<ImportPreviewRecipeDto>, TauriBoundaryError> {
+    let mut recipes = Vec::with_capacity(bundle.recipes.len());
+    for (index, entry) in bundle.recipes.iter().enumerate() {
+        let conflict = inner
+            .db
+            .detect_import_conflict(&entry.doc)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let cover = entry
+            .cover_webp
+            .as_deref()
+            .and_then(cover_data_url_from_bytes);
+        recipes.push(ImportPreviewRecipeDto {
+            index,
+            sync_id: None,
+            card: preview_card(inner, &entry.doc, cover, bundle.shared_by.as_deref())?,
+            conflict,
+        });
+    }
+    Ok(recipes)
+}
+
+/// Canal, nombre del ordenador y sus conflictos por `sync_id`.
+type ChannelConflicts = (String, String, Vec<(String, SharedRecipeEntry)>);
 
 /// Envío cifrado listo para subir, con lo necesario para registrar el enlace después.
 struct PreparedShareUpload {
@@ -1116,22 +1167,7 @@ impl TauriCoreState {
             .lock()
             .map_err(|_| TauriBoundaryError::StatePoisoned)?;
 
-        let mut recipes = Vec::with_capacity(bundle.recipes.len());
-        for (index, entry) in bundle.recipes.iter().enumerate() {
-            let conflict = guard
-                .db
-                .detect_import_conflict(&entry.doc)
-                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-            let cover = entry
-                .cover_webp
-                .as_deref()
-                .and_then(cover_data_url_from_bytes);
-            recipes.push(ImportPreviewRecipeDto {
-                index,
-                card: preview_card(&guard, &entry.doc, cover, bundle.shared_by.as_deref())?,
-                conflict,
-            });
-        }
+        let recipes = preview_recipes(&guard, &bundle)?;
 
         let preview = ImportPreviewDto {
             import_token: new_uuid_v7(),
@@ -1147,6 +1183,69 @@ impl TauriCoreState {
             bundle,
         });
         Ok(preview)
+    }
+
+    /// Cambios de ordenadores que siguen sin decidir, un aviso por ordenador. No usa la red.
+    ///
+    /// Se borran los que ya coinciden con la receta del móvil. Una receta que se ha borrado en el
+    /// móvil se enseña como nueva.
+    pub fn pending_sync_conflicts(&self) -> Result<Vec<ImportPreviewDto>, TauriBoundaryError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TauriBoundaryError::StatePoisoned)?;
+        let rows = guard
+            .db
+            .list_sync_conflicts()
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+
+        let mut identical = Vec::new();
+        let mut channels: Vec<ChannelConflicts> = Vec::new();
+        for row in rows {
+            let conflict = guard
+                .db
+                .detect_import_conflict(&row.recipe)
+                .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+            if matches!(conflict, ImportConflict::Identical { .. }) {
+                identical.push(row.id);
+                continue;
+            }
+            let entry = SharedRecipeEntry {
+                doc: row.recipe,
+                cover_webp: row.cover_webp,
+            };
+            match channels.last_mut() {
+                Some((channel_id, _, entries)) if *channel_id == row.channel_id => {
+                    entries.push((row.id, entry));
+                }
+                _ => channels.push((row.channel_id, row.device_label, vec![(row.id, entry)])),
+            }
+        }
+        guard
+            .db
+            .delete_sync_conflicts(&identical)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+
+        let mut previews = Vec::with_capacity(channels.len());
+        for (_, device_label, entries) in channels {
+            let (ids, entries): (Vec<String>, Vec<SharedRecipeEntry>) = entries.into_iter().unzip();
+            let bundle = sync_bundle(Some(format!("Cambios desde {device_label}")), entries);
+            let mut recipes = preview_recipes(&guard, &bundle)?;
+            for (recipe, id) in recipes.iter_mut().zip(&ids) {
+                recipe.sync_id = Some(id.clone());
+            }
+            previews.push(ImportPreviewDto {
+                import_token: format!("{SYNC_TOKEN_PREFIX}{}", ids.join(",")),
+                bundle_title: bundle.bundle_title,
+                shared_by: None,
+                recipes,
+            });
+            // Se guarda lo que se enseña: si llega otra versión antes de decidir, se aplica la vista.
+            guard
+                .sync_offers
+                .extend(ids.into_iter().zip(bundle.recipes));
+        }
+        Ok(previews)
     }
 
     /// Guarda las recetas del paquete pendiente según la decisión tomada para cada una.
@@ -1169,32 +1268,61 @@ impl TauriCoreState {
             ref mut cover_images,
             ref media_dir,
             ref mut pending_imports,
+            ref mut sync_offers,
             ref linked_browsers,
             ..
         } = *guard;
 
-        let position = pending_imports
-            .iter()
-            .position(|pending| pending.token == import_token)
-            .ok_or_else(|| {
-                sharing_error(
-                    "import_expired",
-                    "Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.",
-                )
-            })?;
-        let bundle = pending_imports
-            .get(position)
-            .map(|pending| pending.bundle.clone())
-            .ok_or(TauriBoundaryError::StatePoisoned)?;
+        let expired = || {
+            sharing_error(
+                "import_expired",
+                "Esta importación ya no está disponible. Vuelve a abrir el enlace o el archivo.",
+            )
+        };
+        // De un cambio de un ordenador solo se toman las recetas con decisión explícita: las demás
+        // siguen pendientes.
+        let mut decided_ids = Vec::new();
+        let mut position = None;
+        let sync_decisions: Vec<ImportDecisionDto>;
+        let (bundle, decisions) = match import_token.strip_prefix(SYNC_TOKEN_PREFIX) {
+            Some(list) => {
+                let ids: Vec<&str> = list.split(',').collect();
+                if decisions.iter().any(|decision| decision.index >= ids.len()) {
+                    return Err(invalid_decision());
+                }
+                let mut entries = Vec::new();
+                let mut remapped = Vec::new();
+                for (index, id) in ids.into_iter().enumerate() {
+                    let Some(decision) = decisions.iter().find(|decision| decision.index == index)
+                    else {
+                        continue;
+                    };
+                    remapped.push(ImportDecisionDto {
+                        index: entries.len(),
+                        choice: decision.choice,
+                    });
+                    entries.push(sync_offers.get(id).cloned().ok_or_else(expired)?);
+                    decided_ids.push(id.to_string());
+                }
+                sync_decisions = remapped;
+                (sync_bundle(None, entries), sync_decisions.as_slice())
+            }
+            None => {
+                let found = pending_imports
+                    .iter()
+                    .enumerate()
+                    .find(|(_, pending)| pending.token == import_token)
+                    .ok_or_else(expired)?;
+                position = Some(found.0);
+                (found.1.bundle.clone(), decisions)
+            }
+        };
 
         if decisions
             .iter()
             .any(|decision| decision.index >= bundle.recipes.len())
         {
-            return Err(sharing_error(
-                "invalid_decision",
-                "Alguna decisión de importación no corresponde con ninguna receta del paquete.",
-            ));
+            return Err(invalid_decision());
         }
 
         let mut result = ImportResultDto::default();
@@ -1251,6 +1379,13 @@ impl TauriCoreState {
                 other => TauriBoundaryError::Db(other.to_string()),
             })?;
 
+        // Justo después de guardar: la decisión ya está tomada aunque falle algo de lo que sigue.
+        db.delete_sync_conflicts(&decided_ids)
+            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        for id in &decided_ids {
+            sync_offers.remove(id);
+        }
+
         for (entry_index, outcome) in selected_indices.into_iter().zip(outcomes) {
             let stored: StoredRecipe = match outcome {
                 ImportOutcome::SavedNew(stored) => {
@@ -1295,7 +1430,9 @@ impl TauriCoreState {
             result.saved.push(map_stored_to_card(stored, cover_images));
         }
 
-        pending_imports.remove(position);
+        if let Some(position) = position {
+            pending_imports.remove(position);
+        }
         Ok(result)
     }
 
@@ -2041,8 +2178,8 @@ impl TauriCoreState {
     ///
     /// Antes de descargar, reintenta publicar cualquier cambio local pendiente en la cola.
     /// Las recetas nuevas se guardan, las idénticas se omiten sin duplicar y las que entran en
-    /// conflicto con una receta local pasan al flujo de vista previa (`register_import_preview`)
-    /// sin sobrescribir nunca en silencio.
+    /// conflicto con una receta local se guardan en SQLite y se ofrecen en `import_previews` hasta que
+    /// se decida (`pending_sync_conflicts`), sin sobrescribir nunca en silencio.
     pub async fn pull_linked_browsers_sync(&self) -> Result<SyncPullResultDto, TauriBoundaryError> {
         self.pull_linked_browsers_sync_with_limits(HTTP_TIMEOUT, MAX_SYNC_PULL_BYTES)
             .await
@@ -2075,10 +2212,6 @@ impl TauriCoreState {
                 })
                 .collect()
         };
-
-        if targets.is_empty() {
-            return Ok(SyncPullResultDto::default());
-        }
 
         let client = http_client_with_timeout(timeout)?;
         let mut result = SyncPullResultDto::default();
@@ -2193,7 +2326,6 @@ impl TauriCoreState {
                 continue;
             }
 
-            let mut conflicting_entries: Vec<SharedRecipeEntry> = Vec::new();
             {
                 let mut guard = self
                     .inner
@@ -2250,8 +2382,12 @@ impl TauriCoreState {
                     ..
                 } = *guard;
 
+                let mut conflicts = Vec::new();
                 for delta in decrypted {
                     for del_id in delta.deleted_recipe_ids {
+                        conflicts.push(SyncConflictChange::Drop {
+                            recipe_id: del_id.clone(),
+                        });
                         let removed = db
                             .soft_delete_recipe(&del_id, None)
                             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
@@ -2280,6 +2416,9 @@ impl TauriCoreState {
                             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
                         {
                             ImportConflict::New => {
+                                conflicts.push(SyncConflictChange::Drop {
+                                    recipe_id: recipe.id.clone(),
+                                });
                                 let input = prepare_save_input(
                                     catalog_index,
                                     recipe,
@@ -2323,21 +2462,19 @@ impl TauriCoreState {
                                 }
                             }
                             ImportConflict::Identical { .. } => {
+                                conflicts.push(SyncConflictChange::Drop {
+                                    recipe_id: recipe.id,
+                                });
                                 result.already_present = result.already_present.saturating_add(1);
                             }
                             ImportConflict::Changed { .. } => {
-                                let entry = SharedRecipeEntry {
-                                    doc: recipe,
-                                    cover_webp,
-                                };
-                                if let Some(pos) = conflicting_entries
-                                    .iter()
-                                    .position(|existing| existing.doc.id == entry.doc.id)
-                                {
-                                    conflicting_entries[pos] = entry;
-                                } else {
-                                    conflicting_entries.push(entry);
-                                }
+                                conflicts.push(SyncConflictChange::Keep {
+                                    device_label: device_label.clone(),
+                                    // Solo se guarda una foto que se pueda llegar a usar.
+                                    cover_webp: cover_webp
+                                        .filter(|bytes| cover_data_url_from_bytes(bytes).is_some()),
+                                    recipe: Box::new(recipe),
+                                });
                             }
                         }
                     }
@@ -2349,28 +2486,14 @@ impl TauriCoreState {
                 {
                     rec.last_pulled_seq = max_seq;
                 }
-                db.set_sync_accepted_counter(&channel_id, accepted_counter)
+                db.record_pulled_sync(&channel_id, accepted_counter, max_seq, &conflicts)
                     .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-                db.update_linked_browser_pulled_seq(&channel_id, max_seq)
-                    .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-            }
-
-            if !conflicting_entries.is_empty() {
-                let conflict_bundle = ShareBundleV1 {
-                    bundle_version: 1,
-                    bundle_title: Some(format!("Cambios desde {device_label}")),
-                    shared_by: None,
-                    exported_at: current_unix_seconds(),
-                    recipes: conflicting_entries,
-                };
-                let preview = self.register_import_preview(conflict_bundle)?;
-                result.conflicts_count = result
-                    .conflicts_count
-                    .saturating_add(u32::try_from(preview.recipes.len()).unwrap_or(u32::MAX));
-                result.import_previews.push(preview);
             }
         }
 
+        result.import_previews = self.pending_sync_conflicts()?;
+        let pending: usize = result.import_previews.iter().map(|p| p.recipes.len()).sum();
+        result.conflicts_count = u32::try_from(pending).unwrap_or(u32::MAX);
         Ok(result)
     }
 }

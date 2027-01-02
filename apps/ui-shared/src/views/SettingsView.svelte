@@ -200,6 +200,7 @@
       if (panel === 'computer' && !silentOnEmpty) {
         error = userMessage(err, 'No se han podido comprobar los cambios del ordenador.');
       }
+      onSyncConflicts?.((await backend.pendingSyncConflicts?.().catch(() => [])) ?? []);
     } finally {
       syncing = false;
     }
