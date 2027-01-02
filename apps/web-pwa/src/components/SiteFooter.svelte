@@ -32,6 +32,8 @@
     display: inline-flex;
     align-items: center;
     min-block-size: 3rem;
+    max-inline-size: 100%;
+    overflow-wrap: anywhere;
     color: var(--text-secondary);
   }
 </style>

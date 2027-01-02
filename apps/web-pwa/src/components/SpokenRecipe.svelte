@@ -305,7 +305,8 @@
     }
 
     ul {
-      grid-template-columns: auto auto;
+      grid-template-columns: repeat(2, minmax(0, auto));
+      overflow-wrap: anywhere;
       gap: 0.15rem 0.8rem;
     }
 

@@ -269,14 +269,27 @@
     padding: 1.4rem 0.9rem;
   }
 
+  .pair > * {
+    min-inline-size: 0;
+  }
+
   /* Hoja de libreta: papel cuadriculado y letra a mano. */
   .sheet {
+    --rule: min(3.1rem, 9vw);
+
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     justify-self: center;
     inline-size: min(100%, 25rem);
-    padding: 1.4rem 1.2rem 2.4rem 4rem;
+    padding: 1.4rem 1.2rem 2.4rem calc(var(--rule) + 0.9rem);
+    overflow-wrap: anywhere;
     background:
-      linear-gradient(90deg, transparent 3.1rem, #e58a9b 3.1rem 3.2rem, transparent 3.2rem),
+      linear-gradient(
+        90deg,
+        transparent var(--rule),
+        #e58a9b var(--rule) calc(var(--rule) + 0.1rem),
+        transparent calc(var(--rule) + 0.1rem)
+      ),
       linear-gradient(#bcd6ea 1px, transparent 1px) 0 0 / 100% 1.25rem,
       linear-gradient(90deg, #bcd6ea 1px, transparent 1px) 0 0 / 1.25rem 100%,
       #fff;
@@ -320,6 +333,7 @@
 
   .chat {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.7rem;
     color: var(--text-primary);
     font-size: 1.15rem;
@@ -327,7 +341,9 @@
 
   .theirs,
   .mine {
+    min-inline-size: 0;
     max-inline-size: 85%;
+    overflow-wrap: anywhere;
     padding: 0.8rem 1.1rem;
     border-radius: 1.2rem;
   }
@@ -346,7 +362,8 @@
 
   div.mine {
     display: grid;
-    inline-size: 17rem;
+    grid-template-columns: minmax(0, 1fr);
+    inline-size: min(17rem, 100%);
   }
 
   .mine strong {
@@ -367,7 +384,7 @@
     justify-self: center;
     inline-size: min(72%, 17rem);
     aspect-ratio: 3 / 4;
-    padding: 2rem 1.4rem 1.6rem 2.6rem;
+    padding: 2rem min(1.4rem, 5vw) 1.6rem min(2.6rem, 11vw);
     border-radius: 0.3rem 0.8rem 0.8rem 0.3rem;
     background: linear-gradient(90deg, rgba(0, 0, 0, 0.28) 0 1.1rem, transparent 1.1rem)
       var(--color-berry-ink);
@@ -377,9 +394,14 @@
       0 1.5rem 2.4rem rgba(60, 10, 25, 0.3);
     color: #fff;
     font-family: var(--font-display);
-    font-size: 2.5rem;
+    font-size: min(2.5rem, 11vw);
     font-weight: 800;
     line-height: 1;
+    overflow-wrap: anywhere;
+  }
+
+  .book > * {
+    min-inline-size: 0;
   }
 
   .book small {
@@ -391,6 +413,7 @@
 
   .questions {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     align-items: start;
     gap: 1.5rem;
   }
@@ -414,12 +437,14 @@
 
   .last {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     place-items: center;
     padding: clamp(2.5rem, 8vw, 5.5rem) 1.1rem;
   }
 
   .last > div {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1.4rem;
     inline-size: min(100%, 35rem);
     padding: clamp(1.5rem, 5vw, 2.6rem);
