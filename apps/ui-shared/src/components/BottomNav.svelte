@@ -37,13 +37,15 @@
   nav {
     position: fixed;
     z-index: 20;
-    inset-inline: 0.75rem;
+    inset-inline: min(0.75rem, 17px);
     inset-block-end: calc(0.6rem + env(safe-area-inset-bottom, 0px));
     display: flex;
+    /* Cuando los nombres no caben, pasan a dos filas en vez de montarse. */
+    flex-wrap: wrap;
     gap: 0.25rem;
-    padding: 0.35rem;
+    padding: min(0.35rem, 8px);
     border: 1px solid var(--border-subtle);
-    border-radius: 2rem;
+    border-radius: min(2rem, 44px);
     background: var(--bg-elevated);
     box-shadow: 0 8px 28px rgba(30, 25, 22, 0.16);
   }
@@ -54,19 +56,21 @@
 
   button {
     position: relative;
-    flex: 1;
+    flex: 1 1 0;
+    min-inline-size: max-content;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 0.1rem;
-    min-block-size: 3.5rem;
-    padding: 0.3rem;
+    min-block-size: min(3.5rem, 78px);
+    padding: min(0.3rem, 7px);
     border: 0;
     border-radius: 1.6rem;
     background: none;
     color: var(--text-secondary);
-    font-size: 0.86rem;
+    /* El tope es el doble de la letra normal. */
+    font-size: min(0.86rem, 32px);
     font-weight: 700;
     cursor: pointer;
   }
@@ -99,6 +103,8 @@
       inset-block: 0 auto;
       block-size: 100dvh;
       flex-direction: column;
+      flex-wrap: nowrap;
+      overflow-y: auto;
       border: 0;
       border-inline-end: 1px solid var(--border-subtle);
       border-radius: 0;
