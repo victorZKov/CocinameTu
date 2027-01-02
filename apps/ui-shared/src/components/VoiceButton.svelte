@@ -57,6 +57,11 @@
   let focusWasInside = false;
   let lastPhase: Phase = 'idle';
 
+  // El botón grande solo ofrece deshacer en el nombre, que es lo único que sustituye, y cuando
+  // hay un nombre anterior al que volver.
+  let canUndo = $derived(
+    previous !== null && (!big || (section === 'title' && previous !== '' && value !== '')),
+  );
   let heard = $derived([...done, partial].filter(Boolean).join(' '));
   let open = $derived(phase !== 'idle' && phase !== 'download' && phase !== 'downloading');
 
@@ -312,7 +317,7 @@
         <Icon name="mic" size={big ? 52 : 24} />
         <span>{label}</span>
       </button>
-      {#if previous !== null && !big}
+      {#if canUndo}
         <button type="button" class="btn-pill btn-plain" onclick={undo}>Deshacer</button>
       {/if}
     </div>

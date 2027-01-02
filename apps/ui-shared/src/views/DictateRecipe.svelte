@@ -231,7 +231,11 @@
             {voice}
             big
             section={question.section}
-            label={fields[question.field] ? 'Añadir más' : 'Hablar'}
+            label={!fields[question.field]
+              ? 'Hablar'
+              : question.section === 'title'
+                ? 'Decirlo otra vez'
+                : 'Añadir más'}
             value={fields[question.field]}
             onChange={(text) => (fields[question.field] = text)}
             onServings={setServings}
