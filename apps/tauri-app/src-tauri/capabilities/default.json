@@ -1,11 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
   "identifier": "default",
-  "description": "Permisos de la ventana principal: dictado local y los avisos que emite.",
+  "description": "Permisos de la ventana principal: dictado local, los avisos que emite y la ampliación con el teclado.",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "core:webview:allow-set-webview-zoom",
     "local-speech:default"
   ]
 }
