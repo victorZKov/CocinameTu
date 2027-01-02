@@ -120,7 +120,7 @@
     align-items: center;
     inline-size: 100%;
     min-block-size: 3.4rem;
-    padding: 0.5rem min(1rem, 5vw);
+    padding: 0.5rem clamp(8px, 100vw - 15rem, 1rem);
     overflow-wrap: anywhere;
     border: 0;
     border-radius: var(--radius-sm);

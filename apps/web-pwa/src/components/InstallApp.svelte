@@ -102,9 +102,10 @@
     inline-size: min(100%, 30rem);
   }
 
-  /* Con la letra muy grande, menos margen para que las palabras quepan en el botón. */
+  /* Con la letra muy grande en una pantalla estrecha, menos margen para que las palabras quepan.
+     Con letra normal queda el margen de siempre. */
   .install .main-action {
-    padding-inline: min(1.25rem, 3vw);
+    padding-inline: clamp(8px, 100vw - 15rem, min(1.25rem, 28px));
     overflow-wrap: anywhere;
   }
 
@@ -144,7 +145,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 1.2rem;
-    padding: min(1rem, 4vw);
+    padding: clamp(8px, 100vw - 15rem, 1rem);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-card);

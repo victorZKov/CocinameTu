@@ -294,7 +294,7 @@
   }
 
   .main-action {
-    padding-inline: min(1.25rem, 3vw);
+    padding-inline: clamp(8px, 100vw - 15rem, min(1.25rem, 28px));
     overflow-wrap: anywhere;
   }
 

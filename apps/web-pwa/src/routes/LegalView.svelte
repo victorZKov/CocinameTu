@@ -98,7 +98,7 @@
   /* La columna de las listas no puede ser más ancha que la pantalla. */
   .doc :global(.legal-text ul) {
     grid-template-columns: minmax(0, 1fr);
-    padding-inline-start: min(1.3rem, 6vw);
+    padding-inline-start: clamp(1rem, 100vw - 15rem, 1.3rem);
     overflow-wrap: anywhere;
   }
 
