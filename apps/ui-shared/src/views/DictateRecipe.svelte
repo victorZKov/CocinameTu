@@ -118,9 +118,34 @@
     servingsSaid = true;
   }
 
+  /** Los cambios del borrador se guardan de uno en uno y en el orden en que se han hecho. */
+  let draftWrites: Promise<unknown> = Promise.resolve();
+
+  function writeDraft(write: () => Promise<unknown>): void {
+    draftWrites = draftWrites.then(write).catch(() => undefined);
+  }
+
+  /** Lo que se ha oído del nombre desde que se pulsó el micrófono. */
+  let titleHeard: string[] = [];
+
+  $effect(() => {
+    if (listening) titleHeard = [];
+  });
+
   function keep(section: DictationSection, text: string, confidence: number | null): void {
     said.push(text);
-    void voice.keep(section, text, confidence).catch(() => undefined);
+    if (section === 'title') titleHeard.push(text);
+    writeDraft(() => voice.keep(section, text, confidence));
+  }
+
+  /** El nombre nuevo sustituye al anterior: en el borrador queda solo el que está en la casilla. */
+  function setAnswer(entry: (typeof questions)[number], text: string): void {
+    fields[entry.field] = text;
+    if (entry.section !== 'title') return;
+    const spoken = titleHeard.join(' ') || text;
+    titleHeard = [];
+    writeDraft(() => voice.clear('title'));
+    writeDraft(() => voice.keep('title', spoken, null));
   }
 
   function continueDraft(): void {
@@ -139,10 +164,11 @@
   function erase(): void {
     if (erasing === 'draft') {
       draft = null;
-      void voice.clear(null).catch(() => undefined);
+      writeDraft(() => voice.clear(null));
     } else if (erasing === 'answer' && question) {
+      const section = question.section;
       fields[question.field] = '';
-      void voice.clear(question.section).catch(() => undefined);
+      writeDraft(() => voice.clear(section));
     }
     erasing = null;
     // Los botones que abrieron la pregunta ya no están.
@@ -169,6 +195,7 @@
     error = '';
     try {
       if (form && !(await form.complete())) return;
+      await draftWrites;
       onSaved(await voice.save($state.snapshot(fields)));
     } catch (err) {
       error = userMessage(err, 'No se ha podido guardar. Revisa los ingredientes y los pasos.');
@@ -237,7 +264,7 @@
                 ? 'Decirlo otra vez'
                 : 'Añadir más'}
             value={fields[question.field]}
-            onChange={(text) => (fields[question.field] = text)}
+            onChange={(text) => setAnswer(question, text)}
             onServings={setServings}
             onHeard={(text, confidence) => keep(question.section, text, confidence)}
             bind:busy={listening}
@@ -256,13 +283,16 @@
             {#if step === 1}
               <PeopleStepper value={fields.servings} onChange={setServings} />
             {/if}
-            <button
-              type="button"
-              class="btn-pill btn-plain wide"
-              onclick={() => (erasing = 'answer')}
-            >
-              Borrar y decirlo otra vez
-            </button>
+            <!-- En el nombre basta con «Decirlo otra vez», que lo sustituye. -->
+            {#if question.section !== 'title'}
+              <button
+                type="button"
+                class="btn-pill btn-plain wide"
+                onclick={() => (erasing = 'answer')}
+              >
+                Borrar y decirlo otra vez
+              </button>
+            {/if}
           {/if}
         {/key}
       {:else if step === FREE}

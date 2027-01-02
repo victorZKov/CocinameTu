@@ -150,7 +150,7 @@ Pensado para personas mayores: una sola cosa por pantalla, frases cortas y sin t
    * El estado se indica con texto, color y un círculo que sigue el volumen de la voz: *«Te escucho…»*, *«En pausa»*. Respeta `prefers-reduced-motion`.
    * El texto aparece a `1.4rem` mientras se habla.
    * Un silencio de 20 segundos no termina el dictado: pasa a pausa y lo explica, *«He dejado de escuchar porque había silencio. Pulsa Seguir hablando.»*, con **«Seguir hablando»**.
-   * Al terminar, el texto ya ordenado se puede tocar y corregir. Acciones: **«Añadir más»**, **«Borrar y decirlo otra vez»** y **«Siguiente»**.
+   * Al terminar, el texto ya ordenado se puede tocar y corregir. Acciones: **«Añadir más»**, **«Borrar y decirlo otra vez»** y **«Siguiente»**. En el nombre hay una sola, **«Decirlo otra vez»**, que lo sustituye, y **«Deshacer»** para recuperar el anterior. El borrador guarda solo el nombre que está en la casilla.
    * En la primera pantalla, *«Prefiero contarla toda seguida»* lleva al modo libre.
 3. **Revisión (*«¿Está bien?»*):**
    * Nombre, personas, ingredientes, pasos y truco. Cada casilla se corrige escribiendo o dictando.
