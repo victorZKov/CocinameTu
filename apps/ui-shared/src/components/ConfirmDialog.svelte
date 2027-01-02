@@ -35,3 +35,17 @@
     <button type="button" class="btn-pill btn-danger main-action" onclick={onYes}>{yes}</button>
   </div>
 </dialog>
+
+<style>
+  /* Con la letra muy grande una palabra larga no cabe en el botón: menos relleno y, si aun así no
+     cabe, se parte con guion. Con una sola línea el botón se ve igual que los demás. */
+  button {
+    padding-inline: 8px;
+    border-radius: 30px;
+    overflow-wrap: anywhere;
+  }
+
+  .btn-danger {
+    hyphens: auto;
+  }
+</style>

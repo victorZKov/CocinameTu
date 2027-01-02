@@ -166,7 +166,7 @@
     <h2 id="steps-title">Cómo se hace</h2>
     <ol class="lines steps">
       {#each steps as step (step.step_number)}
-        <li>{step.instruction}</li>
+        <li><span class="step-text">{step.instruction}</span></li>
       {/each}
     </ol>
   </section>
@@ -307,7 +307,14 @@
   .steps li {
     counter-increment: step;
     display: flex;
-    gap: 0.9rem;
+    flex-wrap: wrap;
+    gap: min(0.9rem, 20px);
+  }
+
+  /* Con la letra muy grande el texto pasa debajo del número y usa todo el ancho. */
+  .step-text {
+    flex: 1 1 8em;
+    min-inline-size: 0;
   }
 
   .steps li::before {
@@ -315,8 +322,8 @@
     flex: none;
     display: grid;
     place-items: center;
-    inline-size: 2rem;
-    block-size: 2rem;
+    inline-size: min(2rem, 48px);
+    block-size: min(2rem, 48px);
     border-radius: 50%;
     background: var(--color-tangerine-soft);
     color: var(--color-action);

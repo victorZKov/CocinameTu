@@ -31,6 +31,11 @@
 </button>
 
 <style>
+  /* La consulta se hace sobre el elemento de la lista: un botón no sirve de contenedor. */
+  :global(.rows > li:has(.thumb)) {
+    container-type: inline-size;
+  }
+
   .thumb {
     flex: none;
     display: grid;
@@ -46,5 +51,12 @@
     inline-size: 100%;
     block-size: 100%;
     object-fit: cover;
+  }
+
+  /* Después de `.thumb`, para que gane. Con la letra muy grande, la miniatura deja el sitio al nombre. */
+  @container (max-width: 10em) {
+    .thumb {
+      display: none;
+    }
   }
 </style>

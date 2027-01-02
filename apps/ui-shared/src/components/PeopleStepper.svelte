@@ -51,7 +51,7 @@
   }
 
   /* Con la letra muy grande, el número ocupa su propia línea para no partir la palabra. */
-  @container (max-width: 11em) {
+  @container (max-width: 14em) {
     output {
       order: -1;
       flex-basis: 100%;

@@ -95,7 +95,10 @@ dialog.bento-dialog {
   box-shadow: 0 20px 50px rgba(30, 25, 22, 0.18);
   inline-size: min(92dvw, 560px);
   max-block-size: min(88dvh, 760px);
-  padding: 1.5rem;
+  /* El navegador deja un margen de 2em, que con la letra muy grande se come la ventana. Los topes
+     no cambian nada con letra de 18px o 22px. */
+  max-inline-size: calc(100% - 6px - min(2em, 44px));
+  padding: min(1.5rem, 33px);
 }
 
 dialog.bento-dialog:modal {
