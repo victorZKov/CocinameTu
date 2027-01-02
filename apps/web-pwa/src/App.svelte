@@ -71,6 +71,8 @@
   let ephemeralActionError = $state('');
   let vaultRecoveryBusy = $state(false);
   let vaultRecoveryError = $state('');
+  /** Resultado del botón que acaba de quitar un aviso. */
+  let done = $state('');
 
   /** La dirección sin `#`, para distinguir otra página de un salto dentro de la misma. */
   let pathname = window.location.pathname;
@@ -78,6 +80,7 @@
   async function showRoute(): Promise<void> {
     route = readRoute();
     if (window.location.pathname === pathname) return;
+    done = '';
     pathname = window.location.pathname;
     await tick();
     focusMain();
@@ -95,6 +98,18 @@
     void showRoute();
   }
 
+  /** El aviso desaparece con su botón: se dice qué ha pasado y el foco pasa al contenido. */
+  async function confirmDone(message: string): Promise<void> {
+    done = message;
+    await tick();
+    focusMain();
+  }
+
+  function closePersistError(): void {
+    backend.clearPersistError();
+    void confirmDone('Aviso cerrado.');
+  }
+
   async function retryVaultFromBanner(): Promise<void> {
     if (vaultRecoveryBusy) return;
     vaultRecoveryBusy = true;
@@ -103,6 +118,7 @@
       const opened = await backend.retryOpenVault();
       if (opened) {
         loads += 1;
+        await confirmDone('Ya se han abierto tus recetas.');
       } else {
         vaultRecoveryError =
           'Las recetas guardadas siguen sin poder abrirse. Puedes descargar una copia o empezar vacío.';
@@ -139,6 +155,7 @@
     try {
       await backend.resetUnreadableVault(true);
       loads += 1;
+      await confirmDone('Has empezado de nuevo, sin recetas.');
     } catch (err) {
       vaultRecoveryError = userMessage(err, 'No se ha podido empezar vacío.');
     } finally {
@@ -152,6 +169,7 @@
     ephemeralActionError = '';
     try {
       await backend.setPersistenceMode('remember_encrypted');
+      await confirmDone('Tus recetas se guardan en este equipo.');
     } catch (err) {
       ephemeralActionError = userMessage(
         err,
@@ -209,6 +227,8 @@
   $effect(() => {
     vaultState = backend.getVaultState();
     return backend.subscribeState((next) => {
+      // Si después se elige no guardar, la confirmación anterior deja de ser cierta.
+      if (next.persistenceMode === 'ephemeral_ram') done = '';
       vaultState = next;
     });
   });
@@ -263,7 +283,7 @@
         <button
           type="button"
           class="btn-pill btn-neutral"
-          onclick={() => backend.clearPersistError()}
+          onclick={closePersistError}
         >
           Cerrar aviso
         </button>
@@ -279,6 +299,8 @@
       onExport={() => void exportRecipesFromBanner()}
     />
   {/if}
+  <!-- Siempre presente, para que los lectores anuncien el texto cuando llega. -->
+  <p class={['done', { shown: done }]} role="status">{done}</p>
   {#key loads}
     <AppShell {backend}>
       {#snippet extraSettings()}
@@ -327,6 +349,17 @@
     max-inline-size: 640px;
     margin-inline: auto;
     padding-inline: 1.1rem;
+  }
+
+  .done {
+    margin: 0;
+  }
+
+  .done.shown {
+    padding: 0.85rem 1.1rem;
+    background: var(--color-mint-soft);
+    color: var(--text-primary);
+    font-weight: 700;
   }
 
   .persist-error-banner {
