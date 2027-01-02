@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import { deliverFile, readFileAsBase64 } from '../browserFiles.js';
   import BackHeader from '../components/BackHeader.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
@@ -75,6 +75,9 @@
   });
   let computers = $state<LinkedBrowserView[]>([]);
   let syncing = $state(false);
+  let disconnectQuestion = $state<LinkedBrowserView | null>(null);
+  let computersTitle = $state<HTMLHeadingElement>();
+  let photoInput = $state<HTMLInputElement>();
   let syncStatus = $state('');
   /** Los cambios se han pedido con el botón, no al abrir la pantalla. */
   let askedSync = $state(false);
@@ -103,6 +106,7 @@
     void panel;
     error = '';
     pairingQuestion = null;
+    disconnectQuestion = null;
     saved = false;
     password = '';
     restoreFileName = '';
@@ -369,6 +373,28 @@
     );
   }
 
+  function askDisconnect(computer: LinkedBrowserView): void {
+    // Con la anulación pendiente ya se dijo que sí: solo falta avisar al servidor.
+    if (computer.revocation_pending) void disconnect(computer.channel_id);
+    else disconnectQuestion = computer;
+  }
+
+  async function confirmDisconnect(): Promise<void> {
+    const computer = disconnectQuestion;
+    disconnectQuestion = null;
+    if (!computer) return;
+    await disconnect(computer.channel_id);
+    await focusIfLost(() => computersTitle ?? photoInput);
+  }
+
+  /** Mueve el foco solo si se ha quedado sin sitio porque ha desaparecido lo que lo tenía. */
+  async function focusIfLost(target: () => HTMLElement | undefined): Promise<void> {
+    await tick();
+    if (panel !== 'computer') return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    target()?.focus();
+  }
+
   async function disconnect(channelId: string): Promise<void> {
     error = '';
     try {
@@ -499,6 +525,7 @@
       <Icon name="camera" />
       {busy ? 'Conectando…' : 'Hacer la foto'}
       <input
+        bind:this={photoInput}
         type="file"
         accept="image/*"
         capture="environment"
@@ -511,7 +538,7 @@
     </label>
     <p role="status" class={{ 'visually-hidden': !syncStatus }}>{syncStatus}</p>
     {#if computers.length > 0}
-      <h2>Ordenadores conectados</h2>
+      <h2 bind:this={computersTitle} tabindex="-1">Ordenadores conectados</h2>
       {#if backend.pullLinkedBrowsersSync}
         <button
           type="button"
@@ -543,7 +570,7 @@
               aria-label="{computer.revocation_pending
                 ? 'Probar otra vez a desconectar'
                 : 'Desconectar'} el ordenador conectado {connectedAt(computer.paired_at_unix)}"
-              onclick={() => void disconnect(computer.channel_id)}
+              onclick={() => askDisconnect(computer)}
             >
               {computer.revocation_pending ? 'Probar otra vez' : 'Desconectar'}
             </button>
@@ -674,6 +701,18 @@
     onNo={() => (pairingQuestion = null)}
   />
 {/if}
+
+<ConfirmDialog
+  open={disconnectQuestion !== null}
+  question="¿Desconectar ese ordenador?"
+  detail={disconnectQuestion
+    ? `El ordenador conectado ${connectedAt(disconnectQuestion.paired_at_unix)} dejará de ver tus recetas. Para verlas otra vez habrá que hacer otra foto.`
+    : ''}
+  yes="Sí, desconectar"
+  no="No, dejarlo"
+  onYes={() => void confirmDisconnect()}
+  onNo={() => (disconnectQuestion = null)}
+/>
 
 <ConfirmDialog
   open={askRestoreConfirm}

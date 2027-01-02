@@ -293,6 +293,18 @@ class MockElement extends MockNode {
       .join('');
   }
 
+  open = false;
+
+  showModal(): void {
+    this.open = true;
+  }
+
+  close(): void {
+    this.open = false;
+  }
+
+  focus(): void {}
+
   click(): void {
     if (!this.disabled) {
       this.dispatchEvent('click');
@@ -762,6 +774,13 @@ describe('SettingsView «Guardar una copia» and .cocina/.tar.zst delegation', (
 
     findElements(target, 'button')
       .find((btn) => btn.textContent.includes('Desconectar'))!
+      .click();
+    await flushMicrotasks();
+    svelteClient.flushSync();
+    expect(revokeLinkedBrowser).not.toHaveBeenCalled();
+
+    findElements(target, 'button')
+      .find((btn) => btn.textContent.includes('Sí, desconectar'))!
       .click();
     await flushMicrotasks();
     svelteClient.flushSync();
