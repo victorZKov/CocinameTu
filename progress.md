@@ -88,7 +88,8 @@ Pendiente tras la Fase 7 (detalle en `SHARING_SPEC.md`):
 - [x] Portada orientada a instalar la aplicación e información técnica en `/tecnico`
 - [x] Aviso legal (`/aviso-legal`) y privacidad (`/privacidad` y «Ajustes»), con el plazo de los envíos comprobado por un test
 - [x] Auditoría de accesibilidad WCAG 2.2 AA de la aplicación, la web y el PDF del libro, con sus 105 incidencias resueltas (`UI_SPEC.md` §5.2)
-- [ ] Repasar en un iPhone y un Android reales: VoiceOver y TalkBack, letra del sistema grande, iconos de la barra de estado y selector de aplicaciones
+- [x] Conectar un ordenador escribiendo un código, sin usar la cámara (`SPEC.md` §10, punto 2 bis)
+- [ ] Repasar en un iPhone y un Android reales: conectar con el código escrito, VoiceOver y TalkBack, letra del sistema grande, iconos de la barra de estado y selector de aplicaciones
 - [ ] Pasar los PDF del libro por un validador PDF/UA externo
 - [ ] Publicación en Google Play y App Store (después, poner las direcciones en `apps/web-pwa/src/appLinks.ts`)
 

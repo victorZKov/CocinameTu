@@ -94,6 +94,8 @@ Se utilizará CSS nativo moderno con Custom Properties (compatible con utilidade
 5. **Cocinar (`ActiveCookingView`)**: «Ten a mano» con los ingredientes, y después un paso por pantalla con letra grande. El reloj suena y vibra hasta que se para, como mucho un minuto, y sigue en marcha al cambiar de paso. El aviso de que ha terminado se queda en pantalla hasta pulsar «Entendido». La pantalla no se apaga.
 6. **Libro (`BookView`)**: dibujo de la tapa y botón «Hacer el libro». Título, tipo de tapa y orden de las partes en pantallas propias. No se muestra precio de imprenta mientras no haya un proveedor real.
 7. **Ajustes (`SettingsView`)**: tamaño de la letra, guardar una copia (archivo `.cocina`) y ver las recetas en el ordenador.
+   * **Ver las recetas en el ordenador** empieza con la foto al código. Debajo, «Escribir el código» (`TypePairingCode.svelte`) cambia la pantalla: una casilla, «Conectar» y «Prefiero hacer la foto». Nunca se ven las dos formas a la vez. El texto avisa de no escribir un código que haya mandado otra persona. Antes de conectar se pregunta «¿Conectar ese ordenador?».
+   * En el ordenador, la ventana «Ver las recetas de mi móvil» (`PhoneCodeDialog.svelte`) enseña el dibujo y el botón «No puedo hacer la foto», que lo cambia por el código en letra grande y en grupos de cuatro. Dice cuánto dura y, si cambia, lo avisa con texto. Un lector de pantalla lo lee carácter a carácter.
 8. **Enviar (`ShareSheetBento`)**: botón «Enviar por WhatsApp o correo», que abre el menú del móvil. Debajo, pasarla con un código y guardarla en un archivo.
 
 ---
