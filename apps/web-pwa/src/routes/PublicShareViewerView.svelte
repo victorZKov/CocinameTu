@@ -25,6 +25,8 @@
 
   let loading = $state(true);
   let announcement = $state('');
+  let retrying = $state(false);
+  let recipeTitle: HTMLElement | undefined = $state();
   let errorMessage = $state<string | null>(null);
   let scaleError = $state<string | null>(null);
   let pack = $state.raw<SharedPackCards | null>(null);
@@ -71,9 +73,15 @@
     if (doc) void scaleTo(doc.servings_base);
   }
 
-  async function load(): Promise<void> {
-    loading = true;
-    errorMessage = null;
+  // Al reintentar se deja el aviso de fallo en pantalla, para que el botón no pierda el foco.
+  async function load(retry = false): Promise<void> {
+    if (retry) {
+      retrying = true;
+    } else {
+      retrying = false;
+      loading = true;
+      errorMessage = null;
+    }
     pack = null;
     announcement = 'Abriendo la receta…';
     try {
@@ -84,13 +92,23 @@
       pack = await backend.decryptPublicShareRoute(shareId, key);
       choose(0);
       announcement = `Receta abierta: ${pack.recipes[0]?.doc.title ?? ''}`;
+      errorMessage = null;
     } catch (err) {
-      // El fallo ya lo dice su propio aviso.
-      announcement = '';
+      // La primera vez ya lo dice el aviso; al reintentar su texto puede no cambiar.
+      announcement = retry ? 'No se ha podido abrir la receta' : '';
       errorMessage = userMessage(err, 'No se ha podido abrir. Pide que te lo envíen otra vez.');
     } finally {
       loading = false;
+      retrying = false;
     }
+    if (!retry || errorMessage) return;
+    await tick();
+    // Solo si el foco se ha quedado sin sitio al quitar el botón.
+    if (document.activeElement === document.body) recipeTitle?.focus();
+  }
+
+  function retryLoad(): void {
+    if (!retrying) void load(true);
   }
 
   $effect(() => {
@@ -144,9 +162,10 @@
         <button
           type="button"
           class="btn-pill btn-primary-tangerine main-action"
-          onclick={() => void load()}
+          aria-disabled={retrying}
+          onclick={retryLoad}
         >
-          Probar otra vez
+          {retrying ? 'Abriendo…' : 'Probar otra vez'}
         </button>
       {:else if pack && card}
         <p class="from">
@@ -186,7 +205,7 @@
           {/if}
         </div>
         <div>
-          <h1>{card.doc.title}</h1>
+          <h1 tabindex="-1" bind:this={recipeTitle}>{card.doc.title}</h1>
           {#if card.total_minutes > 0}
             <p class="lead">Se hace en {card.total_minutes} minutos</p>
           {/if}
