@@ -626,6 +626,7 @@
                 <label class="save-check">
                   <input
                     type="checkbox"
+                    aria-label="Guardar {entry.card.doc.title}"
                     checked={choices[entry.index] === 'save'}
                     onchange={(e) =>
                       setChoice(entry.index, e.currentTarget.checked ? 'save' : 'skip')}
