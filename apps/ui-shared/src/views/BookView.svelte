@@ -102,6 +102,7 @@
   }
 
   async function make(): Promise<void> {
+    if (busy) return;
     busy = true;
     error = '';
     savedPath = null;
@@ -264,7 +265,8 @@
     <button
       type="button"
       class="btn-pill btn-primary-tangerine main-action"
-      disabled={busy || count === 0}
+      disabled={count === 0}
+      aria-disabled={busy}
       onclick={() => void make()}
     >
       {busy ? 'Haciendo el libro…' : 'Hacer el libro'}
@@ -311,7 +313,7 @@
     flex-direction: column;
     justify-content: center;
     gap: 0.6rem;
-    inline-size: 11rem;
+    inline-size: min(11rem, 100%);
     aspect-ratio: 170 / 240;
     padding: 1.2rem;
     border-radius: 4px 12px 12px 4px;
@@ -339,6 +341,15 @@
 
   .center {
     text-align: center;
+  }
+
+  /* Si el nombre de la parte no cabe junto al botón, el botón pasa debajo. */
+  .chapter {
+    flex-wrap: wrap;
+  }
+
+  .chapter .row-text {
+    min-inline-size: min-content;
   }
 
   .notice {
