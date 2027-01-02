@@ -5,6 +5,7 @@
 
 pub mod dictation;
 pub mod sharing;
+pub mod spaces;
 mod typed_code;
 
 use std::collections::HashMap;
@@ -31,8 +32,8 @@ use recetario_crypto::{
     SharedRecipeBundle, SyncChannelKey, SyncDeltaPayloadV1, SyncSender, XWING_SECRET_SEED_BYTES,
 };
 use recetario_db::{
-    CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, SaveRecipeInput,
-    StoredRecipe,
+    CollaborativeMailboxRow, Database, DbError, LinkedBrowserRow, PendingSyncOp, RecipeSpaceMark,
+    SaveRecipeInput, SpaceNotice, StoredRecipe,
 };
 use recetario_domain::relay_protocol::{
     current_unix_seconds, ApproveQrSessionRequest, ApproveQrSessionResponse,
@@ -74,6 +75,11 @@ pub use sharing::{
     ImportSourceDto, MailboxPickupPreviewDto, MailboxUnreadableItemDto, OfflineQrDto, ShareLinkDto,
     ShareRequestDto, SyncPullResultDto, SyncPushResultDto, DEFAULT_RELAY_BASE_URL,
     MAX_MAILBOX_ITEM_BYTES, MAX_MAILBOX_LIST_BYTES, MAX_SHARE_BLOB_BYTES, MAX_SYNC_PULL_BYTES,
+};
+
+use spaces::{card_with_spaces, db_failure, mark_card};
+pub use spaces::{
+    SpaceDto, SpaceInvitePreviewDto, SpaceMemberDto, SpaceRequestDto, SpaceSyncDto, Spaces,
 };
 
 const APP_SETTING_LAST_BACKUP_ISO: &str = "last_backup_iso";
@@ -160,6 +166,12 @@ pub struct RecipeCardDto {
     /// `id` de la receta de la que esta es variante familiar, si lo es.
     #[serde(default)]
     pub variant_of_recipe_id: Option<String>,
+    /// Buzones en los que está la receta.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spaces: Vec<RecipeSpaceMark>,
+    /// Es de un buzón y no se puede cambiar ni borrar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Borrador interpretado sin guardar en SQLite, para revisión del usuario antes de persistir.
@@ -526,6 +538,9 @@ pub struct TauriCoreState {
 struct CoreCell {
     data: Mutex<CoreInner>,
     locked: AtomicBool,
+    /// Lo retiene la operación que esté cambiando o sincronizando un buzón. Dura lo que sus peticiones
+    /// de red, durante las que `data` queda libre.
+    space_gate: tauri::async_runtime::Mutex<()>,
 }
 
 /// La aplicación está cerrada o un fallo anterior dejó los datos inutilizables.
@@ -537,6 +552,7 @@ impl CoreCell {
         Self {
             data: Mutex::new(data),
             locked: AtomicBool::new(false),
+            space_gate: tauri::async_runtime::Mutex::new(()),
         }
     }
 
@@ -703,7 +719,8 @@ impl TauriCoreState {
             .list_recipes()?
             .into_iter()
             .filter(|card| {
-                card.cover_data_url.is_none()
+                !card.read_only
+                    && card.cover_data_url.is_none()
                     && examples
                         .iter()
                         .any(|example| example.has_same_content_ignoring_ids(&card.doc))
@@ -801,9 +818,15 @@ impl TauriCoreState {
             .db
             .list_active_recipes()
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let mut spaces = guard.db.recipe_spaces(None).map_err(db_failure)?;
         Ok(stored
             .into_iter()
-            .map(|r| map_stored_to_card(r, &guard.cover_images))
+            .map(|r| {
+                let marks = spaces.remove(&r.doc.id).unwrap_or_default();
+                let mut card = map_stored_to_card(r, &guard.cover_images);
+                mark_card(&mut card, marks);
+                card
+            })
             .collect())
     }
 
@@ -832,7 +855,7 @@ impl TauriCoreState {
                 .get_recipe(&hit.recipe_id)
                 .map_err(|e| TauriBoundaryError::Db(e.to_string()))?
             {
-                items.push(map_stored_to_card(st, &guard.cover_images));
+                items.push(card_with_spaces(&guard.db, st, &guard.cover_images)?);
             }
         }
 
@@ -946,7 +969,7 @@ impl TauriCoreState {
             PendingSyncOp::Upsert,
             None,
         )?;
-        Ok(map_stored_to_card(stored, cover_images))
+        card_with_spaces(db, stored, cover_images)
     }
 
     pub fn capture_from_ocr_text(
@@ -1054,7 +1077,7 @@ impl TauriCoreState {
         } else {
             db.save_recipe(&input)
         }
-        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        .map_err(db_failure)?;
         index_recipe_embedding(db, embedder, &stored)?;
         enqueue_sync_for_active_browsers(
             db,
@@ -1063,7 +1086,7 @@ impl TauriCoreState {
             PendingSyncOp::Upsert,
             None,
         )?;
-        Ok(map_stored_to_card(stored, cover_images))
+        card_with_spaces(db, stored, cover_images)
     }
 
     pub fn update_recipe(&self, doc: RecipeDocV1) -> Result<RecipeCardDto, TauriBoundaryError> {
@@ -1098,9 +1121,7 @@ impl TauriCoreState {
         input.shared_by = previous.shared_by;
         input.variant_of_recipe_id = previous.variant_of_recipe_id;
 
-        let stored = db
-            .update_recipe(&input)
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        let stored = db.update_recipe(&input).map_err(db_failure)?;
         index_recipe_embedding(db, embedder, &stored)?;
         enqueue_sync_for_active_browsers(
             db,
@@ -1109,7 +1130,7 @@ impl TauriCoreState {
             PendingSyncOp::Upsert,
             None,
         )?;
-        Ok(map_stored_to_card(stored, cover_images))
+        card_with_spaces(db, stored, cover_images)
     }
 
     pub fn set_family_rating(
@@ -1128,7 +1149,7 @@ impl TauriCoreState {
                 DbError::InvalidRating(_) => TauriBoundaryError::Domain(e.to_string()),
                 other => TauriBoundaryError::Db(other.to_string()),
             })?;
-        Ok(map_stored_to_card(stored, &guard.cover_images))
+        card_with_spaces(&guard.db, stored, &guard.cover_images)
     }
 
     pub fn mark_cooked(&self, recipe_id: &str) -> Result<RecipeCardDto, TauriBoundaryError> {
@@ -1140,7 +1161,7 @@ impl TauriCoreState {
             .db
             .increment_times_cooked(recipe_id)
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
-        Ok(map_stored_to_card(stored, &guard.cover_images))
+        card_with_spaces(&guard.db, stored, &guard.cover_images)
     }
 
     pub fn delete_recipe(&self, recipe_id: &str) -> Result<(), TauriBoundaryError> {
@@ -1155,9 +1176,17 @@ impl TauriCoreState {
             ref linked_browsers,
             ..
         } = *guard;
-        let deleted = db
-            .soft_delete_recipe(recipe_id, None)
-            .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        // Una receta propia que está en un buzón sigue en él, y en el móvil, como las de los demás.
+        if db.detach_recipe_from_mine(recipe_id).map_err(db_failure)? {
+            return enqueue_sync_for_active_browsers(
+                db,
+                linked_browsers,
+                recipe_id,
+                PendingSyncOp::Delete,
+                None,
+            );
+        }
+        let deleted = db.soft_delete_recipe(recipe_id, None).map_err(db_failure)?;
         if deleted {
             enqueue_sync_for_active_browsers(
                 db,
@@ -1316,7 +1345,7 @@ impl TauriCoreState {
             PendingSyncOp::Upsert,
             None,
         )?;
-        Ok(map_stored_to_card(stored, cover_images))
+        card_with_spaces(db, stored, cover_images)
     }
 
     pub fn attach_photo_data_url(
@@ -1340,9 +1369,13 @@ impl TauriCoreState {
             .into_iter()
             .find(|r| r.doc.id == recipe_id)
             .ok_or_else(|| TauriBoundaryError::Db(format!("receta no encontrada: {recipe_id}")))?;
+        guard
+            .db
+            .mark_space_recipe_changed(recipe_id)
+            .map_err(db_failure)?;
         store_cover(guard.media_dir.as_deref(), recipe_id, &data_url);
         guard.cover_images.insert(recipe_id.to_string(), data_url);
-        Ok(map_stored_to_card(found, &guard.cover_images))
+        card_with_spaces(&guard.db, found, &guard.cover_images)
     }
 
     pub fn set_cooking_wake_lock(&self, enabled: bool) -> Result<bool, TauriBoundaryError> {
@@ -2045,6 +2078,8 @@ impl TauriCoreState {
             .db
             .list_active_recipes()
             .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+        // Las recetas ajenas de los buzones no se envían: el ordenador las trataría como propias.
+        let read_only = guard.db.read_only_recipe_ids().map_err(db_failure)?;
         let now = current_unix_seconds();
         let initial_delta = SyncDeltaPayloadV1 {
             sender: SyncSender::Mobile,
@@ -2052,6 +2087,7 @@ impl TauriCoreState {
             exported_at_unix: now,
             upserted_recipes: stored_recipes
                 .into_iter()
+                .filter(|r| !read_only.contains(&r.doc.id))
                 .map(|r| SharedRecipeBundle {
                     recipe: r.doc,
                     cover_webp: None,
@@ -2148,9 +2184,11 @@ impl TauriCoreState {
         let mut upserted_recipes = Vec::new();
         let mut deleted_recipe_ids = Vec::new();
         let mut ack_items = Vec::with_capacity(pending.len());
+        let read_only = db.read_only_recipe_ids().map_err(db_failure)?;
         for row in pending {
             ack_items.push((row.recipe_id.clone(), row.revision));
             match row.op {
+                PendingSyncOp::Upsert if read_only.contains(&row.recipe_id) => {}
                 PendingSyncOp::Upsert => {
                     if let Some(stored) = db
                         .get_recipe(&row.recipe_id)
@@ -2756,9 +2794,7 @@ fn save_and_index_recipe(
     extraction_engine: ExtractionEngine,
 ) -> Result<StoredRecipe, TauriBoundaryError> {
     let input = prepare_save_input(catalog_index, doc, source_type, extraction_engine)?;
-    let stored = db
-        .save_recipe(&input)
-        .map_err(|e| TauriBoundaryError::Db(e.to_string()))?;
+    let stored = db.save_recipe(&input).map_err(db_failure)?;
     index_recipe_embedding(db, embedder, &stored)?;
     Ok(stored)
 }
@@ -2849,6 +2885,8 @@ pub(crate) fn map_stored_to_card(
         cover_data_url,
         shared_by: stored.shared_by,
         variant_of_recipe_id: stored.variant_of_recipe_id,
+        spaces: Vec::new(),
+        read_only: false,
     }
 }
 
@@ -3098,9 +3136,9 @@ pub mod commands {
         ImportPreviewDto, ImportPreviewOutcomeDto, ImportResultDto, ImportSourceDto,
         LinkedBrowserDto, MailboxPickupPreviewDto, NutritionPerServingDto, OfflineQrDto,
         ParsedRecipeDraftDto, PrintQuoteDto, RecipeCardDto, RecipeDocV1, RecipeReview,
-        ScaledRecipe, ShareLinkDto, ShareRequestDto, SourceType, Suggestion, SyncPullResultDto,
-        TauriBoundaryError, TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe,
-        BASE64_STD,
+        ScaledRecipe, ShareLinkDto, ShareRequestDto, SourceType, SpaceDto, SpaceInvitePreviewDto,
+        SpaceNotice, SpaceSyncDto, Suggestion, SyncPullResultDto, TauriBoundaryError,
+        TauriCoreState, TrimSize, VariantSuggestionDto, WrittenRecipe, BASE64_STD,
     };
 
     async fn run_blocking<F, T>(f: F) -> Result<T, TauriBoundaryError>
@@ -3111,6 +3149,20 @@ pub mod commands {
         tauri::async_runtime::spawn_blocking(f)
             .await
             .map_err(|_| TauriBoundaryError::StatePoisoned)?
+    }
+
+    /// Envía sin esperar las recetas de los buzones que acaban de cambiar. Lo que no se pueda enviar
+    /// queda pendiente para la próxima sincronización.
+    fn send_space_changes(state: &TauriCoreState) {
+        if !state.has_unsent_space_changes() {
+            return;
+        }
+        let core = state.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(spaces) = core.spaces() {
+                let _ = spaces.push_all().await;
+            }
+        });
     }
 
     #[tauri::command]
@@ -3204,6 +3256,7 @@ pub mod commands {
         recipe_id: Option<String>,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
         let card = state.save_written_recipe(&fields, recipe_id.as_deref())?;
+        send_space_changes(&state);
         let _ = state
             .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
             .await;
@@ -3216,6 +3269,7 @@ pub mod commands {
         doc: RecipeDocV1,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
         let card = state.update_recipe(doc)?;
+        send_space_changes(&state);
         let _ = state
             .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
             .await;
@@ -3245,6 +3299,7 @@ pub mod commands {
         recipe_id: String,
     ) -> Result<(), TauriBoundaryError> {
         state.delete_recipe(&recipe_id)?;
+        send_space_changes(&state);
         let _ = state
             .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
             .await;
@@ -3310,7 +3365,9 @@ pub mod commands {
         recipe_id: String,
         data_url: String,
     ) -> Result<RecipeCardDto, TauriBoundaryError> {
-        state.attach_photo_data_url(&recipe_id, data_url)
+        let card = state.attach_photo_data_url(&recipe_id, data_url)?;
+        send_space_changes(&state);
+        Ok(card)
     }
 
     #[tauri::command]
@@ -3481,6 +3538,7 @@ pub mod commands {
         decisions: Vec<ImportDecisionDto>,
     ) -> Result<ImportResultDto, TauriBoundaryError> {
         let result = state.apply_import(&import_token, &decisions)?;
+        send_space_changes(&state);
         let _ = state
             .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
             .await;
@@ -3532,6 +3590,196 @@ pub mod commands {
         state
             .submit_to_mailbox_via_relay(&invite_url, &recipe)
             .await
+    }
+
+    #[tauri::command]
+    pub fn cmd_list_spaces(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<SpaceDto>, TauriBoundaryError> {
+        state.list_spaces()
+    }
+
+    #[tauri::command]
+    pub async fn cmd_sync_spaces(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<SpaceSyncDto, TauriBoundaryError> {
+        state.spaces()?.sync().await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_create_space(
+        state: State<'_, TauriCoreState>,
+        name: String,
+        my_name: String,
+    ) -> Result<SpaceDto, TauriBoundaryError> {
+        state.spaces()?.create(&name, &my_name).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rename_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        name: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.rename(&space_id, &name).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_close_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.close(&space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_leave_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.leave(&space_id).await
+    }
+
+    #[tauri::command]
+    pub fn cmd_forget_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.forget_space(&space_id)
+    }
+
+    #[tauri::command]
+    pub fn cmd_mute_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        muted: bool,
+    ) -> Result<(), TauriBoundaryError> {
+        state.mute_space(&space_id, muted)
+    }
+
+    #[tauri::command]
+    pub async fn cmd_preview_space_invite(
+        state: State<'_, TauriCoreState>,
+        text: String,
+    ) -> Result<SpaceInvitePreviewDto, TauriBoundaryError> {
+        state.spaces()?.preview_invite(&text).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_request_join_space(
+        state: State<'_, TauriCoreState>,
+        text: String,
+        my_name: String,
+    ) -> Result<SpaceDto, TauriBoundaryError> {
+        state.spaces()?.request_join(&text, &my_name).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_cancel_join_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.cancel_join(&space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_space_invite_link(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<String, TauriBoundaryError> {
+        state.spaces()?.invite_link(&space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_renew_space_invite(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+    ) -> Result<String, TauriBoundaryError> {
+        state.spaces()?.renew_invite(&space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_admit_to_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        member_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.admit(&space_id, &member_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_reject_from_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        member_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.reject(&space_id, &member_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_set_space_admin(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        member_id: String,
+        admin: bool,
+    ) -> Result<(), TauriBoundaryError> {
+        state
+            .spaces()?
+            .set_admin(&space_id, &member_id, admin)
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_remove_from_space(
+        state: State<'_, TauriCoreState>,
+        space_id: String,
+        member_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.remove(&space_id, &member_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_put_recipe_in_space(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.put_recipe(&recipe_id, &space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_retire_recipe_from_space(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+        space_id: String,
+    ) -> Result<(), TauriBoundaryError> {
+        state.spaces()?.retire_recipe(&recipe_id, &space_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_save_space_recipe_copy(
+        state: State<'_, TauriCoreState>,
+        recipe_id: String,
+    ) -> Result<String, TauriBoundaryError> {
+        let copy_id = state.save_space_recipe_copy(&recipe_id)?;
+        let _ = state
+            .push_pending_sync_deltas_with_timeout(std::time::Duration::from_secs(4))
+            .await;
+        Ok(copy_id)
+    }
+
+    #[tauri::command]
+    pub fn cmd_list_notices(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<Vec<SpaceNotice>, TauriBoundaryError> {
+        state.list_space_notices()
+    }
+
+    #[tauri::command]
+    pub fn cmd_mark_notices_seen(
+        state: State<'_, TauriCoreState>,
+    ) -> Result<(), TauriBoundaryError> {
+        state.mark_space_notices_seen()
     }
 
     #[tauri::command]

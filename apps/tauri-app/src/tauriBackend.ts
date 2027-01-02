@@ -31,6 +31,9 @@ import type {
   ShareLinkView,
   ShareRequest,
   SourceType,
+  SpaceInvitePreview,
+  SpaceNotice,
+  SpaceView,
   SubstitutionGoal,
   SyncPullResult,
   TrimSize,
@@ -344,6 +347,94 @@ export class TauriIpcBackend implements RecetarioBackend {
       recipe,
     });
     return { box_id, sealed_bytes };
+  }
+
+  listSpaces(): Promise<SpaceView[]> {
+    return invoke<SpaceView[]>('cmd_list_spaces');
+  }
+
+  syncSpaces(): Promise<{ offline: boolean }> {
+    return invoke<{ offline: boolean }>('cmd_sync_spaces');
+  }
+
+  createSpace(name: string, myName: string): Promise<SpaceView> {
+    return invoke<SpaceView>('cmd_create_space', { name, myName });
+  }
+
+  async renameSpace(spaceId: string, name: string): Promise<void> {
+    await invoke<null>('cmd_rename_space', { spaceId, name });
+  }
+
+  async closeSpace(spaceId: string): Promise<void> {
+    await invoke<null>('cmd_close_space', { spaceId });
+  }
+
+  async leaveSpace(spaceId: string): Promise<void> {
+    await invoke<null>('cmd_leave_space', { spaceId });
+  }
+
+  async forgetSpace(spaceId: string): Promise<void> {
+    await invoke<null>('cmd_forget_space', { spaceId });
+  }
+
+  async muteSpace(spaceId: string, muted: boolean): Promise<void> {
+    await invoke<null>('cmd_mute_space', { spaceId, muted });
+  }
+
+  previewSpaceInvite(text: string): Promise<SpaceInvitePreview> {
+    return invoke<SpaceInvitePreview>('cmd_preview_space_invite', { text });
+  }
+
+  requestJoinSpace(text: string, myName: string): Promise<SpaceView> {
+    return invoke<SpaceView>('cmd_request_join_space', { text, myName });
+  }
+
+  async cancelJoinSpace(spaceId: string): Promise<void> {
+    await invoke<null>('cmd_cancel_join_space', { spaceId });
+  }
+
+  spaceInviteLink(spaceId: string): Promise<string> {
+    return invoke<string>('cmd_space_invite_link', { spaceId });
+  }
+
+  renewSpaceInvite(spaceId: string): Promise<string> {
+    return invoke<string>('cmd_renew_space_invite', { spaceId });
+  }
+
+  async admitToSpace(spaceId: string, memberId: string): Promise<void> {
+    await invoke<null>('cmd_admit_to_space', { spaceId, memberId });
+  }
+
+  async rejectFromSpace(spaceId: string, memberId: string): Promise<void> {
+    await invoke<null>('cmd_reject_from_space', { spaceId, memberId });
+  }
+
+  async setSpaceAdmin(spaceId: string, memberId: string, admin: boolean): Promise<void> {
+    await invoke<null>('cmd_set_space_admin', { spaceId, memberId, admin });
+  }
+
+  async removeFromSpace(spaceId: string, memberId: string): Promise<void> {
+    await invoke<null>('cmd_remove_from_space', { spaceId, memberId });
+  }
+
+  async putRecipeInSpace(recipeId: string, spaceId: string): Promise<void> {
+    await invoke<null>('cmd_put_recipe_in_space', { recipeId, spaceId });
+  }
+
+  async retireRecipeFromSpace(recipeId: string, spaceId: string): Promise<void> {
+    await invoke<null>('cmd_retire_recipe_from_space', { recipeId, spaceId });
+  }
+
+  saveSpaceRecipeCopy(recipeId: string): Promise<string> {
+    return invoke<string>('cmd_save_space_recipe_copy', { recipeId });
+  }
+
+  listNotices(): Promise<SpaceNotice[]> {
+    return invoke<SpaceNotice[]>('cmd_list_notices');
+  }
+
+  async markNoticesSeen(): Promise<void> {
+    await invoke<null>('cmd_mark_notices_seen');
   }
 
   async resolvePairingCode(relayBaseUrl: string, code: string): Promise<string> {

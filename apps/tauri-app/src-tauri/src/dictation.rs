@@ -12,9 +12,10 @@ use recetario_heuristic_nlp::{
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::spaces::card_with_spaces;
 use crate::{
-    enqueue_sync_for_active_browsers, index_recipe_embedding, map_stored_to_card,
-    prepare_save_input, CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState,
+    enqueue_sync_for_active_browsers, index_recipe_embedding, prepare_save_input, CoreInner,
+    RecipeCardDto, TauriBoundaryError, TauriCoreState,
 };
 use recetario_db::PendingSyncOp;
 
@@ -190,7 +191,7 @@ impl TauriCoreState {
             PendingSyncOp::Upsert,
             None,
         )?;
-        Ok(map_stored_to_card(stored, cover_images))
+        card_with_spaces(db, stored, cover_images)
     }
 }
 

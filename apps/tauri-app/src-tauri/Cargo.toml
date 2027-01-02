@@ -17,6 +17,8 @@ desktop-wry = ["tauri/wry"]
 
 [dependencies]
 base64.workspace = true
+# Reduce las fotos que se ponen en un buzón. `jpeg` ya la activa Typst.
+image = { workspace = true, features = ["jpeg"] }
 recetario-book-engine = { workspace = true, features = ["pdf"] }
 recetario-crypto.workspace = true
 recetario-db.workspace = true

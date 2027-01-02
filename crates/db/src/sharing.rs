@@ -235,6 +235,10 @@ impl Database {
             let mut normalized_input = raw_input.clone();
             let recipe_title = normalized_input.doc.title.clone();
             deduplicate_ingredient_ids_within_doc(&mut normalized_input.doc);
+            // Una receta de un buzón no se cambia al importar: lo que llega con su `id` es otra.
+            if self.is_recipe_read_only(&normalized_input.doc.id)? {
+                normalized_input.doc = normalized_input.doc.rekeyed_copy();
+            }
             if let Err(err) = normalized_input.doc.validate() {
                 let db_err = DbError::from(err);
                 return Err(if items.len() > 1 {
@@ -1095,7 +1099,7 @@ impl Database {
     }
 
     /// Recetas activas que pueden ser la misma que `incoming`: mismo `id`, mismo `slug`, o variante
-    /// familiar de alguna de esas.
+    /// familiar de alguna de esas. No cuentan las recetas de solo lectura de los buzones.
     fn load_conflict_candidates(
         &self,
         incoming: &RecipeDocV1,
@@ -1103,6 +1107,10 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM recipes
              WHERE deleted_at IS NULL
+               AND id NOT IN (
+                    SELECT recipe_id FROM space_recipes
+                    WHERE recipe_id IS NOT NULL AND (mine = 0 OR detached = 1)
+               )
                AND (
                     id = ?1
                  OR slug = ?2
@@ -1877,7 +1885,7 @@ mod tests {
             let db = Database::open(&path).expect("open");
             db.conn
                 .execute_batch(
-                    "DROP TABLE sync_conflicts; DELETE FROM schema_migrations WHERE version = 6;",
+                    "DROP TABLE sync_conflicts; DELETE FROM schema_migrations WHERE version >= 6;",
                 )
                 .expect("back to v5");
         }

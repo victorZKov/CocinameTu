@@ -6,6 +6,7 @@
 pub mod dictation;
 pub mod hybrid_search;
 pub mod sharing;
+pub mod spaces;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,6 +36,11 @@ pub use sharing::{
     LinkedBrowserRow, PendingSyncOp, PendingSyncOutboxRow, RecipeHistoryEntry, ShareLinkRecord,
     SyncConflictChange, SyncConflictRow,
 };
+pub use spaces::{
+    NewSpaceNotice, RecipeSpaceMark, RecipeSpaces, SpaceContent, SpaceCounts, SpaceLogUpdate,
+    SpaceNotice, SpaceNoticeKind, SpacePendingOp, SpaceRecipeRow, SpaceRow, SpaceStatus,
+    SPACE_COLORS, SPACE_NOTICE_TTL_SECS,
+};
 use thiserror::Error;
 
 const MIGRATION_V1_SQL: &str = include_str!("migrations.sql");
@@ -43,6 +49,7 @@ const MIGRATION_V3_SQL: &str = include_str!("migrations_v3.sql");
 const MIGRATION_V4_SQL: &str = include_str!("migrations_v4.sql");
 const MIGRATION_V5_SQL: &str = include_str!("migrations_v5.sql");
 const MIGRATION_V6_SQL: &str = include_str!("migrations_v6.sql");
+const MIGRATION_V7_SQL: &str = include_str!("migrations_v7.sql");
 /// Migraciones en orden; cada una se aplica una sola vez dentro de su propia transacción.
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, MIGRATION_V1_SQL),
@@ -51,6 +58,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (4, MIGRATION_V4_SQL),
     (5, MIGRATION_V5_SQL),
     (6, MIGRATION_V6_SQL),
+    (7, MIGRATION_V7_SQL),
 ];
 
 const FTS_STOPWORDS_ES: &[&str] = &[
@@ -79,6 +87,9 @@ pub enum DbError {
 
     #[error("receta no encontrada o eliminada: {0}")]
     RecipeNotFound(String),
+
+    #[error("la receta es de un buzón y no se puede cambiar: {0}")]
+    ReadOnlyRecipe(String),
 
     #[error("dimensión de vector inválida: se esperaban {expected} bytes, recibidos {actual}")]
     InvalidVectorBlob { expected: usize, actual: usize },
@@ -524,7 +535,19 @@ impl Database {
 
     /// Igual que [`Database::save_recipe`] pero dentro de una transacción ya abierta, para poder
     /// combinarlo de forma atómica con otras escrituras (p. ej. archivar la versión anterior al importar).
+    ///
+    /// Rechaza las recetas de solo lectura y deja pendiente de enviar las que están en un buzón.
     pub(crate) fn save_recipe_in_tx(
+        tx: &Transaction<'_>,
+        input: &SaveRecipeInput,
+    ) -> Result<StoredRecipe, DbError> {
+        spaces::ensure_recipe_editable(tx, &input.doc.id)?;
+        let stored = Self::write_recipe_in_tx(tx, input)?;
+        spaces::mark_recipe_changed(tx, &input.doc.id)?;
+        Ok(stored)
+    }
+
+    fn write_recipe_in_tx(
         tx: &Transaction<'_>,
         input: &SaveRecipeInput,
     ) -> Result<StoredRecipe, DbError> {
@@ -854,6 +877,7 @@ impl Database {
     ) -> Result<bool, DbError> {
         let ts = deleted_at_unix.unwrap_or_else(current_unix_timestamp);
         let tx = self.conn.transaction()?;
+        spaces::ensure_recipe_editable(&tx, recipe_id)?;
         let affected = tx.execute(
             "UPDATE recipes SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
             params![recipe_id, ts],

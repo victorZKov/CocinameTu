@@ -36,11 +36,12 @@ use recetario_nutrition::analyze_recipe_nutrition;
 use recetario_sync_backup::export_cocina_file_atomic;
 use serde::{Deserialize, Serialize};
 
+use super::spaces::card_with_spaces;
 use super::{
     collaborative_mailbox_row_from_record, enqueue_sync_for_active_browsers,
-    generate_owner_token_b64, index_recipe_embedding, map_stored_to_card,
-    owner_token_hash_from_b64, prepare_save_input, store_cover, CollaborativeMailboxRecord,
-    CoreInner, RecipeCardDto, TauriBoundaryError, TauriCoreState, BASE64_STD,
+    generate_owner_token_b64, index_recipe_embedding, owner_token_hash_from_b64,
+    prepare_save_input, store_cover, CollaborativeMailboxRecord, CoreInner, RecipeCardDto,
+    TauriBoundaryError, TauriCoreState, BASE64_STD,
 };
 
 /// Servidor que se usa si no se configura otro (`COCINAMETU_RELAY_URL`).
@@ -726,6 +727,8 @@ fn preview_card(
         cover_data_url,
         shared_by: shared_by.map(str::to_string),
         variant_of_recipe_id: None,
+        spaces: Vec::new(),
+        read_only: false,
     })
 }
 
@@ -1438,7 +1441,9 @@ impl TauriCoreState {
                 super::store_cover(media_dir.as_deref(), &stored.doc.id, &cover);
                 cover_images.insert(stored.doc.id.clone(), cover);
             }
-            result.saved.push(map_stored_to_card(stored, cover_images));
+            result
+                .saved
+                .push(card_with_spaces(db, stored, cover_images)?);
         }
 
         if let Some(position) = position {
@@ -2449,9 +2454,11 @@ impl TauriCoreState {
                                             cover_images.insert(stored.doc.id.clone(), cover);
                                         }
                                         result.saved_new = result.saved_new.saturating_add(1);
-                                        result
-                                            .updated_recipes
-                                            .push(map_stored_to_card(stored, cover_images));
+                                        result.updated_recipes.push(card_with_spaces(
+                                            db,
+                                            stored,
+                                            cover_images,
+                                        )?);
                                     }
                                     ImportOutcome::SkippedIdentical { .. } => {
                                         result.already_present =
