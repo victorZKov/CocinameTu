@@ -109,6 +109,22 @@
     focusedPanel = next;
   });
 
+  let progressText = $derived.by(() => {
+    if (!busy) return '';
+    if (panel === 'link-busy') return 'Preparando el envío…';
+    if (panel === 'qr-busy') return 'Preparando el código…';
+    return panel === 'file-form' ? 'Creando archivo…' : '';
+  });
+  let announced = $state('');
+
+  // El texto se escribe un momento después, cuando la región ya está en la ventana abierta. El
+  // resultado no se repite aquí: lo anuncia el foco en su encabezado.
+  $effect(() => {
+    const text = progressText;
+    const timer = setTimeout(() => (announced = text), 100);
+    return () => clearTimeout(timer);
+  });
+
   function focusPanel(): void {
     if (!open || !dialogEl?.open) return;
     const selector = channel === null ? `[data-opens="${openedFrom}"]` : 'h2.panel-title';
@@ -520,7 +536,7 @@
 
         {#if channel === 'link'}
           {#if createdLink}
-            <h2 class="panel-title" tabindex="-1">Lista para enviar</h2>
+            <h2 class="panel-title" tabindex="-1" aria-describedby="share-link-expiry">Lista para enviar</h2>
             {#if !canUseSystemShare}
               <p>Copia el enlace y pégalo en WhatsApp o en un correo.</p>
             {/if}
@@ -540,9 +556,11 @@
             >
               {copiedShareId === createdLink.share_id ? 'Copiado. Pégalo en el mensaje' : 'Copiar el enlace'}
             </button>
-            <p class="hint">Se puede ver hasta el {formatDate(createdLink.expires_at_unix)}.</p>
+            <p class="hint" id="share-link-expiry">
+              Se puede ver hasta el {formatDate(createdLink.expires_at_unix)}.
+            </p>
           {:else if busy}
-            <p class="lead" role="status">Preparando el envío…</p>
+            <p class="lead">Preparando el envío…</p>
           {:else}
             <button
               type="button"
@@ -594,12 +612,12 @@
               </button>
             </div>
           {:else if busy}
-            <p class="lead" role="status">Preparando el código…</p>
+            <p class="lead">Preparando el código…</p>
           {/if}
         {:else if channel === 'file'}
           {#if exportedFile}
-            <h2 class="panel-title" tabindex="-1">Archivo creado</h2>
-            <p class="lead">
+            <h2 class="panel-title" tabindex="-1" aria-describedby="share-file-place">Archivo creado</h2>
+            <p class="lead" id="share-file-place">
               {#if exportedFile.saved_path}
                 Está guardado en: <span class="path-text">{exportedFile.saved_path}</span>
               {:else}
@@ -659,6 +677,8 @@
           </p>
         {/if}
       {/if}
+
+      <p class="visually-hidden" role="status">{announced}</p>
 
       {#if errorText}
         <p class="error-text" role="alert">{errorText}</p>
