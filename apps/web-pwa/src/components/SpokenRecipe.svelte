@@ -304,6 +304,10 @@
       font-size: 1.45rem;
     }
 
+    .written {
+      container-type: inline-size;
+    }
+
     ul {
       grid-template-columns: repeat(2, minmax(0, auto));
       overflow-wrap: anywhere;
@@ -328,6 +332,13 @@
 
     .more {
       display: none;
+    }
+  }
+
+  /* Con la letra muy grande no caben dos columnas sin partir las palabras. */
+  @container (max-width: 12em) {
+    ul {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 

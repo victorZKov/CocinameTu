@@ -144,7 +144,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 1.2rem;
-    padding: 1rem;
+    padding: min(1rem, 4vw);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     background: var(--bg-card);
