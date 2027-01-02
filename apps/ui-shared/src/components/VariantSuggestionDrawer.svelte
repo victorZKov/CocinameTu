@@ -113,8 +113,8 @@
   }
 
   .goal-chip[aria-pressed='true'] {
-    background: var(--color-mint);
-    border-color: var(--color-mint);
+    background: var(--color-mint-ink);
+    border-color: var(--color-mint-ink);
     color: #FFFFFF;
   }
 

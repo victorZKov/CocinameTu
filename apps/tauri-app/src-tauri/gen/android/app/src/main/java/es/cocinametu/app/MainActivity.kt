@@ -4,13 +4,16 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
-    enableEdgeToEdge()
+    // La página es siempre clara: con el móvil en modo oscuro, Android pondría la hora en blanco.
+    val darkIcons = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+    enableEdgeToEdge(statusBarStyle = darkIcons, navigationBarStyle = darkIcons)
     super.onCreate(savedInstanceState)
     if (webViewMajor() < FIRST_WEBVIEW_WITH_SAFE_AREA) keepContentOffSystemBars()
   }

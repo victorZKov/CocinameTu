@@ -12,6 +12,9 @@
   <string>Para escribir lo que dices. Se hace en tu teléfono, sin enviar tu voz a nadie.</string>
   <key>NSFaceIDUsageDescription</key>
   <string>Para confirmar que eres tú al abrir tus recetas o al conectar un ordenador.</string>
+  <!-- La página es siempre clara: así la hora se lee también con el iPhone en modo oscuro. -->
+  <key>UIUserInterfaceStyle</key>
+  <string>Light</string>
   <key>CFBundleDevelopmentRegion</key>
   <string>es</string>
 </dict>
