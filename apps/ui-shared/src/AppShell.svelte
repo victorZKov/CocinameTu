@@ -2,6 +2,7 @@
   import type { Snippet } from 'svelte';
   import BottomNav from './components/BottomNav.svelte';
   import ImportBundleModal from './components/ImportBundleModal.svelte';
+  import Notices from './components/Notices.svelte';
   import ShareSheetBento from './components/ShareSheetBento.svelte';
   import { photoToJpeg } from './photo.js';
   import { createScreenFocus } from './screenFocus.js';
@@ -48,6 +49,7 @@
   /** No se han podido leer las recetas al abrir: se explica en la pantalla hasta que se consiga. */
   let openFailed = $state(false);
   let toast = $state<string | null>(null);
+  let errorNotice = $state<string | null>(null);
 
   let scaled = $state.raw<ScaledRecipe | null>(null);
   let nutrition = $state.raw<NutritionPerServingView | null>(null);
@@ -247,7 +249,7 @@
     try {
       setup = await backend.setup();
     } catch (err) {
-      notify(userMessage(err, 'No se ha podido actualizar el estado de la aplicación.'));
+      notifyError(userMessage(err, 'No se ha podido actualizar el estado de la aplicación.'));
     }
   }
 
@@ -279,9 +281,9 @@
     const failed = 'No se ha podido bloquear la aplicación.';
     try {
       if (await backend.lockNow()) return;
-      notify(failed);
+      notifyError(failed);
     } catch (err) {
-      notify(userMessage(err, failed));
+      notifyError(userMessage(err, failed));
     }
     if (setup) setup = { ...setup, locked: wasLocked };
   }
@@ -321,6 +323,10 @@
     toastTimer = setTimeout(() => (toast = null), 6000);
   }
 
+  function notifyError(message: string): void {
+    errorNotice = message;
+  }
+
   let recipeLoadSeq = 0;
   let servingsScaleSeq = 0;
 
@@ -343,7 +349,7 @@
       nutrition = nextNutrition;
     } catch (err) {
       if (loadReq !== recipeLoadSeq || !('id' in view) || view.id !== id) return;
-      notify(userMessage(err, 'No se ha podido cargar la receta.'));
+      notifyError(userMessage(err, 'No se ha podido cargar la receta.'));
     }
   }
 
@@ -372,7 +378,7 @@
       ) {
         return;
       }
-      notify(userMessage(err, 'No se han podido ajustar las cantidades.'));
+      notifyError(userMessage(err, 'No se han podido ajustar las cantidades.'));
     }
   }
 
@@ -380,7 +386,7 @@
     try {
       await action();
     } catch (err) {
-      notify(userMessage(err, fallback));
+      notifyError(userMessage(err, fallback));
     }
   }
 
@@ -609,9 +615,7 @@
   {/if}
 </div>
 
-<div class="toast-area" role="status" aria-live="polite">
-  {#if toast}<p>{toast}</p>{/if}
-</div>
+<Notices message={toast} error={errorNotice} onCloseError={() => (errorNotice = null)} />
 
 <ShareSheetBento
   {backend}
@@ -644,24 +648,5 @@
 
   .alone {
     padding-block-end: 1rem;
-  }
-
-  .toast-area {
-    position: fixed;
-    z-index: 30;
-    inset-inline: 1rem;
-    inset-block-start: calc(0.75rem + env(safe-area-inset-top, 0px));
-    display: grid;
-    place-items: center;
-    pointer-events: none;
-  }
-
-  .toast-area p {
-    padding: 0.9rem 1.3rem;
-    border-radius: var(--radius-md);
-    background: var(--text-primary);
-    color: #fff;
-    font-weight: 700;
-    box-shadow: 0 8px 24px rgba(30, 25, 22, 0.3);
   }
 </style>
