@@ -284,6 +284,20 @@
     padding-block-end: 1rem;
   }
 
+  /* Con la letra muy grande el nombre pasa debajo del dibujo para no partirse letra a letra. */
+  .rows .row {
+    flex-wrap: wrap;
+  }
+
+  .rows .row-text {
+    flex: 1 1 6em;
+  }
+
+  .main-action {
+    padding-inline: min(1.25rem, 3vw);
+    overflow-wrap: anywhere;
+  }
+
   .from {
     font-weight: 700;
     color: var(--color-mint-ink);

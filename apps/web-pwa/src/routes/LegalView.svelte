@@ -90,6 +90,16 @@
 
   h1 {
     margin-block-end: 1rem;
+    /* El tope en `vw` solo actúa con la letra ampliada en pantallas estrechas: «Privacidad»
+       tiene que caber entera. */
+    font-size: min(2em, 13vw);
+  }
+
+  /* La columna de las listas no puede ser más ancha que la pantalla. */
+  .doc :global(.legal-text ul) {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline-start: min(1.3rem, 6vw);
+    overflow-wrap: anywhere;
   }
 
   dl {

@@ -73,7 +73,9 @@
 
   .logo {
     font-family: var(--font-display);
-    font-size: 1.5rem;
+    /* El tope en `vw` solo actúa con la letra ampliada en pantallas estrechas: el nombre tiene
+       que caber entero. */
+    font-size: min(1.5rem, 11vw);
     font-weight: 800;
     color: var(--color-action);
     text-decoration: none;

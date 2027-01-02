@@ -102,6 +102,12 @@
     inline-size: min(100%, 30rem);
   }
 
+  /* Con la letra muy grande, menos margen para que las palabras quepan en el botón. */
+  .install .main-action {
+    padding-inline: min(1.25rem, 3vw);
+    overflow-wrap: anywhere;
+  }
+
   .android {
     align-self: center;
     display: inline-flex;
@@ -151,8 +157,11 @@
 
   .scan div {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     flex: 1 1 11rem;
     gap: 0.3rem;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
   }
 
   .scan strong {
