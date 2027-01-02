@@ -364,6 +364,8 @@ export class WasmPwaBackend implements RecetarioBackend {
   private shareLinks: StoredShareLink[] = [];
   /** Envíos abiertos y pendientes de guardar, por `import_token`. */
   private pendingImports = new Map<string, string>();
+  /** Mientras se cambia el modo de guardado, el anterior, que es el que se sigue mostrando. */
+  private modeBeforeChange: WebPersistenceMode | null = null;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private wakeLockActive = false;
   private cookingModeDesired = false;
@@ -398,7 +400,7 @@ export class WasmPwaBackend implements RecetarioBackend {
 
   getVaultState(): WebVaultState {
     return {
-      persistenceMode: this.persistenceMode,
+      persistenceMode: this.modeBeforeChange ?? this.persistenceMode,
       recipeCount: this.recipes.length,
       vaultCorruptOrUnreadable: this.vaultCorruptOrUnreadable,
       lastPersistError: this.lastPersistError,
@@ -436,13 +438,16 @@ export class WasmPwaBackend implements RecetarioBackend {
     }
     const previousMode = this.persistenceMode;
     this.persistenceMode = nextMode;
+    this.modeBeforeChange = previousMode;
     try {
       if (nextMode === 'ephemeral_ram') {
         await this.deps.wipeSavedRecipes();
         this.lastPersistError = null;
       }
       await this.persistIfConfigured();
+      this.modeBeforeChange = null;
     } catch (err) {
+      this.modeBeforeChange = null;
       this.persistenceMode = previousMode;
       if (nextMode === 'ephemeral_ram') {
         // El borrado a medias pudo quitar la clave o la copia: se vuelven a guardar las recetas abiertas.
@@ -566,8 +571,11 @@ export class WasmPwaBackend implements RecetarioBackend {
     } catch {
       const message =
         'No se han podido guardar tus recetas en el almacenamiento de este navegador. El cambio sigue solo en memoria.';
-      this.lastPersistError = message;
-      this.notifyState();
+      // Si falla al cambiar de modo, el error lo enseña quien pidió el cambio: una sola vez.
+      if (this.modeBeforeChange === null) {
+        this.lastPersistError = message;
+        this.notifyState();
+      }
       throw new Error(message);
     }
   }

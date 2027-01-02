@@ -31,7 +31,7 @@
       Guardar en este equipo
     </button>
     {#if recipeCount > 0}
-      <button type="button" class="btn-pill btn-neutral" disabled={busy} onclick={onExport}>
+      <button type="button" class="btn-pill btn-neutral" aria-disabled={busy} onclick={onExport}>
         Guardar una copia
       </button>
     {/if}

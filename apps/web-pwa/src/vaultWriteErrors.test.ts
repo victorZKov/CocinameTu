@@ -284,9 +284,16 @@ describe('WasmPwaBackend vault write error propagation', () => {
       sealDeviceVault: () => new Uint8Array([1, 2, 3]),
     });
 
+    const shown: string[] = [];
+    backend.subscribeState((state) => {
+      shown.push(`${state.persistenceMode} ${state.lastPersistError}`);
+    });
+
     await expect(backend.setPersistenceMode('remember_encrypted')).rejects.toThrow(
       /No se han podido guardar tus recetas/,
     );
+    // Ni se enseña el modo que no ha llegado a activarse ni el error sale además por el estado.
+    expect([...new Set(shown)]).toEqual(['ephemeral_ram null']);
     expect(backend.getPersistenceMode()).toBe('ephemeral_ram');
     expect(savePersistenceMode).not.toHaveBeenCalled();
   });

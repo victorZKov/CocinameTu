@@ -25,17 +25,19 @@
     {/if}
   </div>
   <div class="vault-actions">
-    <button type="button" class="btn-pill btn-primary-tangerine" disabled={busy} onclick={onRetry}>
+    <button type="button" class="btn-pill btn-primary-tangerine" aria-disabled={busy} onclick={onRetry}>
       Reintentar
     </button>
-    <button type="button" class="btn-pill btn-neutral" disabled={busy} onclick={onDownloadRaw}>
+    <button type="button" class="btn-pill btn-neutral" aria-disabled={busy} onclick={onDownloadRaw}>
       Descargar una copia
     </button>
     <button
       type="button"
       class="btn-pill btn-danger"
-      disabled={busy}
-      onclick={() => (confirmingReset = true)}
+      aria-disabled={busy}
+      onclick={() => {
+        if (!busy) confirmingReset = true;
+      }}
     >
       Empezar vacío
     </button>

@@ -289,7 +289,7 @@
           <button
             type="button"
             class="btn-pill btn-neutral"
-            disabled={ephemeralActionBusy}
+            aria-disabled={ephemeralActionBusy}
             onclick={() => void exportRecipesFromBanner()}
           >
             Guardar una copia

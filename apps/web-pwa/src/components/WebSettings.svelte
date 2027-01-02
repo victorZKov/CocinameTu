@@ -27,16 +27,14 @@
   });
 
   function setKeep(next: boolean): void {
+    // El botón marcado cambia cuando el guardado o el borrado han salido bien, no al pulsar.
     const request = ++persistenceSeq;
-    const previous = keep;
-    keep = next;
     error = '';
     void (async () => {
       try {
         await backend.setPersistenceMode(next ? 'remember_encrypted' : 'ephemeral_ram');
       } catch (err) {
         if (request !== persistenceSeq) return;
-        keep = previous;
         error = userMessage(err, 'No se ha podido cambiar cómo se guardan tus recetas aquí.');
       }
     })();
