@@ -21,11 +21,13 @@
     initialText?: string | null;
     /** Vista previa ya abierta (por ejemplo, cambios en conflicto llegados desde otro dispositivo). */
     initialPreview?: ImportPreview | null;
+    /** Avisos que esperan detrás de `initialPreview`. */
+    pendingAfter?: number;
     onClose: () => void;
     onImported: (result: ImportResult) => void;
   }
 
-  let { backend, open, locked = false, initialText = null, initialPreview = null, onClose, onImported }: Props = $props();
+  let { backend, open, locked = false, initialText = null, initialPreview = null, pendingAfter = 0, onClose, onImported }: Props = $props();
 
   type Step = 'source' | 'passphrase' | 'review' | 'done';
 
@@ -53,6 +55,9 @@
   let videoEl: HTMLVideoElement | undefined = $state();
   let pressedOutside = false;
   let wasOpen = false;
+  let shownPreview: ImportPreview | null = null;
+  /** Cambia al reiniciar la ventana: las respuestas de antes ya no se pintan. */
+  let session = 0;
   let mounted = true;
   let cameraStream: MediaStream | null = null;
   let scanTimer: ReturnType<typeof setTimeout> | null = null;
@@ -95,7 +100,8 @@
   }
 
   $effect(() => {
-    if (open && !wasOpen) {
+    // Con la ventana ya abierta puede llegar el aviso siguiente de la cola.
+    if (open && (!wasOpen || initialPreview !== shownPreview)) {
       resetModal();
       if (initialPreview) {
         loadReadyPreview(initialPreview);
@@ -111,9 +117,12 @@
       stopScanning();
     }
     wasOpen = open;
+    shownPreview = initialPreview;
   });
 
   $effect(() => {
+    // Tras Escape, `open` sigue en `true`: el aviso siguiente es lo que obliga a abrir de nuevo.
+    void initialPreview;
     if (!dialogEl) return;
     if (open && !dialogEl.open) {
       dialogEl.showModal();
@@ -130,6 +139,7 @@
   });
 
   function resetModal(): void {
+    session += 1;
     stopScanning();
     step = 'source';
     busy = false;
@@ -155,10 +165,12 @@
   }
 
   async function analyse(source: ImportSource): Promise<void> {
+    const current = session;
     busy = true;
     errorText = null;
     try {
       const outcome = await backend.previewImport(source);
+      if (current !== session) return;
       if (outcome.status === 'passphrase_required') {
         step = 'passphrase';
         return;
@@ -171,13 +183,14 @@
       }
       loadReadyPreview(outcome.preview);
     } catch (err) {
+      if (current !== session) return;
       step = pendingFileB64 && step === 'passphrase' ? 'passphrase' : 'source';
       errorText = userMessage(
         err,
         'No se pudo abrir. Comprueba que el enlace o el archivo estén completos e inténtalo de nuevo.',
       );
     } finally {
-      busy = false;
+      if (current === session) busy = false;
     }
   }
 
@@ -208,12 +221,14 @@
     const file = input.files?.[0];
     input.value = '';
     if (!file) return;
+    const current = session;
     try {
       pendingFileB64 = await readFileAsBase64(file);
     } catch {
       errorText = 'No se pudo leer el archivo.';
       return;
     }
+    if (current !== session) return;
     passphrase = '';
     await analyse({ kind: 'cocina_file', bytes_b64: pendingFileB64, passphrase: null });
   }
@@ -312,6 +327,7 @@
 
   async function applyChoices(): Promise<void> {
     if (!preview) return;
+    const current = session;
     busy = true;
     errorText = null;
     try {
@@ -319,13 +335,17 @@
         index: entry.index,
         choice: choices[entry.index] ?? 'skip',
       }));
-      result = await backend.applyImport(preview.import_token, decisions);
+      const done = await backend.applyImport(preview.import_token, decisions);
+      // Las recetas ya están guardadas aunque mientras tanto se haya pasado a otro aviso.
+      onImported(done);
+      if (current !== session) return;
+      result = done;
       step = 'done';
-      onImported(result);
     } catch (err) {
+      if (current !== session) return;
       errorText = userMessage(err, 'No se pudieron guardar las recetas. Inténtalo de nuevo.');
     } finally {
-      busy = false;
+      if (current === session) busy = false;
     }
   }
 
@@ -371,7 +391,8 @@
   onclose={() => {
     if (dialogEl) dialogEl.returnValue = '';
     stopScanning();
-    onClose();
+    // Si la ha cerrado la propia aplicación (`open` ya es `false`), no hay nada más que avisar.
+    if (open) onClose();
   }}
   onpointerdown={(e) => {
     if (dialogEl) pressedOutside = isOutsideRect(e, dialogEl);
@@ -488,6 +509,14 @@
         <p class="bundle-title">{preview.bundle_title}</p>
       {/if}
 
+      {#if pendingAfter > 0}
+        <p class="lead pending-note">
+          {pendingAfter === 1
+            ? 'Cuando termines, quedará 1 aviso más por revisar.'
+            : `Cuando termines, quedarán ${pendingAfter} avisos más por revisar.`}
+        </p>
+      {/if}
+
       <ul class="recipe-list">
         {#each preview.recipes as entry (entry.index)}
           <li class="recipe-row bento-card">
@@ -602,7 +631,7 @@
       </ul>
       <div class="modal-actions">
         <button type="button" class="btn-pill btn-primary-tangerine" onclick={onClose}>
-          Ver mis recetas
+          {pendingAfter > 0 ? 'Ver el siguiente aviso' : 'Ver mis recetas'}
         </button>
       </div>
     {/if}

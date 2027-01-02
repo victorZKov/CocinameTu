@@ -645,12 +645,14 @@
   {backend}
   open={importOpen}
   locked={setup?.locked ?? false}
-  initialPreview={activeSyncPreview}
+  initialPreview={receiving ? null : activeSyncPreview}
+  pendingAfter={receiving ? 0 : Math.max(0, pendingSyncPreviews.length - 1)}
   onClose={() => {
-    if (activeSyncPreview !== null) {
-      pendingSyncPreviews = pendingSyncPreviews.slice(1);
-    } else {
+    // Lo que la persona está recibiendo va primero; los avisos de la cola esperan.
+    if (receiving) {
       receiving = false;
+    } else {
+      pendingSyncPreviews = pendingSyncPreviews.slice(1);
     }
   }}
   onImported={received}
