@@ -220,7 +220,10 @@
   /** Una ventana que se ha abierto sola no tiene a qué devolver el foco al cerrarse. */
   async function focusTitleIfLost(): Promise<void> {
     await tick();
-    if (setup?.locked || (document.activeElement && document.activeElement !== document.body)) return;
+    // El foco puede seguir un instante en la ventana recién cerrada: también cuenta como perdido.
+    const active = document.activeElement;
+    const lost = !active || active === document.body || active.closest('dialog:not([open])') !== null;
+    if (setup?.locked || !lost) return;
     const title = screenEl.querySelector<HTMLElement>('main h1');
     if (title) focusContent(title);
   }
