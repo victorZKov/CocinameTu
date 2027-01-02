@@ -760,6 +760,8 @@
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
+    /* Si el título no cabe al lado, «Cerrar» pasa a una línea encima. */
+    flex-wrap: wrap-reverse;
     gap: 0.75rem;
   }
 
@@ -770,12 +772,16 @@
   .modal-head h1 {
     font-size: 1.35rem;
     line-height: 1.2;
+    flex: 1 1 7em;
+    min-inline-size: 0;
     margin: 0;
+    hyphens: auto;
     overflow-wrap: anywhere;
   }
 
   .close-btn {
     flex: none;
+    margin-inline-start: auto;
     border: 0;
     border-radius: var(--radius-pill);
     background: var(--bg-canvas);
@@ -819,6 +825,13 @@
     justify-content: flex-end;
   }
 
+  .modal-actions .btn-pill {
+    max-inline-size: 100%;
+    padding-inline: min(1.25rem, 18px);
+    hyphens: auto;
+    overflow-wrap: anywhere;
+  }
+
   .other-sources .btn-pill {
     min-block-size: var(--target-min);
   }
@@ -852,9 +865,11 @@
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
-    padding: 0.75rem;
+    /* Con la letra muy grande los márgenes no crecen más, para dejar sitio a las palabras. */
+    padding: min(0.75rem, 14px);
     border-radius: var(--radius-md);
     box-shadow: none;
+    overflow-wrap: anywhere;
   }
 
   .recipe-summary {
@@ -913,8 +928,8 @@
   .save-check input,
   .conflict-options input {
     flex: none;
-    inline-size: 1.25rem;
-    block-size: 1.25rem;
+    inline-size: min(1.25rem, 32px);
+    block-size: min(1.25rem, 32px);
     accent-color: var(--color-tangerine);
   }
 
@@ -927,9 +942,12 @@
     border: 0;
     padding: 0;
     margin: 0;
+    /* Sin esto un `fieldset` no baja del ancho de su palabra más larga. */
+    min-inline-size: 0;
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
+    hyphens: auto;
   }
 
   .conflict-options legend {
@@ -943,7 +961,7 @@
   .conflict-options label {
     display: flex;
     align-items: flex-start;
-    gap: 0.6rem;
+    gap: min(0.6rem, 14px);
     min-block-size: var(--target-min);
     cursor: pointer;
   }
@@ -953,6 +971,7 @@
   }
 
   .conflict-options span {
+    min-inline-size: 0;
     display: flex;
     flex-direction: column;
   }
